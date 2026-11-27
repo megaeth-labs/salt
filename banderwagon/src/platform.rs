@@ -1,9 +1,15 @@
 //! Platform-specific configuration values shared across crates.
 
-#[cfg(all(target_os = "zkvm", target_arch = "riscv32"))]
+/// Window size for the precomputed tables built by `Committer::new`.
+///
+/// zkVM guests (RISC Zero on riscv32, SP1 on riscv64) use 3: building the window-11
+/// tables costs billions of guest cycles before the first multiplication, while
+/// window 3 keeps precompute small at the cost of slower per-call multiplication.
+#[cfg(target_os = "zkvm")]
 pub const DEFAULT_PRECOMP_WINDOW_SIZE: usize = 3;
 
-#[cfg(not(all(target_os = "zkvm", target_arch = "riscv32")))]
+/// Window size for the precomputed tables built by `Committer::new`.
+#[cfg(not(target_os = "zkvm"))]
 pub const DEFAULT_PRECOMP_WINDOW_SIZE: usize = 11;
 
 /// The committer's window when its multiplications run in lanes: the lanes make each window's
@@ -23,4 +29,12 @@ pub fn precomp_window_size() -> usize {
         return LANE_PRECOMP_WINDOW_SIZE;
     }
     DEFAULT_PRECOMP_WINDOW_SIZE
+}
+
+#[cfg(all(test, not(target_os = "zkvm")))]
+mod tests {
+    #[test]
+    fn native_window_size_is_11() {
+        assert_eq!(super::DEFAULT_PRECOMP_WINDOW_SIZE, 11);
+    }
 }
