@@ -420,4 +420,45 @@ mod tests {
         assert_eq!(inverse.data[&key2], (Some(v3), Some(v2)));
         assert_eq!(updates, inverse.inverse());
     }
+
+    #[test]
+    fn test_state_updates_debug_renders_all_transition_kinds() {
+        use crate::{bucket_metadata_key, constant::NUM_META_BUCKETS, BucketMeta};
+
+        let mut updates = StateUpdates::default();
+        let data_insert = SaltKey::from((NUM_META_BUCKETS as u32 + 1, 0));
+        let data_update = SaltKey::from((NUM_META_BUCKETS as u32 + 1, 1));
+        let data_delete = SaltKey::from((NUM_META_BUCKETS as u32 + 1, 2));
+        let meta_key = bucket_metadata_key(NUM_META_BUCKETS as u32 + 1);
+
+        updates.add(data_insert, None, Some(SaltValue::new(b"k1", b"v1")));
+        updates.add(
+            data_update,
+            Some(SaltValue::new(b"k2", b"old")),
+            Some(SaltValue::new(b"k2", b"new")),
+        );
+        updates.add(data_delete, Some(SaltValue::new(b"k3", b"bye")), None);
+        updates.add(
+            meta_key,
+            None,
+            Some(SaltValue::from(BucketMeta {
+                nonce: 2,
+                capacity: 512,
+                used: None,
+            })),
+        );
+
+        let rendered = std::format!("{updates:?}");
+        assert!(rendered.contains("Total entries: 4"), "{rendered}");
+        assert!(rendered.contains("Inserts: 2"), "{rendered}");
+        assert!(rendered.contains("Updates: 1"), "{rendered}");
+        assert!(rendered.contains("Deletes: 1"), "{rendered}");
+        assert!(rendered.contains("Plain Key: \"k1\""), "{rendered}");
+        assert!(rendered.contains("Plain Value: \"new\""), "{rendered}");
+        assert!(rendered.contains("None (deleted)"), "{rendered}");
+        assert!(
+            rendered.contains("[METADATA] Nonce: 2, Capacity: 512, Used: None"),
+            "{rendered}"
+        );
+    }
 }
