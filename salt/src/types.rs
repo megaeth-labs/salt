@@ -1352,4 +1352,65 @@ mod tests {
         assert_eq!(get_bfs_level(9446744073709551615), 8, "Middle level 8 node");
         assert_eq!(get_bfs_level(u64::MAX), 8, "Largest node number in u64");
     }
+
+    #[test]
+    fn unchained_transition_display_metadata_and_lossy_utf8() {
+        use std::string::ToString;
+
+        let meta_key = bucket_metadata_key(NUM_META_BUCKETS as BucketId);
+        let valid_meta = SaltValue::from(BucketMeta {
+            nonce: 7,
+            capacity: 512,
+            used: None,
+        });
+        let bad_meta = SaltValue::new(b"not-meta", b"bad");
+        let meta_out = UnchainedTransition {
+            key: meta_key,
+            expected: Some(valid_meta),
+            actual: Some(bad_meta.clone()),
+        }
+        .to_string();
+        assert!(meta_out.contains("type: METADATA"), "{meta_out}");
+        assert!(
+            meta_out.contains("[METADATA] Nonce: 7, Capacity: 512, Used: None"),
+            "{meta_out}"
+        );
+        assert!(
+            meta_out.contains("[METADATA - DECODE ERROR] Raw: "),
+            "{meta_out}"
+        );
+        assert!(
+            meta_out.contains(&hex::encode(&bad_meta.data[..bad_meta.data_len()])),
+            "{meta_out}"
+        );
+
+        // Mixed valid + invalid UTF-8 bytes must render identically to `String::from_utf8_lossy`.
+        let data_key = SaltKey::from((NUM_META_BUCKETS as BucketId + 1, 3));
+        let mixed_key = b"pre\xffmid\xfe\xfdend";
+        let mixed_val = b"\x80ok\xc3";
+        let mixed = SaltValue::new(mixed_key, mixed_val);
+        let data_out = UnchainedTransition {
+            key: data_key,
+            expected: Some(mixed.clone()),
+            actual: None,
+        }
+        .to_string();
+        let expected_key_dbg =
+            std::format!("{:?}", std::string::String::from_utf8_lossy(mixed_key));
+        let expected_val_dbg =
+            std::format!("{:?}", std::string::String::from_utf8_lossy(mixed_val));
+        assert!(data_out.contains("type: DATA"), "{data_out}");
+        assert!(
+            data_out.contains(&std::format!("Plain Key: {expected_key_dbg}")),
+            "{data_out}"
+        );
+        assert!(
+            data_out.contains(&std::format!("Plain Value: {expected_val_dbg}")),
+            "{data_out}"
+        );
+        assert!(
+            data_out.contains(&hex::encode(&mixed.data[..mixed.data_len()])),
+            "{data_out}"
+        );
+    }
 }

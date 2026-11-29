@@ -1,5 +1,8 @@
-use ark_ec::{twisted_edwards::TECurveConfig, CurveGroup, PrimeGroup};
-use ark_ed_on_bls12_381_bandersnatch::{BandersnatchConfig, EdwardsAffine, EdwardsProjective, Fq};
+use crate::decoder_arithmetic::{
+    denominator, numerator, subgroup_check, ChunkDecode, LaneDecoder, CHUNK, TASK_CHUNKS,
+};
+use ark_ec::{CurveGroup, PrimeGroup};
+use ark_ed_on_bls12_381_bandersnatch::{EdwardsAffine, EdwardsProjective, Fq};
 use ark_ff::{serial_batch_inversion_and_mul, Field, One, Zero};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize, SerializationError};
 
@@ -15,6 +18,7 @@ use std::vec::Vec;
 pub use ark_ed_on_bls12_381_bandersnatch::Fr;
 
 #[derive(Debug, Clone, Copy)]
+#[repr(transparent)]
 pub struct Element(pub(crate) EdwardsProjective);
 
 impl PartialEq for Element {
@@ -346,7 +350,8 @@ impl Element {
     ///
     /// Solving for y² gives: `y² = (1 - ax²) / (1 - dx²)`
     ///
-    /// where `a` and `d` are the curve parameters from [`BandersnatchConfig`].
+    /// where `a` and `d` are the curve parameters from
+    /// [`BandersnatchConfig`](ark_ed_on_bls12_381_bandersnatch::BandersnatchConfig).
     ///
     /// # Parameters
     ///
@@ -432,12 +437,12 @@ impl Element {
         if let Some(out) = on_lanes(
             elements,
             Fr::zero(),
-            crate::ifma_normalize::batch_map_to_scalar_field,
-            batch_map_to_scalar_field_scalar,
+            Self::batch_map_to_scalar_field_lanes,
+            Self::batch_map_to_scalar_field_scalar,
         ) {
             return out;
         }
-        batch_map_to_scalar_field_scalar(elements)
+        Self::batch_map_to_scalar_field_scalar(elements)
     }
 
     /// Takes uncompressed element bytes (64 bytes each) and returns scalar field elements.
@@ -451,11 +456,11 @@ impl Element {
             elements,
             Fr::zero(),
             crate::ifma_normalize::hash_commitments,
-            hash_commitments_scalar,
+            Self::hash_commitments_scalar,
         ) {
             return out;
         }
-        hash_commitments_scalar(elements)
+        Self::hash_commitments_scalar(elements)
     }
 
     /// Converts banderwagon elements to their 64-byte commitment representations.
@@ -482,12 +487,74 @@ impl Element {
         if let Some(out) = on_lanes(
             elements,
             [0u8; 64],
-            crate::ifma_normalize::batch_to_commitments,
-            batch_to_commitments_tail,
+            Self::batch_to_commitments_lanes,
+            Self::batch_to_commitments_tail,
         ) {
             return out;
         }
-        batch_to_commitments_scalar(elements)
+        Self::batch_to_commitments_scalar(elements)
+    }
+
+    /// [`Element::batch_map_to_scalar_field`] on the scalar field arithmetic: one batch inversion
+    /// of the `y` coordinates, then `x · y⁻¹` reinterpreted. Single-threaded on purpose (small batches).
+    pub(crate) fn batch_map_to_scalar_field_scalar(elements: &[Element]) -> Vec<Fr> {
+        ratios_to_scalars(elements.iter().map(|e| (e.0.x, e.0.y)))
+    }
+
+    /// [`Element::hash_commitments`] on the scalar field arithmetic.
+    pub(crate) fn hash_commitments_scalar(elements: &[[u8; 64]]) -> Vec<Fr> {
+        ratios_to_scalars(elements.iter().map(|&bytes| {
+            let point = Element::from_bytes_unchecked_uncompressed(bytes).0;
+            (point.x, point.y)
+        }))
+    }
+
+    /// [`Element::batch_to_commitments`] on the scalar field arithmetic: ark's batch normalization,
+    /// then the canonical bytes of each affine point.
+    pub(crate) fn batch_to_commitments_scalar(elements: &[Element]) -> Vec<[u8; 64]> {
+        let points: Vec<_> = elements.iter().map(|e| e.0).collect();
+        EdwardsProjective::normalize_batch(&points)
+            .into_iter()
+            .map(affine_to_canonical_bytes)
+            .collect()
+    }
+
+    /// [`Element::batch_to_commitments`] for the one to seven elements after the lanes' groups of
+    /// eight: their `Z` inverted in one serial batch ([`to_affine_bases`]), where ark's batch
+    /// normalization ([`Element::batch_to_commitments_scalar`]) would invert each in a parallel
+    /// task of its own.
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    fn batch_to_commitments_tail(elements: &[Element]) -> Vec<[u8; 64]> {
+        to_affine_bases(elements)
+            .into_iter()
+            .map(affine_to_canonical_bytes)
+            .collect()
+    }
+
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    unsafe fn batch_map_to_scalar_field_lanes(elements: &[Element], out: &mut [Fr]) {
+        // SAFETY: `Element` is `#[repr(transparent)]` over `EdwardsProjective`.
+        let raw = unsafe {
+            core::slice::from_raw_parts(
+                elements.as_ptr().cast::<EdwardsProjective>(),
+                elements.len(),
+            )
+        };
+        // SAFETY: caller (`on_lanes`) verified `crate::ifma::available()`.
+        unsafe { crate::ifma_normalize::batch_map_to_scalar_field(raw, out) };
+    }
+
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    unsafe fn batch_to_commitments_lanes(elements: &[Element], out: &mut [[u8; 64]]) {
+        // SAFETY: `Element` is `#[repr(transparent)]` over `EdwardsProjective`.
+        let raw = unsafe {
+            core::slice::from_raw_parts(
+                elements.as_ptr().cast::<EdwardsProjective>(),
+                elements.len(),
+            )
+        };
+        // SAFETY: caller (`on_lanes`) verified `crate::ifma::available()`.
+        unsafe { crate::ifma_normalize::batch_to_commitments(raw, out) };
     }
 
     pub fn zero() -> Element {
@@ -531,20 +598,6 @@ pub(crate) fn is_positive(coordinate: Fq) -> bool {
     coordinate.into_bigint() > Fq::MODULUS_MINUS_ONE_DIV_TWO
 }
 
-/// [`Element::batch_map_to_scalar_field`] on the scalar field arithmetic: one batch inversion of the `y`
-/// coordinates, then `x · y⁻¹` reinterpreted. Single-threaded on purpose (small batches).
-pub(crate) fn batch_map_to_scalar_field_scalar(elements: &[Element]) -> Vec<Fr> {
-    ratios_to_scalars(elements.iter().map(|e| (e.0.x, e.0.y)))
-}
-
-/// [`Element::hash_commitments`] on the scalar field arithmetic.
-pub(crate) fn hash_commitments_scalar(elements: &[[u8; 64]]) -> Vec<Fr> {
-    ratios_to_scalars(elements.iter().map(|&bytes| {
-        let point = Element::from_bytes_unchecked_uncompressed(bytes).0;
-        (point.x, point.y)
-    }))
-}
-
 /// `x / y` reinterpreted in the scalar field for every `(x, y)`, the `y` inverted in one serial
 /// batch (zero where `y` is zero): the scalar path of the three maps to the scalar field.
 fn ratios_to_scalars(xys: impl Iterator<Item = (Fq, Fq)>) -> Vec<Fr> {
@@ -577,28 +630,6 @@ fn on_lanes<T, O: Copy>(
         out[head..].copy_from_slice(&scalar(&input[head..]));
     }
     Some(out)
-}
-
-/// [`Element::batch_to_commitments`] on the scalar field arithmetic: ark's batch normalization, then the
-/// canonical bytes of each affine point.
-pub(crate) fn batch_to_commitments_scalar(elements: &[Element]) -> Vec<[u8; 64]> {
-    let points: Vec<_> = elements.iter().map(|e| e.0).collect();
-    EdwardsProjective::normalize_batch(&points)
-        .into_iter()
-        .map(affine_to_canonical_bytes)
-        .collect()
-}
-
-/// [`Element::batch_to_commitments`] for the one to seven elements after the lanes' groups of
-/// eight: their `Z` inverted in one serial batch ([`to_affine_bases`]), where ark's batch
-/// normalization ([`batch_to_commitments_scalar`]) would invert each in a parallel task of its
-/// own.
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
-fn batch_to_commitments_tail(elements: &[Element]) -> Vec<[u8; 64]> {
-    to_affine_bases(elements)
-        .into_iter()
-        .map(affine_to_canonical_bytes)
-        .collect()
 }
 
 /// A banderwagon element in affine coordinates: the 64 bytes `(x, y)` (Montgomery words) instead of the
@@ -708,18 +739,28 @@ impl AffineElement {
         if let Some(out) = on_lanes(
             elements,
             Fr::zero(),
-            crate::ifma_normalize::batch_map_to_scalar_field_affine,
-            batch_map_to_scalar_field_affine_scalar,
+            Self::batch_map_to_scalar_field_lanes,
+            Self::batch_map_to_scalar_field_scalar,
         ) {
             return out;
         }
-        batch_map_to_scalar_field_affine_scalar(elements)
+        Self::batch_map_to_scalar_field_scalar(elements)
     }
-}
 
-/// [`AffineElement::batch_map_to_scalar_field`] on the scalar field arithmetic.
-pub(crate) fn batch_map_to_scalar_field_affine_scalar(elements: &[AffineElement]) -> Vec<Fr> {
-    ratios_to_scalars(elements.iter().map(|e| (e.0.x, e.0.y)))
+    /// [`AffineElement::batch_map_to_scalar_field`] on the scalar field arithmetic.
+    pub(crate) fn batch_map_to_scalar_field_scalar(elements: &[AffineElement]) -> Vec<Fr> {
+        ratios_to_scalars(elements.iter().map(|e| (e.0.x, e.0.y)))
+    }
+
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    unsafe fn batch_map_to_scalar_field_lanes(elements: &[AffineElement], out: &mut [Fr]) {
+        // SAFETY: `AffineElement` is `#[repr(transparent)]` over `EdwardsAffine`.
+        let raw = unsafe {
+            core::slice::from_raw_parts(elements.as_ptr().cast::<EdwardsAffine>(), elements.len())
+        };
+        // SAFETY: caller (`on_lanes`) verified `crate::ifma::available()`.
+        unsafe { crate::ifma_normalize::batch_map_to_scalar_field_affine(raw, out) };
+    }
 }
 
 /// [`multi_scalar_mul`] on affine bases: no conversion, the bases as they are.
@@ -762,42 +803,12 @@ fn base_to_scalar(base_field: Fq) -> Fr {
     Fr::from_le_bytes_mod_order(&bytes)
 }
 
-/// Checks whether a point is in the banderwagon prime-order subgroup, given the square
-/// `x_sq = x²` of its affine x-coordinate.
-///
-/// # Precondition
-///
-/// Assumes the input point is on the Bandersnatch curve. This only checks subgroup
-/// membership by verifying that `1 - ax²` is a nonzero quadratic residue.
-///
-/// # Warning
-///
-/// Invalid points not on the curve may pass this check. For example, (0, 0) passes
-/// because `1 - a·0² = 1` is a QR, despite not being on the curve.
-///
-/// Used during deserialization to ensure valid banderwagon elements (which runs it before it
-/// looks for the point on the curve, and accepts only an `x` that passes both), and by the debug
-/// check of [`Element::from_bytes_unchecked_uncompressed`].
-fn subgroup_check(x_sq: Fq) -> bool {
-    crate::decoder_arithmetic::is_nonzero_square(Fq::one() - BandersnatchConfig::COEFF_A * x_sq)
-}
-
 /// The `x` a 32-byte big-endian compressed element encodes, or the error for bytes that are not a
 /// canonical field element.
 fn x_from_bytes(mut bytes: [u8; 32]) -> Result<Fq, SerializationError> {
     // Switch from big endian to little endian for arkworks
     bytes.reverse();
     Fq::deserialize_compressed(&bytes[..])
-}
-
-/// The numerator `a·x² − 1` of `y² = (a·x² − 1) / (d·x² − 1)`, given `x_sq = x²`.
-pub(crate) fn numerator(x_sq: Fq) -> Fq {
-    BandersnatchConfig::COEFF_A * x_sq - Fq::one()
-}
-
-/// The denominator `d·x² − 1` of `y² = (a·x² − 1) / (d·x² − 1)`, given `x_sq = x²`.
-pub(crate) fn denominator(x_sq: Fq) -> Fq {
-    BandersnatchConfig::COEFF_D * x_sq - Fq::one()
 }
 
 /// The point at `x` with the positive one of `±y`: the choice [`Element::from_bytes`] makes for the
@@ -813,26 +824,11 @@ fn to_elements(points: Vec<AffineElement>) -> Vec<Element> {
     points.iter().map(AffineElement::to_element).collect()
 }
 
-/// Points per vector-lane chunk of the batch decode: four interleaved groups of eight lanes, enough
-/// independent multiplication chains to cover the IFMA latency.
-pub(crate) const CHUNK: usize = 32;
-
-/// Lane chunks one vector decode call takes (up to 128 points); its chunks share one inversion
-/// exponentiation.
-pub(crate) const TASK_CHUNKS: usize = 4;
-
 /// The fewest points a short last chunk is padded to a whole chunk for. A padded chunk costs what
 /// 32 points cost in the lanes, whatever it holds, and fewer points than this cost less on the
 /// scalar task. Timed on one thread of an EPYC 9B45, a padded chunk takes 41 µs whatever it holds,
 /// and the scalar task 40 µs for four points and 49 µs for five.
 const MIN_PADDED_CHUNK: usize = 5;
-
-/// The vector decode of one chunk: per point, a `y` of either sign where the lanes found a root
-/// of `y² = n/d` and `1 − a·x²` to be a nonzero residue, `None` otherwise.
-pub(crate) type ChunkDecode = [Option<Fq>; CHUNK];
-
-/// The vector lanes' decode of one to [`TASK_CHUNKS`] chunks.
-pub(crate) type LaneDecoder = fn(&[[Fq; CHUNK]]) -> Vec<ChunkDecode>;
 
 /// The AVX-512 IFMA lanes [`Element::from_bytes_batch`] decodes on, where this host has them: the
 /// lane module is compiled (`x86_64` with `std`) and the CPU reports the extension. The batch
@@ -920,8 +916,7 @@ fn task_len(total: usize, threads: usize, lanes: bool) -> usize {
 /// commitments, not the number of proof queries.
 const LANE_MSM_MIN_POINTS: usize = 256;
 
-/// The vector multi-scalar multiplication, as `ifma_msm` hands it out.
-pub(crate) type LaneMsm = fn(&[EdwardsAffine], &[Fr]) -> EdwardsProjective;
+type LaneMsm = fn(&[EdwardsAffine], &[Fr]) -> EdwardsProjective;
 
 /// The vector MSM where this host has it: the lane module is compiled (`x86_64` with `std`) and
 /// the CPU reports AVX-512 IFMA.
@@ -1087,6 +1082,8 @@ impl Hash for Element {
 pub(crate) mod tests {
     extern crate std;
     use self::std::println;
+    use ark_ec::twisted_edwards::TECurveConfig;
+    use ark_ed_on_bls12_381_bandersnatch::BandersnatchConfig;
 
     #[test]
     fn hash_commitments_rejects_noncanonical_coordinates() {
@@ -1100,7 +1097,8 @@ pub(crate) mod tests {
                         let mut bytes = vec![valid; n];
                         bytes[index][offset..offset + 32].copy_from_slice(bad);
                         assert!(
-                            std::panic::catch_unwind(|| hash_commitments_scalar(&bytes)).is_err()
+                            std::panic::catch_unwind(|| Element::hash_commitments_scalar(&bytes))
+                                .is_err()
                         );
                         assert!(
                             std::panic::catch_unwind(|| Element::hash_commitments(&bytes)).is_err(),
