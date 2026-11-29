@@ -1,4 +1,4 @@
-use banderwagon::{trait_defs::*, Fr};
+use banderwagon::{multi_scalar_mul, salt_committer::Committer, trait_defs::*, Element, Fr};
 
 use core::{
     convert::TryFrom,
@@ -93,11 +93,41 @@ impl Sub<&Fr> for &LagrangeBasis {
         LagrangeBasis::new(self.values.iter().map(|values| *values - rhs).collect())
     }
 }
+impl Sub<LagrangeBasis> for LagrangeBasis {
+    type Output = LagrangeBasis;
+
+    fn sub(self, rhs: LagrangeBasis) -> Self::Output {
+        self - &rhs
+    }
+}
+
+impl Sub<&LagrangeBasis> for LagrangeBasis {
+    type Output = LagrangeBasis;
+
+    fn sub(mut self, rhs: &LagrangeBasis) -> Self::Output {
+        if self.domain == 0 {
+            return -rhs;
+        } else if rhs.domain == 0 {
+            return self;
+        }
+        assert_eq!(
+            self.values.len(),
+            rhs.values.len(),
+            "LagrangeBasis subtraction requires same length"
+        );
+        self.values
+            .iter_mut()
+            .zip(rhs.values.iter())
+            .for_each(|(lhs, rhs)| *lhs -= rhs);
+        self
+    }
+}
+
 impl Sub<&LagrangeBasis> for &LagrangeBasis {
     type Output = LagrangeBasis;
 
     fn sub(self, rhs: &LagrangeBasis) -> Self::Output {
-        self.clone() + (-rhs)
+        self.clone() - rhs
     }
 }
 
@@ -234,6 +264,57 @@ impl LagrangeBasis {
 
     pub fn evaluate_in_domain(&self, index: usize) -> Fr {
         self.values[index]
+    }
+
+    /// The number of evaluations in the polynomial.
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Whether the polynomial has no evaluations.
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// Consumes the polynomial and returns its evaluations over the domain.
+    pub fn into_values(self) -> Vec<Fr> {
+        self.values
+    }
+
+    /// Commits to this polynomial against variable `bases`.
+    pub fn commit(&self, bases: &[Element]) -> Element {
+        multi_scalar_mul(bases, &self.values)
+    }
+
+    /// Commits to this polynomial using a precomputed fixed-base [`Committer`].
+    pub fn commit_with(&self, committer: &Committer) -> Element {
+        committer.msm_dense(&self.values)
+    }
+
+    /// Adds `scalar * self` into `acc` element-wise in place.
+    pub fn add_scaled_into(&self, scalar: Fr, acc: &mut [Fr]) {
+        assert_eq!(
+            self.values.len(),
+            acc.len(),
+            "LagrangeBasis accumulation requires matching length"
+        );
+        for (dst, coeff) in acc.iter_mut().zip(&self.values) {
+            *dst += scalar * coeff;
+        }
+    }
+
+    /// Writes each evaluation's little-endian canonical limb bytes into `out`.
+    pub fn write_le_bytes(&self, out: &mut [u8]) {
+        const SCALAR_BYTES: usize = 32;
+        assert_eq!(
+            out.len(),
+            self.values.len() * SCALAR_BYTES,
+            "output buffer length must equal 32 * polynomial length"
+        );
+        let limbs = self.values.iter().flat_map(|value| value.into_bigint().0);
+        for (bytes, limb) in out.chunks_exact_mut(8).zip(limbs) {
+            bytes.copy_from_slice(&limb.to_le_bytes());
+        }
     }
 
     /// The polynomial's evaluations over the domain, in order.
@@ -373,6 +454,45 @@ mod tests {
         let quotient_expected = &numerator_coeff / &denom_coeff;
 
         assert_eq!(quotient_expected, quotient_coeff)
+    }
+
+    #[test]
+    fn sub_handles_zero_identity_and_non_empty() {
+        let a = LagrangeBasis::new(vec![Fr::from(10u64), Fr::from(20u64)]);
+        let b = LagrangeBasis::new(vec![Fr::from(3u64), Fr::from(5u64)]);
+
+        assert_eq!(
+            a.clone() - b.clone(),
+            LagrangeBasis::new(vec![Fr::from(7u64), Fr::from(15u64)])
+        );
+        assert_eq!(&a - &b, a.clone() - b.clone());
+        assert_eq!(LagrangeBasis::zero() - &b, -(&b));
+        assert_eq!(a.clone() - LagrangeBasis::zero(), a);
+        assert!(LagrangeBasis::zero().is_empty());
+        assert_eq!(a.len(), 2);
+        assert_eq!(
+            a.clone().into_values(),
+            vec![Fr::from(10u64), Fr::from(20u64)]
+        );
+    }
+
+    #[test]
+    fn add_scaled_into_and_write_le_bytes() {
+        let poly = LagrangeBasis::new(vec![Fr::from(2u64), Fr::from(5u64)]);
+        let mut acc = [Fr::from(1u64), Fr::from(10u64)];
+        poly.add_scaled_into(Fr::from(3u64), &mut acc);
+        assert_eq!(acc, [Fr::from(7u64), Fr::from(25u64)]);
+
+        let mut out = [0u8; 64];
+        poly.write_le_bytes(&mut out);
+        let mut expected = [0u8; 64];
+        for (dst, limb) in expected
+            .chunks_exact_mut(8)
+            .zip(poly.values().iter().flat_map(|v| v.into_bigint().0))
+        {
+            dst.copy_from_slice(&limb.to_le_bytes());
+        }
+        assert_eq!(out, expected);
     }
 
     // Taken from sapling-crypto -- O(n^2)
