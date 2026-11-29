@@ -232,3 +232,34 @@ jobs:
         with:
           command: doc
           args: --no-deps --workspace --no-default-features --document-private-items
+
+  deslop-please:
+    name: Architecture lints (deslop-please)
+    runs-on: ubuntu-latest
+    env:
+      DESLOP_VERSION: 0.2.0
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install deslop-please
+        run: |
+          set -euo pipefail
+          archive="deslop-please-x86_64-unknown-linux-musl-v${DESLOP_VERSION}.tar.gz"
+          base_url="https://github.com/deterministic-machines/deslop-please/releases/download/v${DESLOP_VERSION}"
+          workdir="$RUNNER_TEMP/deslop-please"
+          mkdir -p "$workdir"
+          curl -fsSL -o "$workdir/$archive" "$base_url/$archive"
+          curl -fsSL -o "$workdir/$archive.sha256" "$base_url/$archive.sha256"
+          (cd "$workdir" && sha256sum -c "$archive.sha256")
+          tar -xzf "$workdir/$archive" -C "$workdir" deslop-please
+          echo "$workdir" >> "$GITHUB_PATH"
+
+      - name: Run deslop-please
+        run: |
+          deslop-please --version
+          deslop-please
+          deslop-please --all-features
+          deslop-please --no-default-features
