@@ -1,17 +1,9 @@
 //! Tracks state changes in SALT with before/after values for atomic updates and rollbacks.
-use crate::types::{
-    BucketMeta, SaltError, SaltKey, SaltValue, UnchainedTransition, MAX_SALT_VALUE_BYTES,
-};
+use crate::types::{write_salt_value, SaltError, SaltKey, SaltValue, UnchainedTransition};
 use derive_more::Deref;
-use hex;
 use serde::{Deserialize, Serialize};
 use std::collections::{btree_map::Entry, BTreeMap};
-use std::{
-    boxed::Box,
-    format,
-    string::{String, ToString},
-    vec::Vec,
-};
+use std::{boxed::Box, vec::Vec};
 
 /// Tracks state changes as (old, new) value pairs for atomic updates and rollbacks.
 ///
@@ -131,67 +123,6 @@ impl StateUpdates {
     }
 }
 
-/// Renders a stored value for diagnostics.
-fn describe_value(key: &SaltKey, val: &SaltValue) -> String {
-    if val.data_len() > MAX_SALT_VALUE_BYTES {
-        return format!(
-            "[MALFORMED] key_len: {}, value_len: {}, Raw: {}",
-            val.data[0],
-            val.data[1],
-            hex::encode(val.data)
-        );
-    }
-
-    if key.is_in_meta_bucket() {
-        match BucketMeta::try_from(val) {
-            Ok(m) => format!(
-                "[METADATA] Nonce: {}, Capacity: {}, Used: {:?}",
-                m.nonce, m.capacity, m.used
-            ),
-            Err(_) => format!(
-                "[METADATA - DECODE ERROR] Raw: {}",
-                hex::encode(&val.data[..val.data_len()])
-            ),
-        }
-    } else {
-        format!(
-            "Raw: {}, Plain Key: {:?}, Plain Value: {:?}",
-            hex::encode(&val.data[..val.data_len()]),
-            String::from_utf8_lossy(val.key()),
-            String::from_utf8_lossy(val.value())
-        )
-    }
-}
-
-impl std::fmt::Display for UnchainedTransition {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let key = &self.key;
-        let format_value = |val_opt: &Option<SaltValue>| match val_opt {
-            Some(val) => describe_value(key, val),
-            None => "None".to_string(),
-        };
-
-        write!(
-            f,
-            "\n=== Invalid State Transition ===\n\
-             Key: {} (bucket: {}, slot: {}, type: {})\n\
-             EXPECTED (existing entry's new_value): {}\n\
-             ACTUAL (incoming old_value): {}\n\
-             ================================\n",
-            key.0,
-            key.bucket_id(),
-            key.slot_id(),
-            if key.is_in_meta_bucket() {
-                "METADATA"
-            } else {
-                "DATA"
-            },
-            format_value(&self.expected),
-            format_value(&self.actual)
-        )
-    }
-}
-
 impl std::fmt::Debug for StateUpdates {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         writeln!(
@@ -234,7 +165,10 @@ impl std::fmt::Debug for StateUpdates {
             ] {
                 write!(f, "    {}: ", label)?;
                 match value {
-                    Some(val) => writeln!(f, "{}", describe_value(key, val))?,
+                    Some(val) => {
+                        write_salt_value(f, key, val)?;
+                        writeln!(f)?;
+                    }
                     None => writeln!(f, "{}", none_msg)?,
                 }
             }
@@ -255,6 +189,8 @@ impl std::fmt::Debug for StateUpdates {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::MAX_SALT_VALUE_BYTES;
+    use std::string::ToString;
 
     /// Helper to create test SaltValues with different patterns.
     fn test_salt_value(pattern: u8) -> SaltValue {

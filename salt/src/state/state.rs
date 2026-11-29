@@ -101,6 +101,13 @@ pub struct EphemeralSaltState<'a, Store> {
     pub cache_read: bool,
 }
 
+impl<'a, Store> EphemeralSaltState<'a, Store> {
+    /// Consumes this state view and yields every key it read or wrote.
+    pub fn into_accessed_keys(self) -> impl Iterator<Item = SaltKey> {
+        self.cache.into_keys()
+    }
+}
+
 impl<'a, Store> std::fmt::Debug for EphemeralSaltState<'a, Store> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         writeln!(

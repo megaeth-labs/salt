@@ -67,6 +67,7 @@ use crate::types::SaltKey;
 use std::string::String;
 use thiserror::Error;
 
+mod commitments;
 pub mod prover;
 pub mod salt_witness;
 pub mod shape;
@@ -76,9 +77,8 @@ pub mod witness;
 #[cfg(test)]
 mod test_utils;
 
-pub use prover::{
-    fx_hashmap_serde, PathCommitments, SaltProof, SerdeCommitment, SerdeMultiPointProof,
-};
+pub use commitments::{PathCommitments, SerdeCommitment};
+pub use prover::{fx_hashmap_serde, SaltProof, SerdeMultiPointProof};
 pub use salt_witness::SaltWitness;
 pub use subtrie::NodePolyCache;
 pub use witness::Witness;

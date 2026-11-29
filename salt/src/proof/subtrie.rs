@@ -20,9 +20,9 @@ use crate::{
         META_BUCKET_SIZE, NUM_META_BUCKETS, STARTING_NODE_ID,
     },
     proof::{
-        prover::slot_to_field,
+        commitments::{slot_to_field, PathCommitments, SerdeCommitment, METADATA_BUCKET_LEVEL},
         shape::{connect_parent_id, logic_parent_id, parents_and_points, slot_position},
-        PathCommitments, ProofError, ProofResult, SerdeCommitment,
+        ProofError, ProofResult,
     },
     traits::{StateReader, TrieReader},
     trie::{
@@ -32,7 +32,7 @@ use crate::{
     types::{BucketId, BucketMeta, CommitmentBytes, NodeId, SaltKey},
     SlotId,
 };
-use banderwagon::{multi_scalar_mul, Element, Fr, PrimeField, Zero};
+use banderwagon::{multi_scalar_mul, Element, Fr, Zero};
 use ipa_multipoint::{lagrange_basis::LagrangeBasis, multiproof::ProverQuery};
 
 use salt_macros::prelude::*;
@@ -241,7 +241,6 @@ mod node_poly_cache {
 pub use node_poly_cache::NodePolyCache;
 
 // Constants for improved code readability
-pub(crate) const METADATA_BUCKET_LEVEL: u8 = 1;
 const ROOT_LEVEL_CHILD_START: NodeId = 1;
 
 /// Information returned by the subtrie creation process
@@ -564,9 +563,7 @@ fn batch_opens(misses: &[&ParentNode], rebuilt: &[Arc<LagrangeBasis>]) -> bool {
             .map(|(polys, challenges)| {
                 let mut sum = [Fr::zero(); DOMAIN_SIZE];
                 for (poly, challenge) in polys.iter().zip(challenges) {
-                    for (term, value) in sum.iter_mut().zip(poly.values()) {
-                        *term += *value * challenge;
-                    }
+                    poly.add_scaled_into(*challenge, &mut sum);
                 }
                 sum
             }),
@@ -594,10 +591,7 @@ fn batch_challenges(misses: &[&ParentNode], rebuilt: &[Arc<LagrangeBasis>]) -> V
         .zip(iter!(rebuilt))
         .map(|(parent, poly)| {
             let mut evaluations = [0u8; DOMAIN_SIZE * SCALAR_BYTES];
-            let limbs = poly.values().iter().flat_map(|value| value.into_bigint().0);
-            for (bytes, limb) in evaluations.chunks_exact_mut(8).zip(limbs) {
-                bytes.copy_from_slice(&limb.to_le_bytes());
-            }
+            poly.write_le_bytes(&mut evaluations);
             let mut hasher = blake3::Hasher::new();
             hasher.update(&parent.bytes).update(&evaluations);
             *hasher.finalize().as_bytes()
@@ -621,7 +615,7 @@ fn batch_challenges(misses: &[&ParentNode], rebuilt: &[Arc<LagrangeBasis>]) -> V
 
 /// Whether `poly` commits to `commitment` under the shared CRS.
 fn opens_to(poly: &LagrangeBasis, commitment: &Element) -> bool {
-    shared_committer().msm_dense(poly.values()) == *commitment
+    poly.commit_with(shared_committer()) == *commitment
 }
 
 /// The 256-slot polynomial of a leaf node: every slot's value hashed to the field, with the
@@ -688,7 +682,7 @@ mod tests {
         trie::trie::{StateRoot, DEFAULT_CRS},
     };
     use ark_ff::BigInt;
-    use banderwagon::{Fr, Zero};
+    use banderwagon::{Fr, PrimeField, Zero};
     use hashbrown::HashMap;
     use ipa_multipoint::{crs::CRS, multiproof::MultiPoint, transcript::Transcript};
     use rand::{rngs::StdRng, SeedableRng};

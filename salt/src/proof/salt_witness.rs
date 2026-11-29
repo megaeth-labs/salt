@@ -269,14 +269,11 @@ impl StateReader for SaltWitness {
     /// - `Ok(levels)` if the bucket's level information is included in the witness
     /// - `Err("Bucket root not in witness")` if the bucket root is not witnessed
     fn get_subtree_levels(&self, bucket_id: BucketId) -> Result<usize, Self::Error> {
-        let num_levels = self
-            .proof
-            .levels
-            .get(&bucket_id)
+        self.proof
+            .subtree_levels(bucket_id)
             .ok_or(SaltError::NotInWitness {
                 what: "Bucket root",
-            })?;
-        Ok(*num_levels as usize)
+            })
     }
 }
 
@@ -291,10 +288,9 @@ impl TrieReader for SaltWitness {
     /// - Returns the commitment if the node is witnessed in the proof
     /// - Returns an error if the node is not included in the witness
     fn commitment(&self, node_id: NodeId) -> Result<CommitmentBytes, Self::Error> {
-        match self.proof.parents_commitments.get(node_id) {
-            Some(commitment) => Ok(commitment.as_bytes()),
-            None => Err(SaltError::NotInWitness { what: "Trie node" }),
-        }
+        self.proof
+            .node_commitment(node_id)
+            .ok_or(SaltError::NotInWitness { what: "Trie node" })
     }
 
     /// Range queries are not supported for SaltWitness.

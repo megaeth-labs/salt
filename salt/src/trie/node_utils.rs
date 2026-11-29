@@ -194,8 +194,8 @@
 
 use crate::{
     constant::{
-        BUCKET_SLOT_BITS, MAIN_TRIE_LEVELS, MAX_SUBTREE_LEVELS, MIN_BUCKET_SIZE,
-        MIN_BUCKET_SIZE_BITS, STARTING_NODE_ID, TRIE_WIDTH, TRIE_WIDTH_BITS,
+        BUCKET_SLOT_BITS, MAIN_TRIE_LEVELS, MAX_SUBTREE_LEVELS, MIN_BUCKET_SIZE_BITS,
+        STARTING_NODE_ID, TRIE_WIDTH, TRIE_WIDTH_BITS,
     },
     get_local_number,
     types::{get_bfs_level, BucketId, NodeId, SaltKey},
@@ -364,47 +364,7 @@ pub(crate) fn subtree_leaf_start_key(node_id: &NodeId) -> SaltKey {
     SaltKey(bucket_id + slot_id)
 }
 
-/// Determines the top level of a bucket's subtree based on its capacity.
-///
-/// Different bucket capacities require different subtree depths to efficiently
-/// organize their slots. This function calculates the minimal subtree depth needed
-/// to accommodate the given capacity.
-///
-/// # Subtree Level Mapping
-///
-/// The root climbs *upward* as capacity grows: a small bucket is a lone leaf at the
-/// deepest level, while a maximal one is rooted at level 0 over a full 5-level subtree.
-///
-/// ```text
-/// capacity ≤ 2^8  (256)             → level 4   a lone leaf, no internal nodes
-/// capacity ≤ 2^16 (65,536)          → level 3   over up to 256 leaves
-/// capacity ≤ 2^24 (16,777,216)      → level 2   over up to 65,536 leaves
-/// capacity ≤ 2^32 (4,294,967,296)   → level 1   over up to 16,777,216 leaves
-/// capacity ≤ 2^40 (1,099,511,627,776) → level 0 over up to 4,294,967,296 leaves
-/// ```
-///
-/// The last row is the ceiling, [`MAX_BUCKET_SIZE`](crate::constant::MAX_BUCKET_SIZE).
-///
-/// # Arguments
-/// * `capacity` - The total number of slots the bucket needs to accommodate. Callers
-///   must keep it at or below `MAX_BUCKET_SIZE`; past that `level` underflows (a
-///   panic in debug builds, a wrap in release builds).
-///
-/// # Returns
-/// The subtree level (0-4) that should serve as the root for this capacity
-pub(crate) fn subtree_root_level(mut capacity: u64) -> usize {
-    // Start from the deepest possible level
-    let mut level = MAX_SUBTREE_LEVELS - 1;
-
-    // Work upward until capacity fits in a single level
-    // Each level up can handle 256x more slots
-    while capacity > MIN_BUCKET_SIZE as u64 {
-        level -= 1; // Move up one level
-        capacity = (capacity + MIN_BUCKET_SIZE as u64 - 1) >> MIN_BUCKET_SIZE_BITS;
-    }
-
-    level
-}
+pub(crate) use crate::constant::subtree_root_level;
 
 #[cfg(test)]
 mod tests {
