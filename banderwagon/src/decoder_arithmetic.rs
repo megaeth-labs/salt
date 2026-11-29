@@ -3,10 +3,10 @@
 //! root of `y² = n/d` and the residue test of the subgroup check. Canonical parsing, the choice
 //! of the positive `y` and the construction of the point stay in `element.rs`.
 //! Both helpers are variable-time and are intended for public compressed points.
-use ark_ed_on_bls12_381_bandersnatch::Fq;
-#[cfg(test)]
-use ark_ff::One;
-use ark_ff::{BigInteger256, Field, PrimeField, Zero};
+use ark_ec::twisted_edwards::TECurveConfig;
+use ark_ed_on_bls12_381_bandersnatch::{BandersnatchConfig, Fq};
+use ark_ff::{BigInteger256, Field, One, PrimeField, Zero};
+use std::vec::Vec;
 
 /// The Jacobi symbol by the binary algorithm on 256-bit integers.
 mod jacobi {
@@ -1108,6 +1108,41 @@ pub(super) fn is_nonzero_square(value: Fq) -> bool {
         value.legendre().is_qr()
     }
 }
+
+/// Checks whether a point with squared x-coordinate `x_sq = x²` satisfies the Bandersnatch
+/// prime-order subgroup check (`1 - a·x²` is a nonzero quadratic residue).
+///
+/// Invalid points not on the curve may pass this check. For example, `(0, 0)` passes
+/// because `1 - a·0² = 1` is a QR, despite not being on the curve.
+#[inline]
+pub(crate) fn subgroup_check(x_sq: Fq) -> bool {
+    is_nonzero_square(Fq::one() - BandersnatchConfig::COEFF_A * x_sq)
+}
+
+/// The numerator `a·x² − 1` of `y² = (a·x² − 1) / (d·x² − 1)`, given `x_sq = x²`.
+pub(crate) fn numerator(x_sq: Fq) -> Fq {
+    BandersnatchConfig::COEFF_A * x_sq - Fq::one()
+}
+
+/// The denominator `d·x² − 1` of `y² = (a·x² − 1) / (d·x² − 1)`, given `x_sq = x²`.
+pub(crate) fn denominator(x_sq: Fq) -> Fq {
+    BandersnatchConfig::COEFF_D * x_sq - Fq::one()
+}
+
+/// Points per vector-lane chunk of the batch decode: four interleaved groups of eight lanes, enough
+/// independent multiplication chains to cover the IFMA latency.
+pub(crate) const CHUNK: usize = 32;
+
+/// Lane chunks one vector decode call takes (up to 128 points); its chunks share one inversion
+/// exponentiation.
+pub(crate) const TASK_CHUNKS: usize = 4;
+
+/// The vector decode of one chunk: per point, a `y` of either sign where the lanes found a root
+/// of `y² = n/d` and `1 − a·x²` to be a nonzero residue, `None` otherwise.
+pub(crate) type ChunkDecode = [Option<Fq>; CHUNK];
+
+/// The vector lanes' decode of one to [`TASK_CHUNKS`] chunks.
+pub(crate) type LaneDecoder = fn(&[[Fq; CHUNK]]) -> Vec<ChunkDecode>;
 
 #[cfg(test)]
 mod tests {
