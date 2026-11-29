@@ -895,7 +895,7 @@ fn task_len(total: usize, threads: usize, lanes: bool) -> usize {
 }
 
 /// The smallest multi-scalar multiplication the vector path (`ifma_msm`) takes. Below it
-/// [`crate::msm::msm_windowed`] runs. The cutoff is the same for every thread count.
+/// [`crate::windowed::msm_windowed`] runs. The cutoff is the same for every thread count.
 ///
 /// The scalar path spreads its windows over every thread of the pool. A vector task runs on one
 /// thread, and on up to four when its MSM is the only one in flight (`LANE_MSMS` there). On one
@@ -937,7 +937,7 @@ fn lane_msm() -> Option<LaneMsm> {
 }
 
 /// The multi-scalar multiplication: eight windows per vector register on a host with AVX-512
-/// IFMA from [`LANE_MSM_MIN_POINTS`] points up, and [`crate::msm::msm_windowed`] everywhere else.
+/// IFMA from [`LANE_MSM_MIN_POINTS`] points up, and [`crate::windowed::msm_windowed`] everywhere else.
 fn msm(bases: &[EdwardsAffine], scalars: &[Fr]) -> EdwardsProjective {
     assert_eq!(
         bases.len(),
@@ -949,7 +949,7 @@ fn msm(bases: &[EdwardsAffine], scalars: &[Fr]) -> EdwardsProjective {
             return lanes(bases, scalars);
         }
     }
-    crate::msm::msm_windowed(bases, scalars)
+    crate::windowed::msm_windowed(bases, scalars)
 }
 
 pub fn multi_scalar_mul(bases: &[Element], scalars: &[Fr]) -> Element {

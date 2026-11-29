@@ -7,6 +7,7 @@
 extern crate alloc as std;
 pub mod msm;
 pub mod platform;
+mod windowed;
 
 mod decoder_arithmetic;
 mod element;
