@@ -1,112 +1,36 @@
 use super::*;
 
-/// Tests the fundamental inverse relationship between probe and rank functions.
-///
-/// Verifies that for any valid probe distance i:
-///   rank(probe(key, i, capacity), capacity) == i.
-/// Also tests boundary conditions, various capacities, and large hash values.
-#[test]
-fn probe_and_rank_inverse_relationship() {
-    let test_cases = [
-        // Basic cases with MIN_BUCKET_SIZE
-        (123456u64, MIN_BUCKET_SIZE as u64),
-        (0u64, MIN_BUCKET_SIZE as u64),
-        (100u64, MIN_BUCKET_SIZE as u64), // Test boundaries
-        // Different capacities
-        (42u64, 256u64),
-        (1234567890u64, 512u64),
-        (999u64, 1024u64),
-        // Maximum hash value to test overflow safety
-        (u64::MAX, 256u64),
-        // Non-power-of-2 capacities to test arbitrary capacity support
-        (42u64, 12u64),
-        (100u64, 15u64),
-        (1000u64, 25u64),
-        (12345u64, 13u64), // Prime capacity
-    ];
-
-    for (hashed_key, capacity) in test_cases {
-        for i in 0..capacity {
-            let slot_id = probe(hashed_key, i, capacity);
-
-            // Verify slot is always within bounds
-            assert!(
-                slot_id < capacity,
-                "Probe result out of bounds: key={}, i={}, slot={}, capacity={}",
-                hashed_key,
-                i,
-                slot_id,
-                capacity
-            );
-
-            // Verify inverse relationship
-            let rank_result = rank(hashed_key, slot_id, capacity);
-            assert_eq!(
-                i, rank_result as u64,
-                "probe-rank inverse failed: key={}, capacity={}, i={}, slot_id={}, rank={}",
-                hashed_key, capacity, i, slot_id, rank_result
-            );
-        }
-    }
+#[derive(Debug)]
+struct FastLookupStore {
+    inner: MemStore,
+    fast_key: SaltKey,
 }
 
-/// Tests wraparound behavior when probe sequence wraps from end to beginning of bucket.
-///
-/// Focuses specifically on the wraparound mechanics using modulo arithmetic
-/// to ensure correct slot calculation when probe goes beyond capacity.
-#[test]
-fn probe_and_rank_wraparound() {
-    let capacity = 256u64;
+impl StateReader for FastLookupStore {
+    type Error = SaltError;
 
-    // Test hash key that places initial position near the end
-    let hashed_key = capacity - 5; // Should start at position 251 in a 256-slot bucket
-
-    let first_slot = probe(hashed_key, 0, capacity);
-    assert_eq!(first_slot, 251, "First slot should be at position 251");
-
-    // Test explicit wraparound behavior
-    let test_cases = [
-        (0, 251), // i=0 -> slot 251
-        (1, 252), // i=1 -> slot 252
-        (2, 253), // i=2 -> slot 253
-        (3, 254), // i=3 -> slot 254
-        (4, 255), // i=4 -> slot 255
-        (5, 0),   // i=5 -> wraps to slot 0
-        (6, 1),   // i=6 -> wraps to slot 1
-        (7, 2),   // i=7 -> wraps to slot 2
-    ];
-
-    for (probe_distance, expected_slot) in test_cases {
-        let actual_slot = probe(hashed_key, probe_distance, capacity);
-        assert_eq!(
-            actual_slot, expected_slot,
-            "Wraparound failed at i={}: expected slot {}, got {}",
-            probe_distance, expected_slot, actual_slot
-        );
+    fn value(&self, key: SaltKey) -> Result<Option<SaltValue>, Self::Error> {
+        self.inner.value(key)
     }
-}
 
-/// Tests the `compute_resize_capacity` function.
-#[test]
-#[cfg(not(feature = "test-bucket-resize"))]
-fn test_compute_resize_capacity() {
-    let test_cases = [
-        (100, 81, 200),  // Single multiplication
-        (100, 80, 100),  // Exactly at threshold
-        (100, 320, 400), // Multiple multiplications needed
-    ];
-
-    for (capacity, used, expected) in test_cases {
-        assert_eq!(compute_resize_capacity(capacity, used), expected);
+    fn entries(
+        &self,
+        range: core::ops::RangeInclusive<SaltKey>,
+    ) -> Result<Vec<(SaltKey, SaltValue)>, Self::Error> {
+        self.inner.entries(range)
     }
-}
 
-#[test]
-#[cfg(not(feature = "test-bucket-resize"))]
-fn test_compute_resize_capacity_exact_thresholds() {
-    assert_eq!(compute_resize_capacity(256, 204), 256);
-    assert_eq!(compute_resize_capacity(256, 205), 512);
-    assert_eq!(compute_resize_capacity(256, 410), 1024);
+    fn metadata(&self, bucket_id: BucketId) -> Result<BucketMeta, Self::Error> {
+        self.inner.metadata(bucket_id)
+    }
+
+    fn bucket_used_slots(&self, bucket_id: BucketId) -> Result<u64, Self::Error> {
+        self.inner.bucket_used_slots(bucket_id)
+    }
+
+    fn plain_value_fast(&self, _plain_key: &[u8]) -> Result<SaltKey, Self::Error> {
+        Ok(self.fast_key)
+    }
 }
 
 /// Comprehensive test for plain_value() method covering all key scenarios.
@@ -273,70 +197,6 @@ fn test_cached_metadata_keeps_non_default_meta() {
     }
 }
 
-/// Load-bearing check for the two `shi_upsert` equivalence suppressions
-/// (`> with >=` and `/ with %`), both of which assume a same-capacity +
-/// same-nonce `shi_rehash` produces no net observable state change. Pinning
-/// that invariant here means a future drift in `shi_rehash` internals turns
-/// this test red instead of being silently absorbed by those suppressions.
-/// (Troublor, PR #145)
-#[test]
-fn same_cap_same_nonce_rehash_is_observably_net_empty() {
-    let store = MemStore::new();
-    let kvs = create_same_bucket_test_data(3);
-    let updates = EphemeralSaltState::new(&store)
-        .update_fin(kvs.iter().map(|(k, v)| (k, v)))
-        .unwrap();
-    store.update_state(updates);
-
-    let bucket_id = hasher::bucket_id(&kvs[0].0);
-    let meta = store.metadata(bucket_id).unwrap();
-
-    // Full observable-state snapshot (state kvs + trie) before the rehash.
-    let before = format!("{store:?}");
-
-    let mut state = EphemeralSaltState::new(&store);
-    let mut rehash_updates = StateUpdates::default();
-    state
-        .shi_rehash(bucket_id, meta.nonce, meta.capacity, &mut rehash_updates)
-        .unwrap();
-    store.update_state(rehash_updates);
-
-    assert_eq!(
-        before,
-        format!("{store:?}"),
-        "same-cap same-nonce shi_rehash must leave observable state unchanged"
-    );
-}
-
-/// The shi_upsert resize trigger `used > capacity * PCT / 100` must fire only
-/// *strictly above* the load factor. At/below it, `compute_resize_capacity`
-/// keeps the same capacity, so the committed state is unchanged either way —
-/// but a spurious `shi_rehash` still marks the bucket in the public
-/// `rehashed_buckets` set. `> -> >=` fires it at exactly the threshold, and
-/// `/ -> %` collapses the threshold (to `capacity * PCT % 100`) so it fires
-/// far too early. Filling a bucket to exactly the threshold with `update()`
-/// (no canonicalize, which would clear the set) must leave it unmarked.
-/// (codex, PR #145)
-// Depends on the production load-factor threshold (80%); the
-// `test-bucket-resize` feature swaps it for a 1% env-driven value, so gate
-// it out there, matching the other threshold-sensitive tests. The mutation
-// gate runs with `--features parallel`, so this still kills the mutants.
-#[cfg(not(feature = "test-bucket-resize"))]
-#[test]
-fn shi_upsert_does_not_rehash_at_the_load_factor_threshold() {
-    use crate::constant::BUCKET_RESIZE_LOAD_FACTOR_PCT;
-    let threshold = MIN_BUCKET_SIZE as u64 * BUCKET_RESIZE_LOAD_FACTOR_PCT / 100;
-    let kvs = create_same_bucket_test_data(threshold as usize);
-    let store = MemStore::new();
-    let mut state = EphemeralSaltState::new(&store);
-    state.update(kvs.iter().map(|(k, v)| (k, v))).unwrap();
-
-    assert!(
-        state.rehashed_buckets.is_empty(),
-        "a bucket at exactly the load-factor threshold must not be rehashed"
-    );
-}
-
 /// A default bucket (nonce 0, MIN_BUCKET_SIZE capacity) persists no metadata
 /// slot, so `is_default()` gates its read cache entry to the missing-key
 /// marker (None). Because `value()` serves from the same cache, an
@@ -349,7 +209,6 @@ fn shi_upsert_does_not_rehash_at_the_load_factor_threshold() {
 #[cfg(not(feature = "test-bucket-resize"))]
 #[test]
 fn default_bucket_metadata_caches_as_absent() {
-    use crate::types::bucket_metadata_key;
     let kvs = create_same_bucket_test_data(2);
     let store = MemStore::new();
     let updates = EphemeralSaltState::new(&store)
@@ -618,6 +477,45 @@ fn test_update_operations() {
     verify_state(&expected);
 }
 
+/// Tests the `update_value` method for correct state tracking and cache updates.
+///
+/// Verifies that `update_value` properly handles all value transition scenarios:
+/// - Insert (None → Some): Records new entry in StateUpdates
+/// - Update (Some → Some): Tracks value changes with original old_value
+/// - Delete (Some → None): Completes insert/delete roundtrip by removing from StateUpdates
+/// - No-ops (None → None, Some → Same): Skips recording when values are identical
+#[test]
+fn test_update_value() {
+    let reader = EmptySalt;
+    let mut state = EphemeralSaltState::new(&reader);
+    let mut updates = StateUpdates::default();
+    let key = (TEST_BUCKET, 1).into();
+    let val1 = Some(SaltValue::new(&[1; 32], &[2; 32]));
+    let val2 = Some(SaltValue::new(&[3; 32], &[4; 32]));
+
+    // None → Some (insert)
+    state.update_value(&mut updates, key, None, val1.clone());
+    assert_eq!(updates.data.get(&key), Some(&(None, val1.clone())));
+    assert_eq!(state.usage_count_delta.get(&TEST_BUCKET), Some(&1));
+
+    // Some → Some different (update)
+    state.update_value(&mut updates, key, val1.clone(), val2.clone());
+    assert_eq!(updates.data.get(&key), Some(&(None, val2.clone())));
+    assert_eq!(state.usage_count_delta.get(&TEST_BUCKET), Some(&1));
+
+    // Some → None (delete)
+    state.update_value(&mut updates, key, val2, None);
+    assert_eq!(updates.data.get(&key), None); // Full roundtrip
+    assert_eq!(state.usage_count_delta.get(&TEST_BUCKET), Some(&0));
+
+    // No-op cases (no updates recorded)
+    let prev_len = updates.data.len();
+    state.update_value(&mut updates, key, None, None);
+    state.update_value(&mut updates, key, val1.clone(), val1);
+    assert_eq!(updates.data.len(), prev_len);
+    assert_eq!(state.usage_count_delta.get(&TEST_BUCKET), Some(&0));
+}
+
 /// Verifies that canonicalize() works properly when no shrinking is needed.
 #[test]
 fn test_canonicalize_no_shrink() {
@@ -647,13 +545,14 @@ fn test_canonicalize_no_shrink() {
     );
 
     // Verify all keys remain accessible
-    for i in 0..keys.len() {
-        let found = state
-            .shi_find(TEST_BUCKET, metadata.nonce, metadata.capacity, &keys[i])
-            .unwrap();
-        let (_, salt_value) = found.unwrap();
-        assert_eq!(salt_value.value(), &vals[i]);
-    }
+    verify_all_keys_present(
+        &mut state,
+        TEST_BUCKET,
+        metadata.nonce,
+        metadata.capacity,
+        &keys,
+        &vals,
+    );
 
     assert!(state.rehashed_buckets.is_empty());
     assert_eq!(state.usage_count(TEST_BUCKET).unwrap(), keys.len() as u64);
@@ -990,4 +889,37 @@ fn test_metadata() {
 
     let meta_without_used = state.metadata(TEST_BUCKET, false).unwrap();
     assert!(meta_without_used.used.is_none());
+}
+
+#[test]
+fn debug_formats_entries_and_handles_malformed_value_without_panicking() {
+    let reader = EmptySalt;
+    let mut state = EphemeralSaltState::new(&reader);
+
+    let meta_key = bucket_metadata_key(TEST_BUCKET);
+    let data_key = SaltKey::from((TEST_BUCKET, 1));
+    let deleted_key = SaltKey::from((TEST_BUCKET, 2));
+    let malformed_key = SaltKey::from((TEST_BUCKET, 3));
+
+    state
+        .cache
+        .insert(meta_key, Some(BucketMeta::default().into()));
+    state
+        .cache
+        .insert(data_key, Some(SaltValue::new(b"k", b"v")));
+    state.cache.insert(deleted_key, None);
+    // Header claims 200 + 200 bytes (> MAX_SALT_VALUE_BYTES); Debug must not panic.
+    let mut malformed = SaltValue::new(b"x", b"y");
+    malformed.data[0] = 200;
+    malformed.data[1] = 200;
+    state.cache.insert(malformed_key, Some(malformed));
+
+    let output = format!("{state:?}");
+    assert!(output.contains("[METADATA]"), "{output}");
+    assert!(output.contains("Plain Key: \"k\""), "{output}");
+    assert!(output.contains("-> DELETED"), "{output}");
+    assert!(
+        output.contains("[MALFORMED] key_len: 200, value_len: 200"),
+        "{output}"
+    );
 }

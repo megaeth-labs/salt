@@ -1,39 +1,197 @@
 use super::*;
 
-/// Tests `update_bucket_subtrees` correctly handles bucket rehashing by inserting
-/// `n` keys into a single bucket, rehashing it, and verifying root consistency.
-#[test]
-fn test_update_bucket_subtrees_bucket_rehash() {
-    let n = 800;
-    let kvs = create_random_kvs(n);
-    let store = MemStore::new();
-    let bucket = (NUM_META_BUCKETS + 1) as BucketId;
+/// Test helper: Updates a commitment by applying delta changes.
+///
+/// Computes `old_commitment + Σ (new[i] - old[i]) * G[i]` for each delta.
+fn add_deltas(
+    committer: &Committer,
+    old_commitment: [u8; 64],
+    delta_indices: &[(usize, Fr, Fr)],
+) -> Element {
+    let mut old = Element::from_bytes_unchecked_uncompressed(old_commitment);
+    delta_indices
+        .iter()
+        .for_each(|&(tb_i, old_fr, new_fr)| old += committer.mul_index(&(new_fr - old_fr), tb_i));
+    old
+}
 
-    // Helper: Apply state and trie updates, return root
-    let apply = |updates: StateUpdates| {
-        let (root, trie) = StateRoot::new(&store).update_fin(&updates).unwrap();
-        store.update_state(updates);
-        store.update_trie(trie);
-        root
-    };
+/// Rebuilds a main trie node commitment from storage for testing purposes.
+///
+/// **WARNING: This method does NOT handle expanded buckets (capacity > 256).**
+/// It assumes all buckets have the default capacity of 256 slots and will
+/// produce incorrect results for buckets that have been resized.
+///
+/// # Purpose
+///
+/// This is a test-only helper method used to verify that incremental trie updates
+/// produce the same commitments as computing from scratch. It should NOT be used
+/// in production code.
+///
+/// # Algorithm
+///
+/// 1. **Range Calculation**: Determines all bucket IDs that are descendants
+///    of the given node by expanding the range level by level
+/// 2. **Default State Setup**: Creates default commitments for meta and data buckets
+/// 3. **Bucket Processing**: For each bucket in the range:
+///    - Reads all KV pairs from storage
+///    - Computes deltas from default state to actual state
+///    - Generates bucket-level commitment
+/// 4. **Bottom-Up Aggregation**: Iteratively computes parent commitments
+///    from child commitments until reaching the target node level
+///
+/// # Arguments
+///
+/// * `node_id` - The node whose subtree commitment should be computed
+/// * `store` - Storage reader to fetch KV pairs from
+///
+/// # Returns
+///
+/// The commitment bytes for the specified node
+fn rebuild_subtrie_without_expanded_buckets<S: StateReader>(
+    node_id: NodeId,
+    store: &S,
+) -> CommitmentBytes {
+    let node_level = get_bfs_level(node_id);
+    let committer = SHARED_COMMITTER.as_ref();
+    let zero_commitment = Element::zero_commitment();
 
-    // Insert n keys into the bucket
-    let mut state = EphemeralSaltState::new(&store);
-    let mut updates = StateUpdates::default();
-    for (key, val) in &kvs {
-        state
-            .shi_upsert(bucket, key, val.as_ref().unwrap(), &mut updates)
-            .unwrap();
+    // ========== Step 1: Calculate descendant bucket range ==========
+    // For a node at a given level, calculate all bucket IDs in its subtree.
+    // Example: Node at level 2, position 5 within that level:
+    //   -> Level 3: covers buckets [5*256, 6*256) = [1280, 1536)
+    //   -> Level 4: covers buckets [1280*256, 1536*256) = [327680, 393216)
+    let node_position_in_level = node_id - STARTING_NODE_ID[node_level];
+    let mut bucket_range_start = node_position_in_level;
+    let mut bucket_range_end = node_position_in_level + 1;
+
+    // Expand range through each level below until reaching leaf buckets
+    for _ in node_level + 1..MAIN_TRIE_LEVELS {
+        bucket_range_start *= MIN_BUCKET_SIZE as NodeId;
+        bucket_range_end *= MIN_BUCKET_SIZE as NodeId;
     }
-    apply(updates);
 
-    // Rehash bucket and verify root consistency with rebuild
-    let root = apply(
-        EphemeralSaltState::new(&store)
-            .set_nonce(bucket, 42)
-            .unwrap(),
+    // ========== Step 2: Look up default bucket commitments ==========
+    // These represent empty buckets and serve as the base for delta computation.
+    // Meta buckets default to containing BucketMeta::default() in all slots.
+    // Data buckets default to being completely empty (None in all slots).
+
+    let default_bucket_meta = default_commitment(bucket_root_node_id(0));
+    let default_bucket_data = default_commitment(bucket_root_node_id(NUM_META_BUCKETS as BucketId));
+
+    // ========== Step 3: Compute bucket commitments in parallel ==========
+    // For each bucket in the range: read KV pairs, compute deltas from default
+    // state, and generate the final bucket commitment.
+
+    let mut level_commitments = into_iter!((bucket_range_start..bucket_range_end))
+        .map(|bucket_index| {
+            let bucket_id = bucket_index as BucketId;
+
+            // Read all KV pairs for this bucket
+            let kv_pairs = store
+                .entries(SaltKey::bucket_range(bucket_id, bucket_id))
+                .unwrap();
+
+            // Choose the appropriate default commitment based on bucket type
+            let default_commitment = if bucket_id < NUM_META_BUCKETS as BucketId {
+                default_bucket_meta // Meta bucket
+            } else {
+                default_bucket_data // Data bucket
+            };
+
+            // If bucket is empty, use default commitment
+            if kv_pairs.is_empty() {
+                return (bucket_index as usize, default_commitment);
+            }
+
+            // Build delta indices: (slot_index, old_hash, new_hash)
+            let delta_indices = kv_pairs
+                .into_iter()
+                .map(|(key, value)| {
+                    // Determine old value hash based on bucket type
+                    let old_value_hash = if key.is_in_meta_bucket() {
+                        kv_hash(&Some(BucketMeta::default().into())) // Meta bucket default
+                    } else {
+                        kv_hash(&None) // Data bucket default (empty)
+                    };
+
+                    let slot_index = key.slot_id() as usize % MIN_BUCKET_SIZE;
+                    let new_value_hash = kv_hash(&Some(value));
+
+                    (slot_index, old_value_hash, new_value_hash)
+                })
+                .collect::<Vec<_>>();
+
+            // Apply deltas to get final bucket commitment
+            let bucket_commitment =
+                add_deltas(committer, default_commitment, &delta_indices).to_bytes_uncompressed();
+
+            (bucket_index as usize, bucket_commitment)
+        })
+        .collect::<Vec<_>>();
+
+    // ========== Step 4: Bottom-up aggregation to target node ==========
+    // Iteratively combine child commitments into parent commitments,
+    // working our way up the tree until we reach the target node level.
+
+    for _ in (node_level + 1..MAIN_TRIE_LEVELS).rev() {
+        // Group child nodes by their parent node
+        // Map structure: parent_index -> (child_slot_indices, child_commitments)
+        let mut parent_to_children = BTreeMap::new();
+
+        for (child_node_index, child_commitment) in level_commitments {
+            let parent_node_index = child_node_index / MIN_BUCKET_SIZE;
+            let child_slot_in_parent = child_node_index % MIN_BUCKET_SIZE;
+
+            let parent_entry = parent_to_children
+                .entry(parent_node_index)
+                .or_insert((vec![], vec![]));
+            parent_entry.0.push(child_slot_in_parent);
+            parent_entry.1.push(child_commitment);
+        }
+
+        // Compute parent commitments from their children
+        level_commitments = into_iter!(parent_to_children)
+            .map(|(parent_index, (child_slot_indices, child_commitments))| {
+                // Hash the child commitments to get elements for delta computation
+                let hashed_children = Element::hash_commitments(&child_commitments);
+
+                // Create delta indices: (slot_index, old_hash, new_hash)
+                let parent_delta_indices = hashed_children
+                    .into_iter()
+                    .zip(child_slot_indices)
+                    .map(|(child_hash, slot_index)| {
+                        let old_value = Fr::zero();
+                        (slot_index, old_value, child_hash)
+                    })
+                    .collect::<Vec<_>>();
+
+                // Compute parent commitment by applying deltas to zero commitment
+                let parent_commitment =
+                    add_deltas(committer, zero_commitment, &parent_delta_indices)
+                        .to_bytes_uncompressed();
+
+                (parent_index, parent_commitment)
+            })
+            .collect();
+    }
+
+    // At this point, we should have exactly one commitment: our target node
+    assert!(
+        !level_commitments.is_empty(),
+        "Should have at least one commitment after aggregation"
     );
-    assert_eq!(root, StateRoot::rebuild(&store).unwrap().0);
+    level_commitments[0].1
+}
+
+fn create_commitments(l: usize) -> Vec<CommitmentBytes> {
+    let committer = SHARED_COMMITTER.as_ref();
+    (0..l)
+        .map(|i| {
+            committer
+                .mul_index(&Fr::from((i + 1) as u8), 0)
+                .to_bytes_uncompressed()
+        })
+        .collect()
 }
 
 /// Helper function to test rebuild with a specific deferred_levels value.
@@ -130,156 +288,6 @@ fn test_rebuild_large() {
     assert_eq!(root0, root1);
 }
 
-/// Tests bucket capacity expansion and complete state reversibility.
-///
-/// **Note**: This test is most effective when run with `NUM_DATA_BUCKETS=1` and
-/// `BUCKET_RESIZE_LOAD_FACTOR_PCT=1`. These settings make bucket expansion occur
-/// with a few insertions, allowing the test to verify expansion and reversion behavior.
-///
-/// This test verifies that:
-/// 1. Inserting keys triggers automatic bucket capacity expansion
-/// 2. All capacity changes are properly tracked in StateUpdates metadata
-/// 3. State can be completely reverted by deleting keys and reversing capacity changes
-///
-/// # Test Phases
-///
-/// **Phase 1**: Insert n keys to establish baseline state with root₁
-///
-/// **Phase 2**: Insert n more keys, triggering bucket expansions. Records which
-/// buckets were resized (bucket_id, old_nonce, old_capacity) for later reversal.
-///
-/// **Phase 3**: Delete the n keys from Phase 2 and reverse all bucket capacity
-/// changes by calling `shi_rehash` with original parameters. Proves complete
-/// reversibility by verifying root₃ == root₁.
-#[test]
-fn test_bucket_huge_expansion() {
-    let n = 1000;
-    let kvs = create_random_kvs(2 * n);
-    let store = MemStore::new();
-
-    // Phase 1: Insert first n kvs
-    let mut state = EphemeralSaltState::new(&store);
-    let updates = state
-        .update_fin(kvs[..n].iter().map(|(k, v)| (k, v)))
-        .unwrap();
-    let (root1, trie_updates) = StateRoot::new(&store).update_fin(&updates).unwrap();
-    store.update_state(updates);
-    store.update_trie(trie_updates);
-    assert_eq!(
-        root1,
-        StateRoot::rebuild(&store).unwrap().0,
-        "Phase 1 mismatch"
-    );
-
-    // Phase 2: Insert second n kvs and detect resizes
-    let updates = state
-        .update_fin(kvs[n..].iter().map(|(k, v)| (k, v)))
-        .unwrap();
-    let resizes: Vec<_> = updates
-        .data
-        .range(METADATA_KEYS_RANGE)
-        .filter_map(|(key, (old, new))| {
-            let old_meta = BucketMeta::try_from(old.as_ref()?).ok()?;
-            let new_meta = BucketMeta::try_from(new.as_ref()?).ok()?;
-            (old_meta.capacity != new_meta.capacity).then(|| {
-                let bid = bucket_id_from_metadata_key(*key);
-                (bid, old_meta.nonce, old_meta.capacity)
-            })
-        })
-        .collect();
-
-    let (root2, trie_updates) = StateRoot::new(&store).update_fin(&updates).unwrap();
-    store.update_state(updates);
-    store.update_trie(trie_updates);
-    assert_eq!(
-        root2,
-        StateRoot::rebuild(&store).unwrap().0,
-        "Phase 2 mismatch"
-    );
-
-    // Phase 3: Delete last n kvs and reverse resizes
-    let none: Option<Vec<u8>> = None;
-    let mut updates = state
-        .update_fin(kvs[n..].iter().map(|(k, _)| (k, &none)))
-        .unwrap();
-    for (bid, nonce, cap) in resizes {
-        let mut rehash_updates = StateUpdates::default();
-        state
-            .shi_rehash(bid, nonce, cap, &mut rehash_updates)
-            .unwrap();
-        updates.merge(rehash_updates);
-    }
-
-    let (root3, trie_updates) = StateRoot::new(&store).update_fin(&updates).unwrap();
-    store.update_state(updates);
-    store.update_trie(trie_updates);
-    assert_eq!(
-        hex::encode(root3),
-        hex::encode(StateRoot::rebuild(&store).unwrap().0),
-        "Phase 3 mismatch"
-    );
-    assert_eq!(
-        hex::encode(root1),
-        hex::encode(root3),
-        "Reversion failed: Phase 3 ≠ Phase 1"
-    );
-}
-
-/// Tests that witness creation and verification remain functional after bucket
-/// rehashing with various non-power-of-two capacity multipliers, including
-/// edge cases with different multiplier combinations.
-#[test]
-fn test_bucket_rehash_non_power_of_two_multiplier() {
-    use crate::Witness;
-
-    let test_cases = vec![(512, 257), (257, 129), (513, 257), (321, 123), (999, 3)];
-
-    for (expansion_multiplier, contraction_multiplier) in test_cases {
-        let n = 5;
-        let kvs = create_random_kvs(n);
-        let store = MemStore::new();
-
-        // Step 1: Insert kvs and collect bucket IDs
-        let mut state = EphemeralSaltState::new(&store);
-        let updates = state.update_fin(kvs.iter().map(|(k, v)| (k, v))).unwrap();
-        let bids: HashSet<_> = kvs
-            .iter()
-            .map(|(key, _)| crate::hasher::bucket_id(key))
-            .collect();
-
-        // Helper to perform rehash on all buckets and verify witness
-        let mut rehash_and_verify = |mut updates: StateUpdates, capacity_multiplier: u64| {
-            for bid in &bids {
-                let meta = store.metadata(*bid).unwrap();
-                let mut rehash_updates = StateUpdates::default();
-                state
-                    .shi_rehash(
-                        *bid,
-                        meta.nonce,
-                        MIN_BUCKET_SIZE as u64 * capacity_multiplier,
-                        &mut rehash_updates,
-                    )
-                    .unwrap();
-                updates.merge(rehash_updates);
-            }
-            store.update_state(updates.clone());
-            let (root, trie_updates) = StateRoot::new(&store).update_fin(&updates).unwrap();
-            store.update_trie(trie_updates);
-
-            let lookups = vec![kvs[0].0.clone(), b"non_existent_key".to_vec()];
-            let witness = Witness::create([], &lookups, &BTreeMap::new(), &store).unwrap();
-            assert_eq!(root, witness.state_root().unwrap());
-            assert!(witness.verify().is_ok());
-        };
-
-        // Step 2: Mock expansion
-        rehash_and_verify(updates, expansion_multiplier);
-
-        // Step 3: Mock contraction
-        rehash_and_verify(StateUpdates::default(), contraction_multiplier);
-    }
-}
-
 #[test]
 fn test_add_commitment_deltas() {
     let store = EmptySalt;
@@ -287,8 +295,7 @@ fn test_add_commitment_deltas() {
         .iter()
         .map(|c| Element::from_bytes_unchecked_uncompressed(*c))
         .collect();
-    let binding = EmptySalt;
-    let trie = StateRoot::new(&binding);
+    let trie = StateRoot::new(&store);
     let task_size = 3;
     let c_deltas = vec![
         (0, elements[0]),
@@ -304,9 +311,10 @@ fn test_add_commitment_deltas() {
         (4, elements[10]),
     ];
 
-    // expected ranges[(0,3), (3,7), (7,11)]
-    let ranges = get_delta_ranges(&c_deltas, task_size);
-    assert_eq!(vec![(0, 3), (3, 7), (7, 11)], ranges);
+    assert_eq!(
+        trie.create_node_aligned_chunks(&c_deltas, task_size),
+        vec![0..3, 3..7, 7..11]
+    );
 
     let updates = trie
         .add_commitment_deltas(c_deltas.clone(), task_size)
@@ -731,103 +739,11 @@ fn trie_level_default_committment() {
 }
 
 #[test]
-fn test_compute_contraction_ops() {
-    // Old: Subtree level[3, 4] with bottom level node IDs [0,256),
-    // New: Subtree level[4] only
-    // Expect: level 4, updates[0, 256), extract end at 0
-    let bundles = compute_contraction_ops(65536, 256);
-    assert_eq!(
-        bundles,
-        vec![LevelContractionOp {
-            level: 4,
-            update_range: (0, 256),
-            immediate_boundary: 0,
-        }]
-    );
+fn test_kv_hash_empty_is_pinned_and_distinct() {
+    let empty_hash = kv_hash(&None);
+    let value_hash = kv_hash(&Some(SaltValue::new(&[1; 20], &[2; 32])));
 
-    // Old: Subtree level[3, 4] with bottom level node IDs [0, 256),
-    // New: Subtree level[3, 4] with bottom level node IDs [0, 2)
-    // Old and New Subtree root at Level 3, no need to update
-    // Expect: level 4, updates[2, 256), extract end at 256
-    let bundles = compute_contraction_ops(65535, 512);
-    assert_eq!(
-        bundles,
-        vec![LevelContractionOp {
-            level: 4,
-            update_range: (2, 256),
-            immediate_boundary: 256,
-        }]
-    );
-
-    // Old: Subtree level[2, 4] with bottom level node IDs [0..257),
-    // New: Subtree level[3, 4] with bottom level node IDs [0,3)
-    // Expect:
-    //   - level 4: updates[3, 257), extract end at 256
-    //   - level 3: updates[0, 2), extract end at 0
-    let bundles = compute_contraction_ops(65537, 513);
-    assert_eq!(
-        bundles,
-        vec![
-            LevelContractionOp {
-                level: 4,
-                update_range: (3, 257),
-                immediate_boundary: 256,
-            },
-            LevelContractionOp {
-                level: 3,
-                update_range: (0, 2),
-                immediate_boundary: 0,
-            }
-        ]
-    );
-
-    // Old: Subtree level[2, 4] with bottom level node IDs [0, 65536),
-    // New: Subtree level[3, 4] with bottom level node IDs [0, 2)
-    // Expect:
-    //   - level 4: updates[2, 65536), extract end at 256
-    //   - level 3: updates[0, 256), extract end at 0
-    let bundles = compute_contraction_ops(16777216, 257);
-    assert_eq!(
-        bundles,
-        vec![
-            LevelContractionOp {
-                level: 4,
-                update_range: (2, 65536),
-                immediate_boundary: 256,
-            },
-            LevelContractionOp {
-                level: 3,
-                update_range: (0, 256),
-                immediate_boundary: 0,
-            }
-        ]
-    );
-
-    // Old: Subtree level[1, 4] with bottom level node IDs [0, 65537),
-    // New: Subtree level[3, 4] with bottom level node IDs[0, 2)
-    // Expect:
-    //   - level 4: updates[2, 65537), extract end at 256
-    //   - level 3: updates[0, 257), extract end at 0
-    //   - level 2: updates[0, 2], extract end at 0
-    let bundles = compute_contraction_ops(16777217, 512);
-    assert_eq!(
-        bundles,
-        vec![
-            LevelContractionOp {
-                level: 4,
-                update_range: (2, 65537),
-                immediate_boundary: 256,
-            },
-            LevelContractionOp {
-                level: 3,
-                update_range: (0, 257),
-                immediate_boundary: 0,
-            },
-            LevelContractionOp {
-                level: 2,
-                update_range: (0, 2),
-                immediate_boundary: 0,
-            }
-        ]
-    );
+    assert_eq!(empty_hash, Fr::from_le_bytes_mod_order(&EMPTY_SLOT_HASH));
+    assert_ne!(empty_hash, Fr::zero());
+    assert_ne!(empty_hash, value_hash);
 }

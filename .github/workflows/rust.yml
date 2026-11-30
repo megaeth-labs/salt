@@ -233,6 +233,9 @@ jobs:
           command: doc
           args: --no-deps --workspace --no-default-features --document-private-items
 
+  # Runs without an allowlist. The three runs cover the `cfg` combinations.
+  # To upgrade, change DESLOP_VERSION and set DESLOP_SHA256 to the hash of that
+  # release's x86_64-unknown-linux-musl tarball (see its `.sha256` asset).
   deslop-please:
     name: Architecture lints (deslop-please)
     runs-on: ubuntu-latest
@@ -253,7 +256,7 @@ jobs:
           workdir="$RUNNER_TEMP/deslop-please"
           mkdir -p "$workdir"
           curl -fsSL -o "$workdir/$archive" "$base_url/$archive"
-          (cd "$workdir" && echo "${DESLOP_SHA256}  ${archive}" | sha256sum -c -)
+          echo "${DESLOP_SHA256}  ${workdir}/${archive}" | sha256sum -c -
           tar -xzf "$workdir/$archive" -C "$workdir" deslop-please
           echo "$workdir" >> "$GITHUB_PATH"
 

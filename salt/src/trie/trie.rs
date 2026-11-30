@@ -1176,6 +1176,7 @@ impl SubtrieChangeInfo {
     }
 }
 
+// An explicit path avoids the default `trie/trie/tests/` directory.
 #[cfg(test)]
 #[path = "trie_tests/mod.rs"]
 mod tests;

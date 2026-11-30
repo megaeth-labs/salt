@@ -1067,6 +1067,7 @@ fn compute_resize_capacity(capacity: u64, used: u64) -> u64 {
     new_capacity
 }
 
+// An explicit path avoids the default `state/state/tests/` directory.
 #[cfg(test)]
 #[path = "state_tests/mod.rs"]
 mod tests;

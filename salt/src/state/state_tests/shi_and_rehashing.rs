@@ -1,4 +1,322 @@
 use super::*;
+use crate::proof::salt_witness::create_witness;
+use rand::seq::SliceRandom;
+
+/// Common helper function to test insertion order independence.
+///
+/// Tests that a hash table produces identical results regardless of key
+/// insertion order. Supports testing both with and without bucket resizing.
+///
+/// # Arguments
+/// * `initial_capacity` - Starting bucket capacity
+/// * `num_keys` - Number of key-value pairs to insert
+/// * `num_iterations` - Number of different insertion orders to test
+fn test_insertion_order_independence(
+    initial_capacity: u64,
+    num_keys: usize,
+    num_iterations: usize,
+) {
+    // Create reference state
+    let reader = EmptySalt;
+    let mut ref_state = EphemeralSaltState::new(&reader);
+    let mut ref_updates = StateUpdates::default();
+
+    // Set up bucket with specified capacity
+    ref_state
+        .shi_rehash(TEST_BUCKET, 0, initial_capacity, &mut ref_updates)
+        .unwrap();
+
+    // Create test key-value pairs
+    let keys: Vec<Vec<u8>> = (1..=num_keys).map(|i| vec![i as u8; 32]).collect();
+    let vals: Vec<Vec<u8>> = (11..=11 + num_keys - 1)
+        .map(|i| vec![i as u8; 32])
+        .collect();
+
+    // Insert in original order to create reference state
+    for i in 0..keys.len() {
+        ref_state
+            .shi_upsert(TEST_BUCKET, &keys[i], &vals[i], &mut ref_updates)
+            .unwrap();
+    }
+
+    // Verify the final capacity matches expectation
+    let final_meta = ref_state.metadata(TEST_BUCKET, false).unwrap();
+    let final_capacity = compute_resize_capacity(initial_capacity, num_keys as u64);
+    assert_eq!(
+        final_meta.capacity, final_capacity,
+        "Expected capacity {} after inserting {} keys into bucket with initial capacity {}",
+        final_capacity, num_keys, initial_capacity
+    );
+
+    // Verify all key-value pairs are present in reference state with correct values
+    verify_all_keys_present(
+        &mut ref_state,
+        TEST_BUCKET,
+        0,
+        final_meta.capacity,
+        &keys,
+        &vals,
+    );
+
+    // Test multiple different random insertion orders
+    for iteration in 0..num_iterations {
+        let reader = EmptySalt;
+        let mut test_state = EphemeralSaltState::new(&reader);
+        let mut test_updates = StateUpdates::default();
+
+        // Set up bucket with same initial capacity
+        test_state
+            .shi_rehash(TEST_BUCKET, 0, initial_capacity, &mut test_updates)
+            .unwrap();
+
+        // Create shuffled order of indices
+        let mut indices: Vec<usize> = (0..keys.len()).collect();
+        indices.shuffle(&mut rand::rng());
+
+        // Insert in shuffled order
+        for &i in &indices {
+            test_state
+                .shi_upsert(TEST_BUCKET, &keys[i], &vals[i], &mut test_updates)
+                .unwrap();
+        }
+
+        // Verify final metadata matches reference state exactly
+        let test_meta = test_state.metadata(TEST_BUCKET, false).unwrap();
+        assert_eq!(
+            test_meta, final_meta,
+            "Iteration {}: Final metadata should match reference state",
+            iteration
+        );
+
+        // Verify all keys are accessible with correct values and locations
+        for (i, key) in keys.iter().enumerate() {
+            let ref_find = ref_state
+                .shi_find(TEST_BUCKET, 0, final_meta.capacity, key)
+                .unwrap();
+            let test_find = test_state
+                .shi_find(TEST_BUCKET, 0, final_meta.capacity, key)
+                .unwrap();
+            assert_eq!(
+                ref_find, test_find,
+                "Iteration {}: Key {} should be found in same location with same value",
+                iteration, i
+            );
+        }
+    }
+}
+
+/// Helper function to verify shi_rehash behavior for a specific configuration.
+#[cfg(not(feature = "test-bucket-resize"))]
+fn verify_rehash(
+    old_nonce: u32,
+    old_capacity: u64,
+    new_nonce: u32,
+    new_capacity: u64,
+    num_entries: usize,
+) {
+    let reader = EmptySalt;
+    let mut state = EphemeralSaltState::new(&reader);
+    let mut updates = StateUpdates::default();
+
+    // Initialize bucket with old configuration
+    state
+        .shi_rehash(TEST_BUCKET, old_nonce, old_capacity, &mut updates)
+        .unwrap();
+
+    // Create test data - deterministic for reproducibility
+    let keys: Vec<Vec<u8>> = (1..=num_entries).map(|i| vec![i as u8; 32]).collect();
+    let vals: Vec<Vec<u8>> = (100..=100 + num_entries - 1)
+        .map(|i| vec![i as u8; 32])
+        .collect();
+
+    // Insert test entries
+    for i in 0..num_entries {
+        state
+            .shi_upsert(TEST_BUCKET, &keys[i], &vals[i], &mut updates)
+            .unwrap();
+    }
+
+    // Verify initial state before rehash
+    let old_meta = state.metadata(TEST_BUCKET, false).unwrap();
+    assert_eq!(old_meta.nonce, old_nonce);
+    assert_eq!(old_meta.capacity, old_capacity);
+
+    // Perform rehash
+    let mut rehash_updates = StateUpdates::default();
+    state
+        .shi_rehash(TEST_BUCKET, new_nonce, new_capacity, &mut rehash_updates)
+        .unwrap();
+
+    // Verify metadata after rehash
+    let new_meta = state.metadata(TEST_BUCKET, false).unwrap();
+    if new_capacity < num_entries as u64 {
+        assert!(rehash_updates.data.is_empty());
+        assert_eq!(old_meta, new_meta, "Metadata should stay unchanged");
+    } else {
+        assert_eq!(new_meta.nonce, new_nonce, "Nonce should be updated");
+        assert_eq!(
+            new_meta.capacity, new_capacity,
+            "Capacity should be updated"
+        );
+    }
+
+    // Verify all entries are preserved with correct values
+    verify_all_keys_present(
+        &mut state,
+        TEST_BUCKET,
+        new_meta.nonce,
+        new_meta.capacity,
+        &keys,
+        &vals,
+    );
+
+    // Verify StateUpdates contains metadata change
+    if old_nonce != new_meta.nonce || old_capacity != new_meta.capacity {
+        let meta_key = bucket_metadata_key(TEST_BUCKET);
+        assert!(
+            rehash_updates.data.contains_key(&meta_key),
+            "Rehash should update metadata in StateUpdates"
+        );
+    }
+}
+
+/// Helper to create a key that hashes to a specific slot for testing.
+/// Uses a simple approach: tries incrementing key values until finding one
+/// that hashes to the desired slot.
+fn create_key_for_slot(ideal_slot: SlotId, nonce: u32, capacity: u64) -> Vec<u8> {
+    for i in 0..1000u32 {
+        let key = i.to_le_bytes().to_vec();
+        let hashed_key = hasher::hash_with_nonce(&key, nonce);
+        if probe(hashed_key, 0, capacity) == ideal_slot {
+            return key;
+        }
+    }
+    panic!(
+        "Could not find key for slot {} with nonce {} capacity {}",
+        ideal_slot, nonce, capacity
+    );
+}
+
+/// Helper to set up a bucket with specific entry placements for testing.
+fn setup_bucket_layout(
+    state: &mut EphemeralSaltState<impl StateReader>,
+    bucket_id: BucketId,
+    layout: Vec<(SlotId, Option<SaltValue>)>,
+) {
+    for (slot, value) in layout {
+        let salt_key = (bucket_id, slot).into();
+        state.cache.insert(salt_key, value);
+    }
+}
+
+/// Tests the fundamental inverse relationship between probe and rank functions.
+///
+/// Verifies that for any valid probe distance i:
+///   rank(probe(key, i, capacity), capacity) == i.
+/// Also tests boundary conditions, various capacities, and large hash values.
+#[test]
+fn probe_and_rank_inverse_relationship() {
+    let test_cases = [
+        // Basic cases with MIN_BUCKET_SIZE
+        (123456u64, MIN_BUCKET_SIZE as u64),
+        (0u64, MIN_BUCKET_SIZE as u64),
+        (100u64, MIN_BUCKET_SIZE as u64), // Test boundaries
+        // Different capacities
+        (42u64, 256u64),
+        (1234567890u64, 512u64),
+        (999u64, 1024u64),
+        // Maximum hash value to test overflow safety
+        (u64::MAX, 256u64),
+        // Non-power-of-2 capacities to test arbitrary capacity support
+        (42u64, 12u64),
+        (100u64, 15u64),
+        (1000u64, 25u64),
+        (12345u64, 13u64), // Prime capacity
+    ];
+
+    for (hashed_key, capacity) in test_cases {
+        for i in 0..capacity {
+            let slot_id = probe(hashed_key, i, capacity);
+
+            // Verify slot is always within bounds
+            assert!(
+                slot_id < capacity,
+                "Probe result out of bounds: key={}, i={}, slot={}, capacity={}",
+                hashed_key,
+                i,
+                slot_id,
+                capacity
+            );
+
+            // Verify inverse relationship
+            let rank_result = rank(hashed_key, slot_id, capacity);
+            assert_eq!(
+                i, rank_result as u64,
+                "probe-rank inverse failed: key={}, capacity={}, i={}, slot_id={}, rank={}",
+                hashed_key, capacity, i, slot_id, rank_result
+            );
+        }
+    }
+}
+
+/// Tests wraparound behavior when probe sequence wraps from end to beginning of bucket.
+///
+/// Focuses specifically on the wraparound mechanics using modulo arithmetic
+/// to ensure correct slot calculation when probe goes beyond capacity.
+#[test]
+fn probe_and_rank_wraparound() {
+    let capacity = 256u64;
+
+    // Test hash key that places initial position near the end
+    let hashed_key = capacity - 5; // Should start at position 251 in a 256-slot bucket
+
+    let first_slot = probe(hashed_key, 0, capacity);
+    assert_eq!(first_slot, 251, "First slot should be at position 251");
+
+    // Test explicit wraparound behavior
+    let test_cases = [
+        (0, 251), // i=0 -> slot 251
+        (1, 252), // i=1 -> slot 252
+        (2, 253), // i=2 -> slot 253
+        (3, 254), // i=3 -> slot 254
+        (4, 255), // i=4 -> slot 255
+        (5, 0),   // i=5 -> wraps to slot 0
+        (6, 1),   // i=6 -> wraps to slot 1
+        (7, 2),   // i=7 -> wraps to slot 2
+    ];
+
+    for (probe_distance, expected_slot) in test_cases {
+        let actual_slot = probe(hashed_key, probe_distance, capacity);
+        assert_eq!(
+            actual_slot, expected_slot,
+            "Wraparound failed at i={}: expected slot {}, got {}",
+            probe_distance, expected_slot, actual_slot
+        );
+    }
+}
+
+/// Tests the `compute_resize_capacity` function.
+#[test]
+#[cfg(not(feature = "test-bucket-resize"))]
+fn test_compute_resize_capacity() {
+    let test_cases = [
+        (100, 81, 200),  // Single multiplication
+        (100, 80, 100),  // Exactly at threshold
+        (100, 320, 400), // Multiple multiplications needed
+    ];
+
+    for (capacity, used, expected) in test_cases {
+        assert_eq!(compute_resize_capacity(capacity, used), expected);
+    }
+}
+
+#[test]
+#[cfg(not(feature = "test-bucket-resize"))]
+fn test_compute_resize_capacity_exact_thresholds() {
+    assert_eq!(compute_resize_capacity(256, 204), 256);
+    assert_eq!(compute_resize_capacity(256, 205), 512);
+    assert_eq!(compute_resize_capacity(256, 410), 1024);
+}
 
 /// Test insertion order independence with small bucket and no resize.
 ///
@@ -68,8 +386,6 @@ fn test_insertion_order_independence_with_resize() {
 /// holds for real-world scenarios involving all types of hash table operations.
 #[test]
 fn test_history_independence_with_mixed_operations() {
-    use rand::seq::SliceRandom;
-
     const BUCKET_CAPACITY: u64 = 10;
 
     #[derive(Clone, Debug)]
@@ -77,6 +393,21 @@ fn test_history_independence_with_mixed_operations() {
         Delete(u8),
         Update(u8, u8),
         Insert(u8, u8),
+    }
+
+    fn apply(state: &mut EphemeralSaltState<'_, MemStore>, ops: &[Op], updates: &mut StateUpdates) {
+        for op in ops {
+            match op {
+                Op::Delete(k) => {
+                    state.shi_delete(TEST_BUCKET, &[*k; 32], updates).unwrap();
+                }
+                Op::Update(k, v) | Op::Insert(k, v) => {
+                    state
+                        .shi_upsert(TEST_BUCKET, &[*k; 32], &[*v; 32], updates)
+                        .unwrap();
+                }
+            }
+        }
     }
 
     // Initial data: keys 1-6 with values 11-16
@@ -110,20 +441,7 @@ fn test_history_independence_with_mixed_operations() {
             .shi_upsert(TEST_BUCKET, &[*k; 32], &[*v; 32], &mut ref_updates)
             .unwrap();
     }
-    for op in &operations {
-        match op {
-            Op::Delete(k) => {
-                ref_state
-                    .shi_delete(TEST_BUCKET, &[*k; 32], &mut ref_updates)
-                    .unwrap();
-            }
-            Op::Update(k, v) | Op::Insert(k, v) => {
-                ref_state
-                    .shi_upsert(TEST_BUCKET, &[*k; 32], &[*v; 32], &mut ref_updates)
-                    .unwrap();
-            }
-        }
-    }
+    apply(&mut ref_state, &operations, &mut ref_updates);
     let ref_meta = ref_state.metadata(TEST_BUCKET, false).unwrap();
     let _ = ref_state.canonicalize().unwrap();
 
@@ -167,43 +485,20 @@ fn test_history_independence_with_mixed_operations() {
                 .shi_upsert(TEST_BUCKET, &[*k; 32], &[*v; 32], &mut test_updates)
                 .unwrap();
         }
-        for op in &shuffled {
-            match op {
-                Op::Delete(k) => {
-                    test_state
-                        .shi_delete(TEST_BUCKET, &[*k; 32], &mut test_updates)
-                        .unwrap();
-                }
-                Op::Update(k, v) | Op::Insert(k, v) => {
-                    test_state
-                        .shi_upsert(TEST_BUCKET, &[*k; 32], &[*v; 32], &mut test_updates)
-                        .unwrap();
-                }
-            }
-        }
+        apply(&mut test_state, &shuffled, &mut test_updates);
         let _ = test_state.canonicalize().unwrap();
 
-        // Expected final keys: 1(100), 2(12), 4(200), 5(15), 7(17), 8(18), 9(19)
-        for (k, _) in [
-            (1, 100),
-            (2, 12),
-            (4, 200),
-            (5, 15),
-            (7, 17),
-            (8, 18),
-            (9, 19),
-        ] {
-            let key = vec![k; 32];
+        for key in &expected_keys {
             let ref_find = ref_state
-                .shi_find(TEST_BUCKET, 0, ref_meta.capacity, &key)
+                .shi_find(TEST_BUCKET, 0, ref_meta.capacity, key)
                 .unwrap();
             let test_find = test_state
-                .shi_find(TEST_BUCKET, 0, ref_meta.capacity, &key)
+                .shi_find(TEST_BUCKET, 0, ref_meta.capacity, key)
                 .unwrap();
             assert_eq!(
                 ref_find, test_find,
                 "Iteration {}: Key {} mismatch",
-                iteration, k
+                iteration, key[0]
             );
         }
 
@@ -229,8 +524,6 @@ fn test_history_independence_with_mixed_operations() {
 /// Tests shi_upsert when the bucket usage count is unknown (incomplete witness).
 #[test]
 fn test_shi_upsert_without_usage_count() {
-    use crate::proof::salt_witness::create_witness;
-
     // Create SaltWitness with incomplete metadata (used: None)
     let key_to_insert = [1u8; 32];
     let hashed = hasher::hash_with_nonce(&key_to_insert, 0);
@@ -305,8 +598,6 @@ fn test_shi_upsert_recovery_when_bucket_full() {
 /// Tests shi_delete when the bucket usage count is unknown (incomplete witness).
 #[test]
 fn test_shi_delete_without_usage_count() {
-    use crate::proof::salt_witness::create_witness;
-
     // Create a witness with two known slots: an existing key and an empty
     // slot next to it
     let existing_key = [1u8; 32];
@@ -336,6 +627,70 @@ fn test_shi_delete_without_usage_count() {
 
     // Deletion should always create a -1 delta entry
     assert_eq!(state.usage_count_delta.get(&TEST_BUCKET), Some(&-1));
+}
+
+/// Load-bearing check for the two `shi_upsert` equivalence suppressions
+/// (`> with >=` and `/ with %`), both of which assume a same-capacity +
+/// same-nonce `shi_rehash` produces no net observable state change. Pinning
+/// that invariant here means a future drift in `shi_rehash` internals turns
+/// this test red instead of being silently absorbed by those suppressions.
+/// (Troublor, PR #145)
+#[test]
+fn same_cap_same_nonce_rehash_is_observably_net_empty() {
+    let store = MemStore::new();
+    let kvs = create_same_bucket_test_data(3);
+    let updates = EphemeralSaltState::new(&store)
+        .update_fin(kvs.iter().map(|(k, v)| (k, v)))
+        .unwrap();
+    store.update_state(updates);
+
+    let bucket_id = hasher::bucket_id(&kvs[0].0);
+    let meta = store.metadata(bucket_id).unwrap();
+
+    // Full observable-state snapshot (state kvs + trie) before the rehash.
+    let before = format!("{store:?}");
+
+    let mut state = EphemeralSaltState::new(&store);
+    let mut rehash_updates = StateUpdates::default();
+    state
+        .shi_rehash(bucket_id, meta.nonce, meta.capacity, &mut rehash_updates)
+        .unwrap();
+    store.update_state(rehash_updates);
+
+    assert_eq!(
+        before,
+        format!("{store:?}"),
+        "same-cap same-nonce shi_rehash must leave observable state unchanged"
+    );
+}
+
+/// The shi_upsert resize trigger `used > capacity * PCT / 100` must fire only
+/// *strictly above* the load factor. At/below it, `compute_resize_capacity`
+/// keeps the same capacity, so the committed state is unchanged either way —
+/// but a spurious `shi_rehash` still marks the bucket in the public
+/// `rehashed_buckets` set. `> -> >=` fires it at exactly the threshold, and
+/// `/ -> %` collapses the threshold (to `capacity * PCT % 100`) so it fires
+/// far too early. Filling a bucket to exactly the threshold with `update()`
+/// (no canonicalize, which would clear the set) must leave it unmarked.
+/// (codex, PR #145)
+// Depends on the production load-factor threshold (80%); the
+// `test-bucket-resize` feature swaps it for a 1% env-driven value, so gate
+// it out there, matching the other threshold-sensitive tests. The mutation
+// gate runs with `--features parallel`, so this still kills the mutants.
+#[cfg(not(feature = "test-bucket-resize"))]
+#[test]
+fn shi_upsert_does_not_rehash_at_the_load_factor_threshold() {
+    use crate::constant::BUCKET_RESIZE_LOAD_FACTOR_PCT;
+    let threshold = MIN_BUCKET_SIZE as u64 * BUCKET_RESIZE_LOAD_FACTOR_PCT / 100;
+    let kvs = create_same_bucket_test_data(threshold as usize);
+    let store = MemStore::new();
+    let mut state = EphemeralSaltState::new(&store);
+    state.update(kvs.iter().map(|(k, v)| (k, v))).unwrap();
+
+    assert!(
+        state.rehashed_buckets.is_empty(),
+        "a bucket at exactly the load-factor threshold must not be rehashed"
+    );
 }
 
 /// Comprehensive test for shi_rehash method covering various scenarios.
@@ -453,7 +808,6 @@ fn test_shi_rehash_too_small_capacity_has_no_side_effects() {
 /// keys, and different termination conditions.
 #[test]
 fn test_shi_find() {
-    use hashbrown::HashSet;
     let mut state = EphemeralSaltState::new(&EmptySalt);
     let mut updates = StateUpdates::default();
     state
@@ -736,76 +1090,4 @@ fn test_shi_next_scans_all_slots() {
     // Should return None after checking all remaining slots
     // because all entries are at their ideal positions
     assert_eq!(result, None);
-}
-
-/// Tests the `update_value` method for correct state tracking and cache updates.
-///
-/// Verifies that `update_value` properly handles all value transition scenarios:
-/// - Insert (None → Some): Records new entry in StateUpdates
-/// - Update (Some → Some): Tracks value changes with original old_value
-/// - Delete (Some → None): Completes insert/delete roundtrip by removing from StateUpdates
-/// - No-ops (None → None, Some → Same): Skips recording when values are identical
-#[test]
-fn test_update_value() {
-    let reader = EmptySalt;
-    let mut state = EphemeralSaltState::new(&reader);
-    let mut updates = StateUpdates::default();
-    let key = (TEST_BUCKET, 1).into();
-    let val1 = Some(SaltValue::new(&[1; 32], &[2; 32]));
-    let val2 = Some(SaltValue::new(&[3; 32], &[4; 32]));
-
-    // None → Some (insert)
-    state.update_value(&mut updates, key, None, val1.clone());
-    assert_eq!(updates.data.get(&key), Some(&(None, val1.clone())));
-    assert_eq!(state.usage_count_delta.get(&TEST_BUCKET), Some(&1));
-
-    // Some → Some different (update)
-    state.update_value(&mut updates, key, val1.clone(), val2.clone());
-    assert_eq!(updates.data.get(&key), Some(&(None, val2.clone())));
-    assert_eq!(state.usage_count_delta.get(&TEST_BUCKET), Some(&1));
-
-    // Some → None (delete)
-    state.update_value(&mut updates, key, val2, None);
-    assert_eq!(updates.data.get(&key), None); // Full roundtrip
-    assert_eq!(state.usage_count_delta.get(&TEST_BUCKET), Some(&0));
-
-    // No-op cases (no updates recorded)
-    let prev_len = updates.data.len();
-    state.update_value(&mut updates, key, None, None);
-    state.update_value(&mut updates, key, val1.clone(), val1);
-    assert_eq!(updates.data.len(), prev_len);
-    assert_eq!(state.usage_count_delta.get(&TEST_BUCKET), Some(&0));
-}
-
-#[test]
-fn debug_formats_entries_and_handles_malformed_value_without_panicking() {
-    let reader = EmptySalt;
-    let mut state = EphemeralSaltState::new(&reader);
-
-    let meta_key = bucket_metadata_key(TEST_BUCKET);
-    let data_key = SaltKey::from((TEST_BUCKET, 1));
-    let deleted_key = SaltKey::from((TEST_BUCKET, 2));
-    let malformed_key = SaltKey::from((TEST_BUCKET, 3));
-
-    state
-        .cache
-        .insert(meta_key, Some(BucketMeta::default().into()));
-    state
-        .cache
-        .insert(data_key, Some(SaltValue::new(b"k", b"v")));
-    state.cache.insert(deleted_key, None);
-    // Header claims 200 + 200 bytes (> MAX_SALT_VALUE_BYTES); Debug must not panic.
-    let mut malformed = SaltValue::new(b"x", b"y");
-    malformed.data[0] = 200;
-    malformed.data[1] = 200;
-    state.cache.insert(malformed_key, Some(malformed));
-
-    let output = format!("{state:?}");
-    assert!(output.contains("[METADATA]"), "{output}");
-    assert!(output.contains("Plain Key: \"k\""), "{output}");
-    assert!(output.contains("-> DELETED"), "{output}");
-    assert!(
-        output.contains("[MALFORMED] key_len: 200, value_len: 200"),
-        "{output}"
-    );
 }
