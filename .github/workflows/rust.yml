@@ -238,6 +238,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       DESLOP_VERSION: 0.2.0
+      DESLOP_SHA256: af80470b3d7cccb7218e066f8d505d72492d00fc1736c5843955badbeef2ac0d
     steps:
       - name: Checkout sources
         uses: actions/checkout@v4
@@ -252,8 +253,7 @@ jobs:
           workdir="$RUNNER_TEMP/deslop-please"
           mkdir -p "$workdir"
           curl -fsSL -o "$workdir/$archive" "$base_url/$archive"
-          curl -fsSL -o "$workdir/$archive.sha256" "$base_url/$archive.sha256"
-          (cd "$workdir" && sha256sum -c "$archive.sha256")
+          (cd "$workdir" && echo "${DESLOP_SHA256}  ${archive}" | sha256sum -c -)
           tar -xzf "$workdir/$archive" -C "$workdir" deslop-please
           echo "$workdir" >> "$GITHUB_PATH"
 
