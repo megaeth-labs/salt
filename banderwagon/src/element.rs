@@ -1,6 +1,8 @@
 use crate::decoder_arithmetic::{
-    denominator, numerator, subgroup_check, ChunkDecode, LaneDecoder, CHUNK, TASK_CHUNKS,
+    decode_uncompressed_unchecked, denominator, numerator, subgroup_check, ChunkDecode,
+    LaneDecoder, CHUNK, TASK_CHUNKS,
 };
+use crate::windowed::LaneMsm;
 use ark_ec::{CurveGroup, PrimeGroup};
 use ark_ed_on_bls12_381_bandersnatch::{EdwardsAffine, EdwardsProjective, Fq};
 use ark_ff::{serial_batch_inversion_and_mul, Field, One, Zero};
@@ -319,19 +321,7 @@ impl Element {
     /// [`from_bytes()`]: Element::from_bytes
     /// [`to_bytes_uncompressed()`]: Element::to_bytes_uncompressed
     pub fn from_bytes_unchecked_uncompressed(bytes: [u8; 64]) -> Self {
-        let point = EdwardsProjective::deserialize_uncompressed_unchecked(&bytes[..])
-            .expect("could not deserialize byte array into a point");
-
-        // Check element validity in debug builds
-        debug_assert!(
-            {
-                let affine = EdwardsAffine::from(point);
-                affine.is_on_curve() && subgroup_check(affine.x.square())
-            },
-            "Receive invalid Banderwagon element"
-        );
-
-        Self(point)
+        Self(decode_uncompressed_unchecked(&bytes))
     }
 
     pub fn prime_subgroup_generator() -> Element {
@@ -915,8 +905,6 @@ fn task_len(total: usize, threads: usize, lanes: bool) -> usize {
 /// The size compared is the MSM's own input, after a proof check has coalesced repeated
 /// commitments, not the number of proof queries.
 const LANE_MSM_MIN_POINTS: usize = 256;
-
-type LaneMsm = fn(&[EdwardsAffine], &[Fr]) -> EdwardsProjective;
 
 /// The vector MSM where this host has it: the lane module is compiled (`x86_64` with `std`) and
 /// the CPU reports AVX-512 IFMA.

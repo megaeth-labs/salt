@@ -25,11 +25,9 @@
 //! Group additions are the unified twisted-Edwards formulas in extended coordinates (Hisil–Wong–Carter–
 //! Dawson 2008, `a = -5`): mixed addition 9 lane products, full addition 11.
 #![allow(clippy::needless_range_loop)]
-/// The vector multi-scalar multiplication handed out by [`lane_msm`].
-pub(crate) type LaneMsm = fn(&[EdwardsAffine], &[Fr]) -> EdwardsProjective;
 use crate::ifma::*;
 use crate::spread::spread_groups;
-use crate::windowed::{bucket_len, combine_windows, make_digits};
+use crate::windowed::{bucket_len, combine_windows, make_digits, LaneMsm};
 use crate::Fq;
 use ark_ec::twisted_edwards::TECurveConfig;
 use ark_ed_on_bls12_381_bandersnatch::{BandersnatchConfig, EdwardsAffine, EdwardsProjective, Fr};

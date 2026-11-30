@@ -15,6 +15,11 @@ pub const DEFAULT_PRECOMP_WINDOW_SIZE: usize = 11;
 /// builds: at window 11 they add 201.5 MB to those points.
 pub const LANE_PRECOMP_WINDOW_SIZE: usize = 7;
 
+/// Multiplications per vector register in the lane path of
+/// [`Committer::mul_index_batch`](crate::salt_committer::Committer::mul_index_batch). The lane
+/// kernels and the committer's split into parallel tasks both go by it.
+pub(crate) const LANES: usize = 8;
+
 /// The committer window for this host: [`LANE_PRECOMP_WINDOW_SIZE`] where the lane path runs,
 /// [`DEFAULT_PRECOMP_WINDOW_SIZE`] everywhere else.
 pub fn precomp_window_size() -> usize {

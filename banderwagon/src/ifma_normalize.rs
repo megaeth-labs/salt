@@ -436,17 +436,7 @@ fn records_to_scalars<const CHECKED: bool>(records: &[[u8; 64]], out: &mut [Fr])
                     );
                 }
                 #[cfg(debug_assertions)]
-                {
-                    use ark_serialize::CanonicalDeserialize;
-                    let point = EdwardsProjective::deserialize_uncompressed_unchecked(&bytes[..])
-                        .expect("could not deserialize byte array into a point");
-                    let affine = EdwardsAffine::from(point);
-                    debug_assert!(
-                        affine.is_on_curve()
-                            && crate::decoder_arithmetic::subgroup_check(affine.x.square()),
-                        "Receive invalid Banderwagon element"
-                    );
-                }
+                let _ = crate::decoder_arithmetic::decode_uncompressed_unchecked(bytes);
             }
         }
         let n = blk.len() / 8;
