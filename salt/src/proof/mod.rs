@@ -48,8 +48,8 @@
 //!
 //! # Submodules
 //!
-//! - [`prover`]: Core proof generation logic, including IPA multi-point proofs and
-//!   commitment serialization. Handles the cryptographic heavy lifting for creating proofs.
+//! - [`prover`]: Core proof generation logic, including IPA multi-point proofs. Handles the
+//!   cryptographic heavy lifting for creating proofs.
 //!
 //! - [`salt_witness`]: Low-level witness structure containing authenticated state subsets
 //!   with cryptographic proofs. Enforces security properties against state manipulation.

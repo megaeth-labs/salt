@@ -47,9 +47,8 @@ use crate::{
 };
 use core::cmp::Ordering;
 use hashbrown::{hash_map::Entry, HashMap, HashSet};
-use hex;
 use std::collections::BTreeMap;
-use std::{format, string::String, vec::Vec};
+use std::vec::Vec;
 
 /// A non-persistent SALT state snapshot that buffers modifications in memory.
 ///
@@ -103,7 +102,7 @@ pub struct EphemeralSaltState<'a, Store> {
 
 impl<'a, Store> EphemeralSaltState<'a, Store> {
     /// Consumes this state view and yields every key it read or wrote.
-    pub fn into_accessed_keys(self) -> impl Iterator<Item = SaltKey> {
+    pub(crate) fn into_accessed_keys(self) -> impl Iterator<Item = SaltKey> {
         self.cache.into_keys()
     }
 }
@@ -126,39 +125,16 @@ impl<'a, Store> std::fmt::Debug for EphemeralSaltState<'a, Store> {
         sorted_entries.sort_by_key(|(key, _)| key.0);
 
         for (key, value) in sorted_entries {
-            let key_info = format!(
-                "  Key: {} (bucket: {}, slot: {})",
+            write!(
+                f,
+                "  Key: {} (bucket: {}, slot: {}) -> ",
                 key.0,
                 key.bucket_id(),
                 key.slot_id()
-            );
+            )?;
             match value {
-                Some(val) => {
-                    write!(f, "{}", key_info)?;
-                    if key.is_in_meta_bucket() {
-                        match BucketMeta::try_from(val) {
-                            Ok(meta) => writeln!(
-                                f,
-                                " [METADATA]\n    Nonce: {}\n    Capacity: {}\n    Used: {:?}",
-                                meta.nonce, meta.capacity, meta.used
-                            )?,
-                            Err(_) => writeln!(
-                                f,
-                                " [METADATA - DECODE ERROR]\n    Raw Value: {}",
-                                hex::encode(&val.data[..val.data_len()])
-                            )?,
-                        }
-                    } else {
-                        writeln!(
-                            f,
-                            "\n    Raw Value: {}\n    Plain Key: {:?}\n    Plain Value: {:?}",
-                            hex::encode(&val.data[..val.data_len()]),
-                            String::from_utf8_lossy(val.key()),
-                            String::from_utf8_lossy(val.value())
-                        )?
-                    }
-                }
-                None => writeln!(f, "{} -> DELETED", key_info)?,
+                Some(val) => writeln!(f, "{}", describe_value(key, val))?,
+                None => writeln!(f, "DELETED")?,
             }
         }
 

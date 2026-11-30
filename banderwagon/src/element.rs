@@ -1,6 +1,7 @@
 use crate::decoder_arithmetic::{
-    denominator, numerator, subgroup_check, ChunkDecode, LaneDecoder, CHUNK, TASK_CHUNKS,
+    decode_uncompressed_unchecked, denominator, numerator, subgroup_check,
 };
+use crate::lanes::{ChunkDecode, LaneDecoder, LaneMsm, CHUNK, TASK_CHUNKS};
 use ark_ec::{CurveGroup, PrimeGroup};
 use ark_ed_on_bls12_381_bandersnatch::{EdwardsAffine, EdwardsProjective, Fq};
 use ark_ff::{serial_batch_inversion_and_mul, Field, One, Zero};
@@ -319,19 +320,7 @@ impl Element {
     /// [`from_bytes()`]: Element::from_bytes
     /// [`to_bytes_uncompressed()`]: Element::to_bytes_uncompressed
     pub fn from_bytes_unchecked_uncompressed(bytes: [u8; 64]) -> Self {
-        let point = EdwardsProjective::deserialize_uncompressed_unchecked(&bytes[..])
-            .expect("could not deserialize byte array into a point");
-
-        // Check element validity in debug builds
-        debug_assert!(
-            {
-                let affine = EdwardsAffine::from(point);
-                affine.is_on_curve() && subgroup_check(affine.x.square())
-            },
-            "Receive invalid Banderwagon element"
-        );
-
-        Self(point)
+        Self(decode_uncompressed_unchecked(&bytes))
     }
 
     pub fn prime_subgroup_generator() -> Element {
@@ -512,8 +501,7 @@ impl Element {
     /// [`Element::batch_to_commitments`] on the scalar field arithmetic: ark's batch normalization,
     /// then the canonical bytes of each affine point.
     pub(crate) fn batch_to_commitments_scalar(elements: &[Element]) -> Vec<[u8; 64]> {
-        let points: Vec<_> = elements.iter().map(|e| e.0).collect();
-        EdwardsProjective::normalize_batch(&points)
+        EdwardsProjective::normalize_batch(projective_points(elements))
             .into_iter()
             .map(affine_to_canonical_bytes)
             .collect()
@@ -533,28 +521,16 @@ impl Element {
 
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     unsafe fn batch_map_to_scalar_field_lanes(elements: &[Element], out: &mut [Fr]) {
-        // SAFETY: `Element` is `#[repr(transparent)]` over `EdwardsProjective`.
-        let raw = unsafe {
-            core::slice::from_raw_parts(
-                elements.as_ptr().cast::<EdwardsProjective>(),
-                elements.len(),
-            )
-        };
+        let points = projective_points(elements);
         // SAFETY: caller (`on_lanes`) verified `crate::ifma::available()`.
-        unsafe { crate::ifma_normalize::batch_map_to_scalar_field(raw, out) };
+        unsafe { crate::ifma_normalize::batch_map_to_scalar_field(points, out) };
     }
 
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     unsafe fn batch_to_commitments_lanes(elements: &[Element], out: &mut [[u8; 64]]) {
-        // SAFETY: `Element` is `#[repr(transparent)]` over `EdwardsProjective`.
-        let raw = unsafe {
-            core::slice::from_raw_parts(
-                elements.as_ptr().cast::<EdwardsProjective>(),
-                elements.len(),
-            )
-        };
+        let points = projective_points(elements);
         // SAFETY: caller (`on_lanes`) verified `crate::ifma::available()`.
-        unsafe { crate::ifma_normalize::batch_to_commitments(raw, out) };
+        unsafe { crate::ifma_normalize::batch_to_commitments(points, out) };
     }
 
     pub fn zero() -> Element {
@@ -754,21 +730,27 @@ impl AffineElement {
 
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     unsafe fn batch_map_to_scalar_field_lanes(elements: &[AffineElement], out: &mut [Fr]) {
-        // SAFETY: `AffineElement` is `#[repr(transparent)]` over `EdwardsAffine`.
-        let raw = unsafe {
-            core::slice::from_raw_parts(elements.as_ptr().cast::<EdwardsAffine>(), elements.len())
-        };
+        let points = affine_points(elements);
         // SAFETY: caller (`on_lanes`) verified `crate::ifma::available()`.
-        unsafe { crate::ifma_normalize::batch_map_to_scalar_field_affine(raw, out) };
+        unsafe { crate::ifma_normalize::batch_map_to_scalar_field_affine(points, out) };
     }
+}
+
+/// The curve points `elements` wrap, in place.
+fn projective_points(elements: &[Element]) -> &[EdwardsProjective] {
+    // SAFETY: `Element` is `#[repr(transparent)]` over `EdwardsProjective`.
+    unsafe { core::slice::from_raw_parts(elements.as_ptr().cast(), elements.len()) }
+}
+
+/// The affine curve points `elements` wrap, in place.
+fn affine_points(elements: &[AffineElement]) -> &[EdwardsAffine] {
+    // SAFETY: `AffineElement` is `#[repr(transparent)]` over `EdwardsAffine`.
+    unsafe { core::slice::from_raw_parts(elements.as_ptr().cast(), elements.len()) }
 }
 
 /// [`multi_scalar_mul`] on affine bases: no conversion, the bases as they are.
 pub fn multi_scalar_mul_affine(bases: &[AffineElement], scalars: &[Fr]) -> Element {
-    // SAFETY: `AffineElement` is `repr(transparent)` over `EdwardsAffine`.
-    let bases: &[EdwardsAffine] =
-        unsafe { core::slice::from_raw_parts(bases.as_ptr() as *const EdwardsAffine, bases.len()) };
-    Element(msm(bases, scalars))
+    Element(msm(affine_points(bases), scalars))
 }
 
 /// Canonicalizes an affine point and serializes it to 64 bytes.
@@ -915,8 +897,6 @@ fn task_len(total: usize, threads: usize, lanes: bool) -> usize {
 /// The size compared is the MSM's own input, after a proof check has coalesced repeated
 /// commitments, not the number of proof queries.
 const LANE_MSM_MIN_POINTS: usize = 256;
-
-type LaneMsm = fn(&[EdwardsAffine], &[Fr]) -> EdwardsProjective;
 
 /// The vector MSM where this host has it: the lane module is compiled (`x86_64` with `std`) and
 /// the CPU reports AVX-512 IFMA.

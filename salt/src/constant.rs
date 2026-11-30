@@ -19,7 +19,7 @@
 //!            / | \      / | \       [256 children each]
 //!         Buckets    Buckets ...    [16,777,216 total]
 //! ```
-pub use crate::types::{default_commitment, ROOT_NODE_ID, STARTING_NODE_ID};
+pub use crate::node_addressing::{default_commitment, ROOT_NODE_ID, STARTING_NODE_ID};
 
 // ============================================================================
 // Bucket Size Constants
@@ -51,6 +51,19 @@ pub const META_BUCKET_SIZE: usize = MIN_BUCKET_SIZE;
 /// at 2^39, because capacities only ever double up from `MIN_BUCKET_SIZE`.
 pub const MAX_BUCKET_SIZE: u64 =
     1 << ((MAX_SUBTREE_LEVELS - 1) * TRIE_WIDTH_BITS + MIN_BUCKET_SIZE_BITS);
+
+// `MAX_BUCKET_SIZE` is derived from the subtree shape while `BUCKET_SLOT_BITS` is the
+// `SaltKey` layout; tie them together at compile time so neither can drift.
+const _: () = {
+    // The shift form above is the segment count times the segment size.
+    assert!(
+        MAX_BUCKET_SIZE
+            == (TRIE_WIDTH as u64).pow((MAX_SUBTREE_LEVELS - 1) as u32) * MIN_BUCKET_SIZE as u64
+    );
+    // Every slot index of a maximally expanded bucket fits the slot field, and the
+    // largest one is exactly `BUCKET_SLOT_ID_MASK`.
+    assert!(MAX_BUCKET_SIZE == 1 << BUCKET_SLOT_BITS);
+};
 
 // ============================================================================
 // Trie Structure Constants
@@ -93,6 +106,8 @@ pub const MAIN_TRIE_LEVELS: usize = 4;
 /// - Each segment holds exactly 256 consecutive slots
 /// - The root position depends on capacity (see subtree_root_level function)
 pub const MAX_SUBTREE_LEVELS: usize = 5;
+/// Metadata buckets never expand, so their subtree always has 1 level.
+pub(crate) const METADATA_BUCKET_LEVEL: u8 = 1;
 /// Number of bits to represent the trie width (branching factor).
 pub const TRIE_WIDTH_BITS: usize = 8;
 
@@ -156,40 +171,6 @@ pub const BUCKET_RESIZE_MULTIPLIER: u64 = 2;
 /// Size of the evaluation domain for polynomial commitments. 256 matches our trie
 /// branching factor for efficient proof generation.
 pub const DOMAIN_SIZE: usize = 256;
-
-/// Calculates the root level of a bucket's subtree based on its capacity.
-///
-/// Bucket subtrees grow upward from level 4 (leaf segments) toward level 0 as capacity increases:
-/// ```text
-/// capacity ≤ 256                    → level 4   (single segment leaf)
-/// capacity ≤ 2^16 (65,536)          → level 3   over up to 256 leaves
-/// capacity ≤ 2^24 (16,777,216)      → level 2   over up to 65,536 leaves
-/// capacity ≤ 2^32 (4,294,967,296)   → level 1   over up to 16,777,216 leaves
-/// capacity ≤ 2^40 (1,099,511,627,776) → level 0 over up to 4,294,967,296 leaves
-/// ```
-///
-/// The last row is the ceiling, [`MAX_BUCKET_SIZE`].
-///
-/// # Arguments
-/// * `capacity` - The total number of slots the bucket needs to accommodate. Callers
-///   must keep it at or below `MAX_BUCKET_SIZE`; past that `level` underflows (a
-///   panic in debug builds, a wrap in release builds).
-///
-/// # Returns
-/// The subtree level (0-4) that should serve as the root for this capacity
-pub(crate) fn subtree_root_level(mut capacity: u64) -> usize {
-    // Start from the deepest possible level
-    let mut level = MAX_SUBTREE_LEVELS - 1;
-
-    // Work upward until capacity fits in a single level
-    // Each level up can handle 256x more slots
-    while capacity > MIN_BUCKET_SIZE as u64 {
-        level -= 1; // Move up one level
-        capacity = (capacity + MIN_BUCKET_SIZE as u64 - 1) >> MIN_BUCKET_SIZE_BITS;
-    }
-
-    level
-}
 
 #[cfg(test)]
 mod tests {

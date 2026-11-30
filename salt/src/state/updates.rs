@@ -1,5 +1,5 @@
 //! Tracks state changes in SALT with before/after values for atomic updates and rollbacks.
-use crate::types::{write_salt_value, SaltError, SaltKey, SaltValue, UnchainedTransition};
+use crate::types::{describe_value, SaltError, SaltKey, SaltValue, UnchainedTransition};
 use derive_more::Deref;
 use serde::{Deserialize, Serialize};
 use std::collections::{btree_map::Entry, BTreeMap};
@@ -165,10 +165,7 @@ impl std::fmt::Debug for StateUpdates {
             ] {
                 write!(f, "    {}: ", label)?;
                 match value {
-                    Some(val) => {
-                        write_salt_value(f, key, val)?;
-                        writeln!(f)?;
-                    }
+                    Some(val) => writeln!(f, "{}", describe_value(key, val))?,
                     None => writeln!(f, "{}", none_msg)?,
                 }
             }

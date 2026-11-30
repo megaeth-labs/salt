@@ -67,8 +67,8 @@ unsafe fn load_xyz(c: &Ctx, pts: *const EdwardsProjective) -> (L5, L5, L5) {
     let mut lo = [_mm512_setzero_si512(); 8];
     let mut hi = [_mm512_setzero_si512(); 8];
     for i in 0..8 {
-        // SAFETY: an `Element` is 128 bytes (asserted above), so these are the two halves of
-        // point `i` of the eight the caller vouches for.
+        // SAFETY: an `EdwardsProjective` is 128 bytes (asserted above), so these are the two
+        // halves of point `i` of the eight the caller vouches for.
         unsafe {
             lo[i] = _mm512_loadu_si512(base.add(128 * i) as *const _);
             hi[i] = _mm512_loadu_si512(base.add(128 * i + 64) as *const _);
@@ -436,17 +436,7 @@ fn records_to_scalars<const CHECKED: bool>(records: &[[u8; 64]], out: &mut [Fr])
                     );
                 }
                 #[cfg(debug_assertions)]
-                {
-                    use ark_serialize::CanonicalDeserialize;
-                    let point = EdwardsProjective::deserialize_uncompressed_unchecked(&bytes[..])
-                        .expect("could not deserialize byte array into a point");
-                    let affine = EdwardsAffine::from(point);
-                    debug_assert!(
-                        affine.is_on_curve()
-                            && crate::decoder_arithmetic::subgroup_check(affine.x.square()),
-                        "Receive invalid Banderwagon element"
-                    );
-                }
+                let _ = crate::decoder_arithmetic::decode_uncompressed_unchecked(bytes);
             }
         }
         let n = blk.len() / 8;

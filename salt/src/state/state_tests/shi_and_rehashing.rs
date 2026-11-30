@@ -776,3 +776,36 @@ fn test_update_value() {
     assert_eq!(updates.data.len(), prev_len);
     assert_eq!(state.usage_count_delta.get(&TEST_BUCKET), Some(&0));
 }
+
+#[test]
+fn debug_formats_entries_and_handles_malformed_value_without_panicking() {
+    let reader = EmptySalt;
+    let mut state = EphemeralSaltState::new(&reader);
+
+    let meta_key = bucket_metadata_key(TEST_BUCKET);
+    let data_key = SaltKey::from((TEST_BUCKET, 1));
+    let deleted_key = SaltKey::from((TEST_BUCKET, 2));
+    let malformed_key = SaltKey::from((TEST_BUCKET, 3));
+
+    state
+        .cache
+        .insert(meta_key, Some(BucketMeta::default().into()));
+    state
+        .cache
+        .insert(data_key, Some(SaltValue::new(b"k", b"v")));
+    state.cache.insert(deleted_key, None);
+    // Header claims 200 + 200 bytes (> MAX_SALT_VALUE_BYTES); Debug must not panic.
+    let mut malformed = SaltValue::new(b"x", b"y");
+    malformed.data[0] = 200;
+    malformed.data[1] = 200;
+    state.cache.insert(malformed_key, Some(malformed));
+
+    let output = format!("{state:?}");
+    assert!(output.contains("[METADATA]"), "{output}");
+    assert!(output.contains("Plain Key: \"k\""), "{output}");
+    assert!(output.contains("-> DELETED"), "{output}");
+    assert!(
+        output.contains("[MALFORMED] key_len: 200, value_len: 200"),
+        "{output}"
+    );
+}

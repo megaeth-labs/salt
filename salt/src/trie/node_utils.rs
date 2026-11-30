@@ -146,7 +146,6 @@
 //! ## Bucket Functions
 //!
 //! - `bucket_root_node_id`: Get the main trie node ID for a bucket
-//! - `subtree_root_level`: Determine subtree depth needed for capacity
 //!
 //! ## Subtree Functions
 //!
@@ -363,8 +362,6 @@ pub(crate) fn subtree_leaf_start_key(node_id: &NodeId) -> SaltKey {
     // Combine bucket and slot components into final SaltKey
     SaltKey(bucket_id + slot_id)
 }
-
-pub(crate) use crate::constant::subtree_root_level;
 
 #[cfg(test)]
 mod tests {
@@ -714,40 +711,6 @@ mod tests {
             // Start key should be the first slot in the 256-slot range
             let expected_start_slot = (slot_id / 256) * 256;
             assert_eq!(start_key, SaltKey::from((bucket_id, expected_start_slot)));
-        }
-    }
-
-    /// Tests the subtree_root_level function for various capacity values.
-    ///
-    /// Verifies that the function returns the correct subtree level based on
-    /// capacity thresholds and level transitions.
-    #[test]
-    fn test_subtree_root_level() {
-        // Test cases: (capacity, expected_level)
-        let cases = [
-            (1, 4),          // Single slot → deepest level
-            (256, 4),        // Exactly one leaf node
-            (257, 3),        // Just over one leaf → level 3
-            (65536, 3),      // 256^2 slots → still level 3
-            (65537, 2),      // Just over 256^2 → level 2
-            (16777216, 2),   // 256^3 slots → still level 2
-            (16777217, 1),   // Just over 256^3 → level 1
-            (4294967296, 1), // 256^4 slots → still level 1
-            (4294967297, 0), // Just over 256^4 → root level
-            // The top of the range: a maximally expanded bucket is rooted at level 0
-            // over 2^32 segments of 256 slots. Anything larger has nowhere to go.
-            (1 << 39, 0),             // largest capacity the old bound allowed
-            (MAX_BUCKET_SIZE - 1, 0), // BUCKET_SLOT_ID_MASK
-            (MAX_BUCKET_SIZE, 0),     // 2^40 — still fits the full subtree
-        ];
-
-        for (capacity, expected) in cases {
-            assert_eq!(
-                subtree_root_level(capacity),
-                expected,
-                "capacity={}",
-                capacity
-            );
         }
     }
 }

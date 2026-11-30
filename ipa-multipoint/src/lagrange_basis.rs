@@ -18,6 +18,9 @@ impl Add<LagrangeBasis> for LagrangeBasis {
     type Output = LagrangeBasis;
 
     fn add(self, rhs: LagrangeBasis) -> Self::Output {
+        if self.domain == 0 {
+            return rhs;
+        }
         self + &rhs
     }
 }
@@ -97,6 +100,9 @@ impl Sub<LagrangeBasis> for LagrangeBasis {
     type Output = LagrangeBasis;
 
     fn sub(self, rhs: LagrangeBasis) -> Self::Output {
+        if self.domain == 0 {
+            return -rhs;
+        }
         self - &rhs
     }
 }
@@ -466,6 +472,9 @@ mod tests {
             LagrangeBasis::new(vec![Fr::from(7u64), Fr::from(15u64)])
         );
         assert_eq!(&a - &b, a.clone() - b.clone());
+        assert_eq!(LagrangeBasis::zero() + b.clone(), b);
+        assert_eq!(a.clone() + LagrangeBasis::zero(), a);
+        assert_eq!(LagrangeBasis::zero() - b.clone(), -(&b));
         assert_eq!(LagrangeBasis::zero() - &b, -(&b));
         assert_eq!(a.clone() - LagrangeBasis::zero(), a);
         assert!(LagrangeBasis::zero().is_empty());
@@ -483,16 +492,15 @@ mod tests {
         poly.add_scaled_into(Fr::from(3u64), &mut acc);
         assert_eq!(acc, [Fr::from(7u64), Fr::from(25u64)]);
 
+        // a negated value too, so that the high limbs are nonzero
+        let poly = LagrangeBasis::new(vec![Fr::from(2u64), -Fr::from(5u64)]);
         let mut out = [0u8; 64];
         poly.write_le_bytes(&mut out);
-        let mut expected = [0u8; 64];
-        for (dst, limb) in expected
-            .chunks_exact_mut(8)
-            .zip(poly.values().iter().flat_map(|v| v.into_bigint().0))
-        {
-            dst.copy_from_slice(&limb.to_le_bytes());
+        for (bytes, value) in out.chunks_exact(32).zip(poly.values()) {
+            let mut expected = [0u8; 32];
+            value.serialize_compressed(&mut expected[..]).unwrap();
+            assert_eq!(bytes, expected);
         }
-        assert_eq!(out, expected);
     }
 
     // Taken from sapling-crypto -- O(n^2)

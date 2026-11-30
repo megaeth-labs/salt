@@ -7,13 +7,16 @@
 //! - [`NodeId`]: 64-bit identifiers for trie nodes
 //! - Cryptographic types: [`CommitmentBytes`] and [`ScalarBytes`]
 
-use core::fmt;
 use core::ops::RangeInclusive;
-use std::boxed::Box;
+use std::{
+    boxed::Box,
+    format,
+    string::{String, ToString},
+};
 
 use crate::constant::{
-    BUCKET_SLOT_BITS, BUCKET_SLOT_ID_MASK, MAIN_TRIE_LEVELS, MAX_BUCKET_SIZE, MAX_SUBTREE_LEVELS,
-    MIN_BUCKET_SIZE, MIN_BUCKET_SIZE_BITS, NUM_BUCKETS, NUM_META_BUCKETS, TRIE_WIDTH,
+    BUCKET_SLOT_BITS, BUCKET_SLOT_ID_MASK, MAX_BUCKET_SIZE, MAX_SUBTREE_LEVELS, MIN_BUCKET_SIZE,
+    MIN_BUCKET_SIZE_BITS, NUM_BUCKETS, NUM_META_BUCKETS, TRIE_WIDTH,
 };
 use derive_more::{Deref, DerefMut};
 
@@ -71,89 +74,53 @@ pub struct UnchainedTransition {
     pub actual: Option<SaltValue>,
 }
 
-/// Writes `bytes` as lowercase hex without heap allocation.
-fn write_hex(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut buf = [0u8; MAX_SALT_VALUE_BYTES * 2];
-    debug_assert!(bytes.len() <= MAX_SALT_VALUE_BYTES);
-    for (dst, &byte) in buf.chunks_exact_mut(2).zip(bytes) {
-        dst[0] = HEX[(byte >> 4) as usize];
-        dst[1] = HEX[(byte & 0x0f) as usize];
-    }
-    let hex_str =
-        core::str::from_utf8(&buf[..bytes.len() * 2]).expect("hex digits are always valid UTF-8");
-    f.write_str(hex_str)
-}
-
-/// Formats `bytes` with `Debug` quoting identical to `String::from_utf8_lossy(bytes)`,
-/// without heap allocation.
-fn write_lossy_debug(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
-    if let Ok(s) = core::str::from_utf8(bytes) {
-        return fmt::Debug::fmt(s, f);
-    }
-    // Every valid byte copies 1:1 and every invalid byte expands to the 3-byte U+FFFD,
-    // so `MAX_SALT_VALUE_BYTES * 3` always holds the lossy string.
-    let mut buf = [0u8; MAX_SALT_VALUE_BYTES * 3];
-    let mut len = 0;
-    for chunk in bytes.utf8_chunks() {
-        let valid = chunk.valid().as_bytes();
-        buf[len..len + valid.len()].copy_from_slice(valid);
-        len += valid.len();
-        if !chunk.invalid().is_empty() {
-            const REPLACEMENT: &[u8] = "\u{FFFD}".as_bytes();
-            buf[len..len + REPLACEMENT.len()].copy_from_slice(REPLACEMENT);
-            len += REPLACEMENT.len();
-        }
-    }
-    let lossy = core::str::from_utf8(&buf[..len]).expect("utf8_chunks output is valid UTF-8");
-    fmt::Debug::fmt(lossy, f)
-}
-
-/// Renders a stored value for diagnostics directly into `f` without allocating.
-pub(crate) fn write_salt_value(
-    f: &mut fmt::Formatter<'_>,
-    key: &SaltKey,
-    val: &SaltValue,
-) -> fmt::Result {
+/// Renders a stored value for diagnostics.
+pub(crate) fn describe_value(key: &SaltKey, val: &SaltValue) -> String {
     if val.data_len() > MAX_SALT_VALUE_BYTES {
-        write!(
-            f,
-            "[MALFORMED] key_len: {}, value_len: {}, Raw: ",
-            val.data[0], val.data[1]
-        )?;
-        return write_hex(f, &val.data);
+        return format!(
+            "[MALFORMED] key_len: {}, value_len: {}, Raw: {}",
+            val.data[0],
+            val.data[1],
+            hex::encode(val.data)
+        );
     }
 
     if key.is_in_meta_bucket() {
         match BucketMeta::try_from(val) {
-            Ok(m) => write!(
-                f,
+            Ok(m) => format!(
                 "[METADATA] Nonce: {}, Capacity: {}, Used: {:?}",
                 m.nonce, m.capacity, m.used
             ),
-            Err(_) => {
-                f.write_str("[METADATA - DECODE ERROR] Raw: ")?;
-                write_hex(f, &val.data[..val.data_len()])
-            }
+            Err(_) => format!(
+                "[METADATA - DECODE ERROR] Raw: {}",
+                hex::encode(&val.data[..val.data_len()])
+            ),
         }
     } else {
-        f.write_str("Raw: ")?;
-        write_hex(f, &val.data[..val.data_len()])?;
-        f.write_str(", Plain Key: ")?;
-        write_lossy_debug(f, val.key())?;
-        f.write_str(", Plain Value: ")?;
-        write_lossy_debug(f, val.value())
+        format!(
+            "Raw: {}, Plain Key: {:?}, Plain Value: {:?}",
+            hex::encode(&val.data[..val.data_len()]),
+            String::from_utf8_lossy(val.key()),
+            String::from_utf8_lossy(val.value())
+        )
     }
 }
 
-impl fmt::Display for UnchainedTransition {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Display for UnchainedTransition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let key = &self.key;
+        let format_value = |val_opt: &Option<SaltValue>| match val_opt {
+            Some(val) => describe_value(key, val),
+            None => "None".to_string(),
+        };
+
         write!(
             f,
             "\n=== Invalid State Transition ===\n\
              Key: {} (bucket: {}, slot: {}, type: {})\n\
-             EXPECTED (existing entry's new_value): ",
+             EXPECTED (existing entry's new_value): {}\n\
+             ACTUAL (incoming old_value): {}\n\
+             ================================\n",
             key.0,
             key.bucket_id(),
             key.slot_id(),
@@ -162,17 +129,9 @@ impl fmt::Display for UnchainedTransition {
             } else {
                 "DATA"
             },
-        )?;
-        match &self.expected {
-            Some(val) => write_salt_value(f, key, val)?,
-            None => f.write_str("None")?,
-        }
-        f.write_str("\nACTUAL (incoming old_value): ")?;
-        match &self.actual {
-            Some(val) => write_salt_value(f, key, val)?,
-            None => f.write_str("None")?,
-        }
-        f.write_str("\n================================\n")
+            format_value(&self.expected),
+            format_value(&self.actual)
+        )
     }
 }
 
@@ -655,158 +614,46 @@ pub fn get_bfs_level(bfs_number: u64) -> usize {
     unreachable!("n = {bfs_number} should always match at least level 0")
 }
 
-/// Node ID of the root node in the main trie.
-pub const ROOT_NODE_ID: NodeId = 0;
-
-/// Array of starting node IDs for each trie level.
+/// Determines the top level of a bucket's subtree based on its capacity.
 ///
-/// Since the SALT trie is always full, nodes can be flattened to an array.
-/// The ID of the leftmost node at level i is calculated as: sum(256^j) for j in 0..i
+/// Different bucket capacities require different subtree depths to efficiently
+/// organize their slots. This function calculates the minimal subtree depth needed
+/// to accommodate the given capacity.
 ///
-/// - Level 0: 0 (just the root)
-/// - Level 1: 1 (after 1 node at level 0)
-/// - Level 2: 257 (after 1 + 256 nodes)
-/// - Level 3: 65,793 (after 1 + 256 + 65,536 nodes)
-/// - Level 4: 16,843,009 (after 1 + 256 + 65,536 + 16,777,216 nodes)
+/// # Subtree Level Mapping
 ///
-/// Typed as [`NodeId`] rather than `usize`: the entries fit in a `u32`, but the
-/// subtree-local numbers they are subtracted from do not (at `MAX_BUCKET_SIZE` the
-/// deepest one is above `u32::MAX`). Keeping the table in the node-id type makes
-/// level arithmetic on a `usize` fail to compile instead of silently truncating
-/// on 32-bit targets.
-pub const STARTING_NODE_ID: [NodeId; MAX_SUBTREE_LEVELS] = [
-    leftmost_node(0).unwrap(), // 0
-    leftmost_node(1).unwrap(), // 1
-    leftmost_node(2).unwrap(), // 257
-    leftmost_node(3).unwrap(), // 65793
-    leftmost_node(4).unwrap(), // 16843009
-];
-
-// `MAX_BUCKET_SIZE` is derived from the subtree shape while `BUCKET_SLOT_BITS` is the
-// `SaltKey` layout; tie them together at compile time so neither can drift.
-const _: () = {
-    // The shift form above is the segment count times the segment size.
-    assert!(
-        MAX_BUCKET_SIZE
-            == (TRIE_WIDTH as u64).pow((MAX_SUBTREE_LEVELS - 1) as u32) * MIN_BUCKET_SIZE as u64
-    );
-    // Every slot index of a maximally expanded bucket fits the slot field, and the
-    // largest one is exactly `BUCKET_SLOT_ID_MASK`.
-    assert!(MAX_BUCKET_SIZE == 1 << BUCKET_SLOT_BITS);
-    // That bucket's segments fill the deepest subtree level exactly: its last node
-    // is the one just before a sixth level would begin, so the ceiling has no slack
-    // and a wrong level base fails to compile here.
-    const MAX_SUBTREE_NODE_ID: u64 =
-        STARTING_NODE_ID[MAX_SUBTREE_LEVELS - 1] + MAX_BUCKET_SIZE / MIN_BUCKET_SIZE as u64 - 1;
-    assert!(MAX_SUBTREE_NODE_ID + 1 == leftmost_node(MAX_SUBTREE_LEVELS as u32).unwrap());
-    // And that node must not bleed into the bucket-id bits of a `NodeId`.
-    assert!(MAX_SUBTREE_NODE_ID <= BUCKET_SLOT_ID_MASK);
-    // The tighter limit is bit 33: `proof::shape::encode_parent` tags a node id with
-    // a subtree level in bits 33-35, and `is_encoded_node` reads any id with one of
-    // those bits set as tagged, so no subtree-local number may reach them.
-    assert!(MAX_SUBTREE_NODE_ID < 1 << 33);
-};
-
-/// Macro to convert a 128-character hex string into a [u8; 64] array at compile time.
-/// Used for embedding precomputed cryptographic commitments.
-macro_rules! b512 {
-    ($s:literal) => {{
-        const _: () = assert!(
-            $s.len() == 128,
-            "Hex string must be exactly 128 characters long"
-        );
-
-        const RESULT: [u8; 64] = {
-            let s = $s.as_bytes();
-            let mut commitment = [0u8; 64];
-            let mut i = 0;
-
-            // Process each byte pair at compile time
-            while i < 64 {
-                // Get high and low nibble characters
-                let hi = s[i * 2];
-                let lo = s[i * 2 + 1];
-                let hi_val = hex_char_to_u8(hi);
-                let lo_val = hex_char_to_u8(lo);
-                // Combine into one byte
-                commitment[i] = (hi_val << 4) | lo_val;
-                i += 1;
-            }
-            commitment
-        };
-
-        /// Converts a single hex character to its 4-bit value (const fn)
-        const fn hex_char_to_u8(c: u8) -> u8 {
-            match c {
-                b'0'..=b'9' => c - b'0',
-                b'a'..=b'f' => c - b'a' + 10,
-                b'A'..=b'F' => c - b'A' + 10,
-                _ => panic!("Invalid hex character"),
-            }
-        }
-
-        RESULT
-    }};
-}
-
-/// Get the default commitment for an empty node at the specified position.
+/// The root climbs *upward* as capacity grows: a small bucket is a lone leaf at the
+/// deepest level, while a maximal one is rooted at level 0 over a full 5-level subtree.
 ///
-/// These commitments are precomputed for performance and represent
-/// the cryptographic hash of an empty trie at each level. This allows
-/// efficient validation without recomputing empty subtree hashes.
+/// ```text
+/// capacity ≤ 2^8  (256)             → level 4   a lone leaf, no internal nodes
+/// capacity ≤ 2^16 (65,536)          → level 3   over up to 256 leaves
+/// capacity ≤ 2^24 (16,777,216)      → level 2   over up to 65,536 leaves
+/// capacity ≤ 2^32 (4,294,967,296)   → level 1   over up to 16,777,216 leaves
+/// capacity ≤ 2^40 (1,099,511,627,776) → level 0 over up to 4,294,967,296 leaves
+/// ```
 ///
-/// The commitments differ based on:
-/// - Node level in the trie
-/// - Position relative to metadata/data bucket boundary (at NUM_META_BUCKETS)
+/// The last row is the ceiling, [`MAX_BUCKET_SIZE`].
 ///
-/// For implementation details, see the test case `trie_level_default_commitment`
-/// in ../salt/src/trie/trie.rs.
-pub fn default_commitment(node_id: NodeId) -> CommitmentBytes {
-    // Precomputed commitments for each level of an empty SALT main trie.
-    // Each entry contains: (boundary_position, left_commitment, right_commitment)
-    // where left is for positions < boundary, right is for positions >= boundary.
-    static DEFAULT_COMMITMENT_AT_LEVEL: [(NodeId, CommitmentBytes, CommitmentBytes); MAIN_TRIE_LEVELS] = [
-        (
-            STARTING_NODE_ID[0] + 1,
-            b512!("a2f11cbb573b3beba869c4417fd616e550f66feea3edcf6b8979bee66dd18767d744099c52a92477cb2e005ca3665892ce7860ccaf476aa224528837e5732270"),
-            b512!("a2f11cbb573b3beba869c4417fd616e550f66feea3edcf6b8979bee66dd18767d744099c52a92477cb2e005ca3665892ce7860ccaf476aa224528837e5732270"),
-        ),
-        (
-            STARTING_NODE_ID[1] + 1,
-            b512!("b744bfb480faaaaecfb534e10ce111489c89cc43ab90a380ef5eb0f8668b731049cd9f4222b06ca3e41d624b573b83e67a9f251ae7f4e26cd496fd4005fc8c72"),
-            b512!("866b0fd149ea8e233d295dff7b91af9ac54e82e3083a979e068fe9f5a8747832f59ed53dfd1e939bdcbf9e1bbc87752c8fe8537c662f537ebfde227ce7845659"),
-        ),
-        (
-            STARTING_NODE_ID[2] + MIN_BUCKET_SIZE as NodeId,
-            b512!("9ed527e0e507e93c05d5a77184211e6bbf6e1820fdc7cd36387c4d52f8b931182f47ece1ebb6dad09b8b96062bc5241b143e03f36e69ffb83b0ef8d99f818772"),
-            b512!("1d8d81bcb60ff180ff99c497a8298af38d71d2fbf3c0ffda09b659839e3732612771a485191ab8fe740dc20d1a33c53f8cfbb1c07676d74050de914c0efc7f54"),
-        ),
-        (
-            STARTING_NODE_ID[3] + NUM_META_BUCKETS as NodeId,
-            b512!("e07db25c34ee2ddb23992be6e8c3a9fc0c3b3c23effd4089cb262524ce64671abc3da78e1f67a926db11faa1385ca8d35aee7905cff1251536c75b73f60ed16b"),
-            b512!("da260863cc36b265d34f9912c3b98ae7e046ced37bf5eebe1be164695093714efc9e5b23b9ab87c9f7b51e4fec4ea377e4fe44672d70752f7c3522e0f0269555"),
-        ),
-    ];
+/// # Arguments
+/// * `capacity` - The total number of slots the bucket needs to accommodate. Callers
+///   must keep it at or below `MAX_BUCKET_SIZE`; past that `level` underflows (a
+///   panic in debug builds, a wrap in release builds).
+///
+/// # Returns
+/// The subtree level (0-4) that should serve as the root for this capacity
+pub(crate) fn subtree_root_level(mut capacity: u64) -> usize {
+    // Start from the deepest possible level
+    let mut level = MAX_SUBTREE_LEVELS - 1;
 
-    // Precomputed commitments for each level of an empty SALT bucket subtree.
-    // These are used when a bucket has expanded beyond MIN_BUCKET_SIZE.
-    static SUBTREE_DEFAULT_COMMITMENT: [CommitmentBytes; MAX_SUBTREE_LEVELS] = [
-        b512!("a7bba7dcf3ad2fbb9fd792f875adad094bb67119f2e83fd751299d9195d7301cfece2bfd0cbc9ce1150cd3a653377c9a038af061a0d8ebe4de54143ffe3cb172"),
-        b512!("db1c8437754289cd759fa15c051b03950c135a8b67176946020087cdd86f0c2f660ba555b18020f3941854a87060bcf92b39312a63dcd21fc9b629ee6b0ca570"),
-        b512!("866b0fd149ea8e233d295dff7b91af9ac54e82e3083a979e068fe9f5a8747832f59ed53dfd1e939bdcbf9e1bbc87752c8fe8537c662f537ebfde227ce7845659"),
-        b512!("1d8d81bcb60ff180ff99c497a8298af38d71d2fbf3c0ffda09b659839e3732612771a485191ab8fe740dc20d1a33c53f8cfbb1c07676d74050de914c0efc7f54"),
-        b512!("da260863cc36b265d34f9912c3b98ae7e046ced37bf5eebe1be164695093714efc9e5b23b9ab87c9f7b51e4fec4ea377e4fe44672d70752f7c3522e0f0269555"),
-    ];
-
-    let level = get_bfs_level(node_id & BUCKET_SLOT_ID_MASK as NodeId);
-
-    if is_subtree_node(node_id) {
-        SUBTREE_DEFAULT_COMMITMENT[level]
-    } else if node_id < DEFAULT_COMMITMENT_AT_LEVEL[level].0 {
-        DEFAULT_COMMITMENT_AT_LEVEL[level].1
-    } else {
-        DEFAULT_COMMITMENT_AT_LEVEL[level].2
+    // Work upward until capacity fits in a single level
+    // Each level up can handle 256x more slots
+    while capacity > MIN_BUCKET_SIZE as u64 {
+        level -= 1; // Move up one level
+        capacity = (capacity + MIN_BUCKET_SIZE as u64 - 1) >> MIN_BUCKET_SIZE_BITS;
     }
+
+    level
 }
 
 /// The valid range of metadata keys. Metadata keys span from bucket 0 slot 0
@@ -1412,5 +1259,39 @@ mod tests {
             data_out.contains(&hex::encode(&mixed.data[..mixed.data_len()])),
             "{data_out}"
         );
+    }
+
+    /// Tests the subtree_root_level function for various capacity values.
+    ///
+    /// Verifies that the function returns the correct subtree level based on
+    /// capacity thresholds and level transitions.
+    #[test]
+    fn test_subtree_root_level() {
+        // Test cases: (capacity, expected_level)
+        let cases = [
+            (1, 4),          // Single slot → deepest level
+            (256, 4),        // Exactly one leaf node
+            (257, 3),        // Just over one leaf → level 3
+            (65536, 3),      // 256^2 slots → still level 3
+            (65537, 2),      // Just over 256^2 → level 2
+            (16777216, 2),   // 256^3 slots → still level 2
+            (16777217, 1),   // Just over 256^3 → level 1
+            (4294967296, 1), // 256^4 slots → still level 1
+            (4294967297, 0), // Just over 256^4 → root level
+            // The top of the range: a maximally expanded bucket is rooted at level 0
+            // over 2^32 segments of 256 slots. Anything larger has nowhere to go.
+            (1 << 39, 0),             // largest capacity the old bound allowed
+            (MAX_BUCKET_SIZE - 1, 0), // BUCKET_SLOT_ID_MASK
+            (MAX_BUCKET_SIZE, 0),     // 2^40 — still fits the full subtree
+        ];
+
+        for (capacity, expected) in cases {
+            assert_eq!(
+                subtree_root_level(capacity),
+                expected,
+                "capacity={}",
+                capacity
+            );
+        }
     }
 }

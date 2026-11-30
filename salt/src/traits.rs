@@ -1,8 +1,10 @@
 //! Core traits for SALT state and trie storage.
-use crate::constant::subtree_root_level;
 use crate::{
-    constant::{BUCKET_SLOT_ID_MASK, MAX_SUBTREE_LEVELS, NUM_META_BUCKETS},
-    types::{is_valid_data_bucket, BucketMeta, CommitmentBytes, NodeId, SaltKey, SaltValue},
+    constant::{BUCKET_SLOT_ID_MASK, MAX_SUBTREE_LEVELS, METADATA_BUCKET_LEVEL, NUM_META_BUCKETS},
+    types::{
+        is_valid_data_bucket, subtree_root_level, BucketMeta, CommitmentBytes, NodeId, SaltKey,
+        SaltValue,
+    },
     BucketId,
 };
 use core::{
@@ -188,7 +190,7 @@ pub trait StateReader: Debug + Send + Sync {
     fn get_subtree_levels(&self, bucket_id: BucketId) -> Result<usize, Self::Error> {
         // Meta buckets always have 1 level (no expansion)
         if bucket_id < NUM_META_BUCKETS as u32 {
-            return Ok(1);
+            return Ok(usize::from(METADATA_BUCKET_LEVEL));
         }
 
         // Get bucket capacity from metadata

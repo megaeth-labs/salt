@@ -1,12 +1,19 @@
-//! The scalar arithmetic [`crate::Element::from_bytes`] decodes a compressed point with, exact on
-//! every input and specialized to the Banderwagon base field (`p − 1 = 2^32 · t`): the square
-//! root of `y² = n/d` and the residue test of the subgroup check. Canonical parsing, the choice
-//! of the positive `y` and the construction of the point stay in `element.rs`.
-//! Both helpers are variable-time and are intended for public compressed points.
+//! What the point decoders share, kept apart from `element.rs` so that the vector lanes can use
+//! it without depending on [`crate::Element`]'s module:
+//!
+//! - the scalar arithmetic [`crate::Element::from_bytes`] decodes a compressed point with, exact
+//!   on every input and specialized to the Banderwagon base field (`p − 1 = 2^32 · t`): the
+//!   square root of `y² = n/d` and the residue test of the subgroup check. Both are
+//!   variable-time and are intended for public compressed points;
+//! - the two sides of that fraction ([`numerator`], [`denominator`]) and the [`subgroup_check`];
+//! - the decode of trusted uncompressed bytes ([`decode_uncompressed_unchecked`]).
+//!
+//! Canonical parsing of compressed bytes, the choice of the positive `y` and the construction of
+//! the point from it stay in `element.rs`.
 use ark_ec::twisted_edwards::TECurveConfig;
-use ark_ed_on_bls12_381_bandersnatch::{BandersnatchConfig, Fq};
+use ark_ed_on_bls12_381_bandersnatch::{BandersnatchConfig, EdwardsAffine, EdwardsProjective, Fq};
 use ark_ff::{BigInteger256, Field, One, PrimeField, Zero};
-use std::vec::Vec;
+use ark_serialize::CanonicalDeserialize;
 
 /// The Jacobi symbol by the binary algorithm on 256-bit integers.
 mod jacobi {
@@ -1109,14 +1116,50 @@ pub(super) fn is_nonzero_square(value: Fq) -> bool {
     }
 }
 
-/// Checks whether a point with squared x-coordinate `x_sq = x²` satisfies the Bandersnatch
-/// prime-order subgroup check (`1 - a·x²` is a nonzero quadratic residue).
+/// Checks whether a point is in the banderwagon prime-order subgroup, given the square
+/// `x_sq = x²` of its affine x-coordinate.
 ///
-/// Invalid points not on the curve may pass this check. For example, `(0, 0)` passes
+/// # Precondition
+///
+/// Assumes the input point is on the Bandersnatch curve. This only checks subgroup
+/// membership by verifying that `1 - ax²` is a nonzero quadratic residue.
+///
+/// # Warning
+///
+/// Invalid points not on the curve may pass this check. For example, (0, 0) passes
 /// because `1 - a·0² = 1` is a QR, despite not being on the curve.
+///
+/// Used during deserialization to ensure valid banderwagon elements (which runs it before it
+/// looks for the point on the curve, and accepts only an `x` that passes both), and by the debug
+/// check of [`decode_uncompressed_unchecked`].
 #[inline]
 pub(crate) fn subgroup_check(x_sq: Fq) -> bool {
     is_nonzero_square(Fq::one() - BandersnatchConfig::COEFF_A * x_sq)
+}
+
+/// The point 64 uncompressed bytes (`x` then `y`, little-endian) encode, for bytes already known
+/// to be a valid element: what [`crate::Element::from_bytes_unchecked_uncompressed`] wraps, and
+/// what the vector lanes run on the same records as their check in debug builds.
+///
+/// # Panics
+///
+/// If a coordinate is not below the modulus and, in debug builds, if the point is off the curve
+/// or fails the [`subgroup_check`].
+#[inline]
+pub(crate) fn decode_uncompressed_unchecked(bytes: &[u8; 64]) -> EdwardsProjective {
+    let point = EdwardsProjective::deserialize_uncompressed_unchecked(&bytes[..])
+        .expect("could not deserialize byte array into a point");
+
+    // Check element validity in debug builds
+    debug_assert!(
+        {
+            let affine = EdwardsAffine::from(point);
+            affine.is_on_curve() && subgroup_check(affine.x.square())
+        },
+        "Receive invalid Banderwagon element"
+    );
+
+    point
 }
 
 /// The numerator `a·x² − 1` of `y² = (a·x² − 1) / (d·x² − 1)`, given `x_sq = x²`.
@@ -1128,21 +1171,6 @@ pub(crate) fn numerator(x_sq: Fq) -> Fq {
 pub(crate) fn denominator(x_sq: Fq) -> Fq {
     BandersnatchConfig::COEFF_D * x_sq - Fq::one()
 }
-
-/// Points per vector-lane chunk of the batch decode: four interleaved groups of eight lanes, enough
-/// independent multiplication chains to cover the IFMA latency.
-pub(crate) const CHUNK: usize = 32;
-
-/// Lane chunks one vector decode call takes (up to 128 points); its chunks share one inversion
-/// exponentiation.
-pub(crate) const TASK_CHUNKS: usize = 4;
-
-/// The vector decode of one chunk: per point, a `y` of either sign where the lanes found a root
-/// of `y² = n/d` and `1 − a·x²` to be a nonzero residue, `None` otherwise.
-pub(crate) type ChunkDecode = [Option<Fq>; CHUNK];
-
-/// The vector lanes' decode of one to [`TASK_CHUNKS`] chunks.
-pub(crate) type LaneDecoder = fn(&[[Fq; CHUNK]]) -> Vec<ChunkDecode>;
 
 #[cfg(test)]
 mod tests {

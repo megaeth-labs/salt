@@ -1,5 +1,5 @@
 use super::*;
-use std::{collections::BTreeMap, vec, vec::Vec};
+use std::{collections::BTreeMap, format, string::String, vec, vec::Vec};
 
 use crate::{
     constant::{MIN_BUCKET_SIZE, NUM_META_BUCKETS},
