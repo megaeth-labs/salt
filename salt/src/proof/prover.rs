@@ -1,11 +1,12 @@
 //! Prover for the Salt proof
 use crate::{
     constant::{
-        BUCKET_SLOT_ID_MASK, DOMAIN_SIZE, MAX_SUBTREE_LEVELS, NUM_META_BUCKETS, STARTING_NODE_ID,
+        BUCKET_SLOT_ID_MASK, DOMAIN_SIZE, MAX_SUBTREE_LEVELS, METADATA_BUCKET_LEVEL,
+        NUM_META_BUCKETS, STARTING_NODE_ID,
     },
     proof::{
         shape::{connect_parent_id, logic_parent_id, sorted_parents_and_points},
-        subtrie::{create_sub_trie, slot_to_field, METADATA_BUCKET_LEVEL},
+        subtrie::{create_sub_trie, slot_to_field},
         ProofError, ProofResult,
     },
     traits::{StateReader, TrieReader},

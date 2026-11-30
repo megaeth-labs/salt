@@ -106,6 +106,8 @@ pub const MAIN_TRIE_LEVELS: usize = 4;
 /// - Each segment holds exactly 256 consecutive slots
 /// - The root position depends on capacity (see subtree_root_level function)
 pub const MAX_SUBTREE_LEVELS: usize = 5;
+/// Metadata buckets never expand, so their subtree always has 1 level.
+pub(crate) const METADATA_BUCKET_LEVEL: u8 = 1;
 /// Number of bits to represent the trie width (branching factor).
 pub const TRIE_WIDTH_BITS: usize = 8;
 

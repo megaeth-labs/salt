@@ -18,6 +18,9 @@ impl Add<LagrangeBasis> for LagrangeBasis {
     type Output = LagrangeBasis;
 
     fn add(self, rhs: LagrangeBasis) -> Self::Output {
+        if self.domain == 0 {
+            return rhs;
+        }
         self + &rhs
     }
 }
@@ -97,6 +100,9 @@ impl Sub<LagrangeBasis> for LagrangeBasis {
     type Output = LagrangeBasis;
 
     fn sub(self, rhs: LagrangeBasis) -> Self::Output {
+        if self.domain == 0 {
+            return -rhs;
+        }
         self - &rhs
     }
 }
@@ -466,6 +472,9 @@ mod tests {
             LagrangeBasis::new(vec![Fr::from(7u64), Fr::from(15u64)])
         );
         assert_eq!(&a - &b, a.clone() - b.clone());
+        assert_eq!(LagrangeBasis::zero() + b.clone(), b);
+        assert_eq!(a.clone() + LagrangeBasis::zero(), a);
+        assert_eq!(LagrangeBasis::zero() - b.clone(), -(&b));
         assert_eq!(LagrangeBasis::zero() - &b, -(&b));
         assert_eq!(a.clone() - LagrangeBasis::zero(), a);
         assert!(LagrangeBasis::zero().is_empty());

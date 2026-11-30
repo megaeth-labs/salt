@@ -47,9 +47,8 @@ use crate::{
 };
 use core::cmp::Ordering;
 use hashbrown::{hash_map::Entry, HashMap, HashSet};
-use hex;
 use std::collections::BTreeMap;
-use std::{format, string::String, vec::Vec};
+use std::vec::Vec;
 
 /// A non-persistent SALT state snapshot that buffers modifications in memory.
 ///
@@ -126,39 +125,16 @@ impl<'a, Store> std::fmt::Debug for EphemeralSaltState<'a, Store> {
         sorted_entries.sort_by_key(|(key, _)| key.0);
 
         for (key, value) in sorted_entries {
-            let key_info = format!(
-                "  Key: {} (bucket: {}, slot: {})",
+            write!(
+                f,
+                "  Key: {} (bucket: {}, slot: {}) -> ",
                 key.0,
                 key.bucket_id(),
                 key.slot_id()
-            );
+            )?;
             match value {
-                Some(val) => {
-                    write!(f, "{}", key_info)?;
-                    if key.is_in_meta_bucket() {
-                        match BucketMeta::try_from(val) {
-                            Ok(meta) => writeln!(
-                                f,
-                                " [METADATA]\n    Nonce: {}\n    Capacity: {}\n    Used: {:?}",
-                                meta.nonce, meta.capacity, meta.used
-                            )?,
-                            Err(_) => writeln!(
-                                f,
-                                " [METADATA - DECODE ERROR]\n    Raw Value: {}",
-                                hex::encode(&val.data[..val.data_len()])
-                            )?,
-                        }
-                    } else {
-                        writeln!(
-                            f,
-                            "\n    Raw Value: {}\n    Plain Key: {:?}\n    Plain Value: {:?}",
-                            hex::encode(&val.data[..val.data_len()]),
-                            String::from_utf8_lossy(val.key()),
-                            String::from_utf8_lossy(val.value())
-                        )?
-                    }
-                }
-                None => writeln!(f, "{} -> DELETED", key_info)?,
+                Some(val) => writeln!(f, "{}", describe_value(key, val))?,
+                None => writeln!(f, "DELETED")?,
             }
         }
 
@@ -1094,7 +1070,7 @@ fn compute_resize_capacity(capacity: u64, used: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{collections::BTreeMap, vec, vec::Vec};
+    use std::{collections::BTreeMap, format, string::String, vec, vec::Vec};
 
     use crate::{
         constant::{MIN_BUCKET_SIZE, NUM_META_BUCKETS},
@@ -3177,5 +3153,38 @@ mod tests {
         state.update_value(&mut updates, key, val1.clone(), val1);
         assert_eq!(updates.data.len(), prev_len);
         assert_eq!(state.usage_count_delta.get(&TEST_BUCKET), Some(&0));
+    }
+
+    #[test]
+    fn debug_formats_entries_and_handles_malformed_value_without_panicking() {
+        let reader = EmptySalt;
+        let mut state = EphemeralSaltState::new(&reader);
+
+        let meta_key = bucket_metadata_key(TEST_BUCKET);
+        let data_key = SaltKey::from((TEST_BUCKET, 1));
+        let deleted_key = SaltKey::from((TEST_BUCKET, 2));
+        let malformed_key = SaltKey::from((TEST_BUCKET, 3));
+
+        state
+            .cache
+            .insert(meta_key, Some(BucketMeta::default().into()));
+        state
+            .cache
+            .insert(data_key, Some(SaltValue::new(b"k", b"v")));
+        state.cache.insert(deleted_key, None);
+        // Header claims 200 + 200 bytes (> MAX_SALT_VALUE_BYTES); Debug must not panic.
+        let mut malformed = SaltValue::new(b"x", b"y");
+        malformed.data[0] = 200;
+        malformed.data[1] = 200;
+        state.cache.insert(malformed_key, Some(malformed));
+
+        let output = format!("{state:?}");
+        assert!(output.contains("[METADATA]"), "{output}");
+        assert!(output.contains("Plain Key: \"k\""), "{output}");
+        assert!(output.contains("-> DELETED"), "{output}");
+        assert!(
+            output.contains("[MALFORMED] key_len: 200, value_len: 200"),
+            "{output}"
+        );
     }
 }

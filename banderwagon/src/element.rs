@@ -501,8 +501,7 @@ impl Element {
     /// [`Element::batch_to_commitments`] on the scalar field arithmetic: ark's batch normalization,
     /// then the canonical bytes of each affine point.
     pub(crate) fn batch_to_commitments_scalar(elements: &[Element]) -> Vec<[u8; 64]> {
-        let points: Vec<_> = elements.iter().map(|e| e.0).collect();
-        EdwardsProjective::normalize_batch(&points)
+        EdwardsProjective::normalize_batch(projective_points(elements))
             .into_iter()
             .map(affine_to_canonical_bytes)
             .collect()
@@ -738,7 +737,6 @@ impl AffineElement {
 }
 
 /// The curve points `elements` wrap, in place.
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
 fn projective_points(elements: &[Element]) -> &[EdwardsProjective] {
     // SAFETY: `Element` is `#[repr(transparent)]` over `EdwardsProjective`.
     unsafe { core::slice::from_raw_parts(elements.as_ptr().cast(), elements.len()) }

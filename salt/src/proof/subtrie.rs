@@ -17,7 +17,7 @@
 use crate::{
     constant::{
         default_commitment, BUCKET_SLOT_BITS, BUCKET_SLOT_ID_MASK, DOMAIN_SIZE, MAX_SUBTREE_LEVELS,
-        META_BUCKET_SIZE, NUM_META_BUCKETS, STARTING_NODE_ID,
+        METADATA_BUCKET_LEVEL, META_BUCKET_SIZE, NUM_META_BUCKETS, STARTING_NODE_ID,
     },
     proof::{
         commitments::{PathCommitments, SerdeCommitment},
@@ -243,8 +243,6 @@ mod node_poly_cache {
 pub use node_poly_cache::NodePolyCache;
 
 // Constants for improved code readability
-/// Metadata buckets never expand, so their subtree always has 1 level.
-pub(crate) const METADATA_BUCKET_LEVEL: u8 = 1;
 const ROOT_LEVEL_CHILD_START: NodeId = 1;
 
 /// Information returned by the subtrie creation process
