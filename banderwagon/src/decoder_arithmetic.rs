@@ -6,9 +6,7 @@
 //!   square root of `y² = n/d` and the residue test of the subgroup check. Both are
 //!   variable-time and are intended for public compressed points;
 //! - the two sides of that fraction ([`numerator`], [`denominator`]) and the [`subgroup_check`];
-//! - the decode of trusted uncompressed bytes ([`decode_uncompressed_unchecked`]);
-//! - the shape of the vector lanes' batch decode ([`CHUNK`], [`TASK_CHUNKS`], [`ChunkDecode`],
-//!   [`LaneDecoder`]).
+//! - the decode of trusted uncompressed bytes ([`decode_uncompressed_unchecked`]).
 //!
 //! Canonical parsing of compressed bytes, the choice of the positive `y` and the construction of
 //! the point from it stay in `element.rs`.
@@ -16,7 +14,6 @@ use ark_ec::twisted_edwards::TECurveConfig;
 use ark_ed_on_bls12_381_bandersnatch::{BandersnatchConfig, EdwardsAffine, EdwardsProjective, Fq};
 use ark_ff::{BigInteger256, Field, One, PrimeField, Zero};
 use ark_serialize::CanonicalDeserialize;
-use std::vec::Vec;
 
 /// The Jacobi symbol by the binary algorithm on 256-bit integers.
 mod jacobi {
@@ -1174,21 +1171,6 @@ pub(crate) fn numerator(x_sq: Fq) -> Fq {
 pub(crate) fn denominator(x_sq: Fq) -> Fq {
     BandersnatchConfig::COEFF_D * x_sq - Fq::one()
 }
-
-/// Points per vector-lane chunk of the batch decode: four interleaved groups of eight lanes, enough
-/// independent multiplication chains to cover the IFMA latency.
-pub(crate) const CHUNK: usize = 32;
-
-/// Lane chunks one vector decode call takes (up to 128 points); its chunks share one inversion
-/// exponentiation.
-pub(crate) const TASK_CHUNKS: usize = 4;
-
-/// The vector decode of one chunk: per point, a `y` of either sign where the lanes found a root
-/// of `y² = n/d` and `1 − a·x²` to be a nonzero residue, `None` otherwise.
-pub(crate) type ChunkDecode = [Option<Fq>; CHUNK];
-
-/// The vector lanes' decode of one to [`TASK_CHUNKS`] chunks.
-pub(crate) type LaneDecoder = fn(&[[Fq; CHUNK]]) -> Vec<ChunkDecode>;
 
 #[cfg(test)]
 mod tests {

@@ -1,11 +1,10 @@
-//! Proof commitment types, wire serialization, and slot-to-field conversion.
+//! Proof commitment types and their wire serialization.
 
 use crate::{
     proof::{ProofError, ProofResult},
-    trie::trie::kv_hash,
-    types::{CommitmentBytes, NodeId, SaltValue},
+    types::{CommitmentBytes, NodeId},
 };
-use banderwagon::{AffineElement, Element, Fr};
+use banderwagon::{AffineElement, Element};
 use core::fmt;
 use serde::{
     de::{MapAccess, Visitor},
@@ -13,9 +12,6 @@ use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
 };
 use std::{format, vec::Vec};
-
-/// Metadata buckets never expand, so their subtree always has 1 level.
-pub(crate) const METADATA_BUCKET_LEVEL: u8 = 1;
 
 /// Serde wrapper for a banderwagon commitment with validation and compression.
 ///
@@ -127,7 +123,7 @@ impl PathCommitments {
     }
 
     /// Returns whether the stored ascending node IDs match `sorted_ids`.
-    pub fn ids_eq(&self, sorted_ids: &[NodeId]) -> bool {
+    pub(crate) fn ids_eq(&self, sorted_ids: &[NodeId]) -> bool {
         self.ids.as_slice() == sorted_ids
     }
 
@@ -291,119 +287,176 @@ pub mod parents_commitments_serde {
     }
 }
 
-/// Converts a bucket slot entry into a field element for IPA polynomial commitments.
-///
-/// This function maps key-value pairs (or empty slots) to field elements that serve
-/// as polynomial evaluations in SALT's proof system.
-///
-/// # Arguments
-/// * `entry` - Optional key-value pair from a bucket slot
-///
-/// # Returns
-/// A field element (`Fr`) in the Banderwagon scalar field suitable for IPA polynomial
-/// commitment schemes.
-#[inline(always)]
-pub(crate) fn slot_to_field(entry: &Option<SaltValue>) -> Fr {
-    kv_hash(entry)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::vec;
-
-    fn sample_commitment(n: u64) -> SerdeCommitment {
-        SerdeCommitment::from(Element::prime_subgroup_generator() * Fr::from(n))
-    }
+    use banderwagon::Fr;
+    use std::{collections::BTreeMap, string::ToString};
 
     #[test]
-    fn serde_commitment_roundtrip_and_invalid_bytes() {
-        let elem = Element::prime_subgroup_generator() * Fr::from(42u64);
-        let comm = SerdeCommitment::from(elem);
-        assert_eq!(comm.to_element(), elem);
-        assert_eq!(comm.as_bytes(), elem.to_bytes_uncompressed());
+    fn serde_commitment_round_trips() {
+        let element = Element::prime_subgroup_generator() * Fr::from(42u64);
+        let commitment = SerdeCommitment::from(element);
+        assert_eq!(commitment.to_element(), element);
+        assert_eq!(commitment.as_bytes(), element.to_bytes_uncompressed());
 
-        let encoded = bincode::serde::encode_to_vec(comm, bincode::config::standard()).unwrap();
+        let config = bincode::config::standard();
+        let encoded = bincode::serde::encode_to_vec(commitment, config).unwrap();
         let (decoded, _): (SerdeCommitment, _) =
-            bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
-        assert_eq!(decoded, comm);
+            bincode::serde::decode_from_slice(&encoded, config).unwrap();
+        assert_eq!(decoded, commitment);
+    }
 
-        let bad_bytes = (0u8..=u8::MAX)
-            .map(|b| [b; 32])
-            .find(|bytes| AffineElement::from_bytes(*bytes).is_err())
-            .expect("must find invalid point bytes");
-        let bad_encoded =
-            bincode::serde::encode_to_vec(bad_bytes, bincode::config::standard()).unwrap();
-        assert!(bincode::serde::decode_from_slice::<SerdeCommitment, _>(
-            &bad_encoded,
-            bincode::config::standard(),
-        )
-        .is_err());
+    /// The views of a map built from an array follow key order, a repeated id keeping its last
+    /// entry.
+    #[test]
+    fn path_commitments_views_follow_key_order() {
+        let commitment =
+            |n: u64| SerdeCommitment::from(Element::prime_subgroup_generator() * Fr::from(n));
+        assert!(PathCommitments::new().ids_eq(&[]));
+
+        let map =
+            PathCommitments::from([(5, commitment(1)), (2, commitment(2)), (5, commitment(3))]);
+        assert!(map.ids_eq(&[2, 5]));
+        assert!(!map.ids_eq(&[2]));
+        assert!(map.keys().eq(&[2, 5]));
+        assert!(map.values().copied().eq([commitment(2), commitment(3)]));
+    }
+
+    /// `PathCommitments` answers as the map it replaced: empty until an entry is inserted,
+    /// holding the ids inserted and no others, an insert under a held id replacing its entry.
+    #[test]
+    fn path_commitments_answer_as_a_map() {
+        let generator = Element::prime_subgroup_generator();
+        let first = SerdeCommitment::from(generator * Fr::from(2u64));
+        let second = SerdeCommitment::from(generator * Fr::from(3u64));
+
+        let mut commitments = PathCommitments::new();
+        assert!(commitments.is_empty());
+        assert_eq!(commitments.len(), 0);
+        assert!(!commitments.contains_key(7));
+
+        assert_eq!(commitments.insert(7, first), None);
+        assert_eq!(commitments.insert(3, second), None);
+        assert!(!commitments.is_empty());
+        assert_eq!(commitments.ids(), &[3, 7]);
+        assert!(commitments.contains_key(7));
+        assert!(!commitments.contains_key(5));
+        assert_eq!(commitments.get(7), Some(&first));
+
+        assert_eq!(commitments.insert(7, second), Some(first));
+        assert_eq!(commitments.len(), 2);
+        assert_eq!(commitments.remove(3), Some(second));
+        assert_eq!(commitments.remove(3), None);
+        assert_eq!(commitments.ids(), &[7]);
+    }
+
+    /// `PathCommitments` decodes a wire map as a `BTreeMap` of the same entries does: in key
+    /// order whatever the wire order, a repeated id keeping its last entry.
+    #[test]
+    fn path_commitments_decode_as_a_map_in_any_wire_order() {
+        // (node id, the multiple of the generator its commitment is)
+        let cases: [&[(NodeId, u64)]; 5] = [
+            &[],
+            &[(1, 10), (3, 30), (5, 50)],
+            &[(5, 50), (3, 30), (1, 10)],
+            &[(5, 50), (5, 51)],
+            &[(5, 50), (1, 10), (5, 51), (3, 30)],
+        ];
+        for case in cases {
+            let mut wire = (case.len() as u64).to_le_bytes().to_vec();
+            for &(id, multiple) in case {
+                let point = Element::prime_subgroup_generator() * Fr::from(multiple);
+                wire.extend_from_slice(&id.to_le_bytes());
+                wire.extend_from_slice(&point.to_bytes());
+            }
+
+            let (decoded, consumed): (PathCommitments, usize) =
+                bincode::serde::decode_from_slice(&wire, bincode::config::legacy()).unwrap();
+            assert_eq!(consumed, wire.len(), "{case:?}");
+            let (reference, _): (BTreeMap<NodeId, SerdeCommitment>, usize) =
+                bincode::serde::decode_from_slice(&wire, bincode::config::legacy()).unwrap();
+            assert_eq!(decoded.len(), reference.len(), "{case:?}");
+            assert!(decoded.iter().eq(reference.iter()), "{case:?}");
+        }
+    }
+
+    /// A value that is not a map is refused with what was expected in its place.
+    #[test]
+    fn path_commitments_decode_names_the_expected_map() {
+        let error = serde_json::from_str::<PathCommitments>("7")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("a map of node id to 32-byte commitment"),
+            "{error}"
+        );
     }
 
     #[test]
-    fn path_commitments_collection_ops_and_serde() {
-        let mut pc = PathCommitments::new();
-        assert!(pc.is_empty());
-        assert_eq!(pc.len(), 0);
-        assert!(pc.ids_eq(&[]));
-        assert!(pc.remove(10).is_none());
+    fn test_serde_commitment_rejects_invalid_compressed_point() {
+        let bytes = [0xffu8; 32];
+        let result: Result<(SerdeCommitment, usize), _> =
+            bincode::serde::decode_from_slice(&bytes, bincode::config::legacy());
 
-        let c1 = sample_commitment(1);
-        let c2 = sample_commitment(2);
-        let c3 = sample_commitment(3);
+        assert!(result.is_err());
+    }
 
-        assert!(pc.insert(20, c2).is_none());
-        assert!(pc.insert(10, c1).is_none());
-        assert_eq!(pc.insert(20, c3), Some(c2));
-        assert!(!pc.is_empty());
-        assert_eq!(pc.len(), 2);
-        assert!(pc.contains_key(10));
-        assert!(!pc.contains_key(99));
-        assert!(pc.ids_eq(&[10, 20]));
-        assert_eq!(pc.ids(), &[10, 20]);
-        assert_eq!(pc.keys().copied().collect::<Vec<_>>(), vec![10, 20]);
-        assert_eq!(pc.values().copied().collect::<Vec<_>>(), vec![c1, c3]);
-        assert_eq!(pc.remove(10), Some(c1));
-        assert_eq!(pc.ids(), &[20]);
-
-        // From array with unsorted and duplicate entries (last entry wins).
-        let from_arr = PathCommitments::from([(5, c1), (2, c2), (5, c3)]);
-        assert!(from_arr.ids_eq(&[2, 5]));
-        assert_eq!(from_arr.get(5), Some(&c3));
-
-        // Round-trip through both direct Deserialize and compatibility parents_commitments_serde.
-        let encoded =
-            bincode::serde::encode_to_vec(&from_arr, bincode::config::standard()).unwrap();
-        let (decoded, _): (PathCommitments, _) =
-            bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
-        assert_eq!(decoded, from_arr);
-
+    /// The `parents_commitments` map decodes through the batch path to the commitments it was
+    /// encoded from, and a single invalid compressed point fails the whole map, wherever it is:
+    /// bytes that are not a field element, or an `x` no point of the subgroup has.
+    #[test]
+    fn test_parents_commitments_serde_rejects_an_invalid_point() {
         #[derive(Deserialize)]
-        struct Compat(
+        struct Parents(
             #[serde(deserialize_with = "parents_commitments_serde::deserialize")] PathCommitments,
         );
-        let (compat, _): (Compat, _) =
-            bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
-        assert_eq!(compat.0, from_arr);
+        fn encode<T: Serialize>(map: &T) -> Vec<u8> {
+            bincode::serde::encode_to_vec(map, bincode::config::legacy()).unwrap()
+        }
+        fn decode(
+            points: &BTreeMap<NodeId, [u8; 32]>,
+        ) -> Result<PathCommitments, bincode::error::DecodeError> {
+            bincode::serde::decode_from_slice::<Parents, _>(
+                &encode(points),
+                bincode::config::legacy(),
+            )
+            .map(|(parents, _)| parents.0)
+        }
 
-        // Unsorted and duplicate keys on the wire must sort ascending with last-entry-wins.
-        let b1 = serde_json::to_string(&c1).unwrap();
-        let b2 = serde_json::to_string(&c2).unwrap();
-        let b3 = serde_json::to_string(&c3).unwrap();
-        let unsorted_json = std::format!("{{\"5\":{b1},\"2\":{b2},\"5\":{b3}}}");
-        let unsorted: PathCommitments = serde_json::from_str(&unsorted_json).unwrap();
-        assert_eq!(unsorted, from_arr);
-        let dup_adjacent_json = std::format!("{{\"5\":{b1},\"5\":{b3}}}");
-        let dup_adjacent: PathCommitments = serde_json::from_str(&dup_adjacent_json).unwrap();
-        assert!(dup_adjacent.ids_eq(&[5]));
-        assert_eq!(dup_adjacent.get(5), Some(&c3));
+        // more points than one decode task holds, so that the batch splits them
+        let commitments: PathCommitments = (0..300u64)
+            .map(|i| {
+                let element = Element::prime_subgroup_generator() * Fr::from(i + 1);
+                (i, SerdeCommitment::from(element))
+            })
+            .collect();
+        let points: BTreeMap<NodeId, [u8; 32]> = commitments
+            .iter()
+            .map(|(id, commitment)| (*id, commitment.0.to_bytes()))
+            .collect();
+        assert_eq!(encode(&points), encode(&commitments));
+        assert_eq!(decode(&points).unwrap(), commitments);
 
-        // Non-map input exercises EntriesVisitor::expecting.
-        let err = serde_json::from_str::<PathCommitments>("123").unwrap_err();
-        assert!(
-            std::format!("{err}").contains("a map of node id to 32-byte commitment"),
-            "{err}"
-        );
+        let not_a_field_element = [0xffu8; 32];
+        let off_the_subgroup = (2..u8::MAX)
+            .map(|x| {
+                let mut bytes = [0u8; 32];
+                bytes[31] = x;
+                bytes
+            })
+            .find(|bytes| Element::from_bytes(*bytes).is_err())
+            .expect("a small x that does not decode");
+        for invalid in [not_a_field_element, off_the_subgroup] {
+            for id in [0, 150, 299] {
+                let mut points = points.clone();
+                points.insert(id, invalid);
+                let error = decode(&points).expect_err("an invalid point fails the map");
+                assert!(
+                    error.to_string().contains("invalid element bytes"),
+                    "{error}"
+                );
+            }
+        }
     }
 }

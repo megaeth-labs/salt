@@ -7,7 +7,6 @@
 extern crate alloc as std;
 pub mod msm;
 pub mod platform;
-mod windowed;
 
 mod decoder_arithmetic;
 mod element;
@@ -19,6 +18,8 @@ mod ifma_committer;
 mod ifma_msm;
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 mod ifma_normalize;
+mod lanes;
+mod windowed;
 pub use ark_ed_on_bls12_381_bandersnatch::Fq;
 use ark_ff::BigInteger256;
 pub use element::{multi_scalar_mul, multi_scalar_mul_affine, AffineElement, Element, Fr};

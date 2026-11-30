@@ -67,8 +67,8 @@ unsafe fn load_xyz(c: &Ctx, pts: *const EdwardsProjective) -> (L5, L5, L5) {
     let mut lo = [_mm512_setzero_si512(); 8];
     let mut hi = [_mm512_setzero_si512(); 8];
     for i in 0..8 {
-        // SAFETY: an `Element` is 128 bytes (asserted above), so these are the two halves of
-        // point `i` of the eight the caller vouches for.
+        // SAFETY: an `EdwardsProjective` is 128 bytes (asserted above), so these are the two
+        // halves of point `i` of the eight the caller vouches for.
         unsafe {
             lo[i] = _mm512_loadu_si512(base.add(128 * i) as *const _);
             hi[i] = _mm512_loadu_si512(base.add(128 * i + 64) as *const _);

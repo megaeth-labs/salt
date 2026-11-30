@@ -1,8 +1,10 @@
 //! Core traits for SALT state and trie storage.
-use crate::constant::subtree_root_level;
 use crate::{
     constant::{BUCKET_SLOT_ID_MASK, MAX_SUBTREE_LEVELS, NUM_META_BUCKETS},
-    types::{is_valid_data_bucket, BucketMeta, CommitmentBytes, NodeId, SaltKey, SaltValue},
+    types::{
+        is_valid_data_bucket, subtree_root_level, BucketMeta, CommitmentBytes, NodeId, SaltKey,
+        SaltValue,
+    },
     BucketId,
 };
 use core::{

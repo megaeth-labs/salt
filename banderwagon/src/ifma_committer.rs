@@ -21,7 +21,7 @@
 #![allow(clippy::needless_range_loop)]
 use crate::ifma::*;
 use crate::ifma_msm::transpose8;
-use crate::platform::LANES;
+use crate::lanes::LANES;
 use crate::Fq;
 use ark_ec::twisted_edwards::TECurveConfig;
 use ark_ed_on_bls12_381_bandersnatch::{BandersnatchConfig, EdwardsAffine, EdwardsProjective, Fr};

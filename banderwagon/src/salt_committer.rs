@@ -25,7 +25,7 @@
 //!   [`crate::platform::DEFAULT_PRECOMP_WINDOW_SIZE`], or 7 where the multiplications run in lanes
 
 use crate::element::Element;
-use crate::platform::LANES;
+use crate::lanes::LANES;
 use ark_ec::CurveGroup;
 use ark_ed_on_bls12_381_bandersnatch::{EdwardsAffine, EdwardsProjective, Fq, Fr};
 use ark_ff::PrimeField;

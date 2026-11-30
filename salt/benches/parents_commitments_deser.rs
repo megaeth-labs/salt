@@ -7,8 +7,9 @@
 //!   commitment costs a modular sqrt (point decompression) plus a subgroup check in
 //!   `Element::from_bytes`, and a proof carries one per path node, so this map dominates decode.
 //!   `sequential` is the per-element path (a `BTreeMap` of `SerdeCommitment`, each through its own
-//!   deserializer); `parallel` is [`PathCommitments`]' deserializer (the overridden
-//!   [`parents_commitments_serde::deserialize`], the wire map read straight into its two vectors).
+//!   deserializer); `parallel` is [`PathCommitments`]' deserializer (which
+//!   [`parents_commitments_serde::deserialize`] forwards to; the wire map read straight into its
+//!   two vectors).
 //! - `salt_proof_codec` — full-`SaltProof` bincode `serialize` vs `deserialize` (deserialize uses
 //!   the parallel override), showing the encode/decode asymmetry: encoding already-normalized
 //!   commitments is cheap, decoding pays the per-point elliptic-curve work.

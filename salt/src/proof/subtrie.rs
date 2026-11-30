@@ -20,16 +20,18 @@ use crate::{
         META_BUCKET_SIZE, NUM_META_BUCKETS, STARTING_NODE_ID,
     },
     proof::{
-        commitments::{slot_to_field, PathCommitments, SerdeCommitment, METADATA_BUCKET_LEVEL},
+        commitments::{PathCommitments, SerdeCommitment},
         shape::{connect_parent_id, logic_parent_id, parents_and_points, slot_position},
         ProofError, ProofResult,
     },
     traits::{StateReader, TrieReader},
     trie::{
-        node_utils::{get_child_node, subtree_leaf_start_key, subtree_root_level},
-        trie::shared_committer,
+        node_utils::{get_child_node, subtree_leaf_start_key},
+        trie::{kv_hash, shared_committer},
     },
-    types::{BucketId, BucketMeta, CommitmentBytes, NodeId, SaltKey},
+    types::{
+        subtree_root_level, BucketId, BucketMeta, CommitmentBytes, NodeId, SaltKey, SaltValue,
+    },
     SlotId,
 };
 use banderwagon::{multi_scalar_mul, Element, Fr, Zero};
@@ -241,10 +243,28 @@ mod node_poly_cache {
 pub use node_poly_cache::NodePolyCache;
 
 // Constants for improved code readability
+/// Metadata buckets never expand, so their subtree always has 1 level.
+pub(crate) const METADATA_BUCKET_LEVEL: u8 = 1;
 const ROOT_LEVEL_CHILD_START: NodeId = 1;
 
 /// Information returned by the subtrie creation process
 type SubTrieInfo = (Vec<ProverQuery>, PathCommitments, FxHashMap<BucketId, u8>);
+
+/// Converts a bucket slot entry into a field element for IPA polynomial commitments.
+///
+/// This function maps key-value pairs (or empty slots) to field elements that serve
+/// as polynomial evaluations in SALT's proof system.
+///
+/// # Arguments
+/// * `entry` - Optional key-value pair from a bucket slot
+///
+/// # Returns
+/// A field element (`Fr`) in the Banderwagon scalar field suitable for IPA polynomial
+/// commitment schemes.
+#[inline(always)]
+pub(crate) fn slot_to_field(entry: &Option<SaltValue>) -> Fr {
+    kv_hash(entry)
+}
 
 /// The polynomial of every internal node in `nodes` (logical ids), in order: its 256 child
 /// commitments mapped to the scalar field, with the level's default commitment where a child

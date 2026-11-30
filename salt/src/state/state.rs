@@ -103,7 +103,7 @@ pub struct EphemeralSaltState<'a, Store> {
 
 impl<'a, Store> EphemeralSaltState<'a, Store> {
     /// Consumes this state view and yields every key it read or wrote.
-    pub fn into_accessed_keys(self) -> impl Iterator<Item = SaltKey> {
+    pub(crate) fn into_accessed_keys(self) -> impl Iterator<Item = SaltKey> {
         self.cache.into_keys()
     }
 }

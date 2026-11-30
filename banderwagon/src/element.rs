@@ -1,8 +1,7 @@
 use crate::decoder_arithmetic::{
-    decode_uncompressed_unchecked, denominator, numerator, subgroup_check, ChunkDecode,
-    LaneDecoder, CHUNK, TASK_CHUNKS,
+    decode_uncompressed_unchecked, denominator, numerator, subgroup_check,
 };
-use crate::windowed::LaneMsm;
+use crate::lanes::{ChunkDecode, LaneDecoder, LaneMsm, CHUNK, TASK_CHUNKS};
 use ark_ec::{CurveGroup, PrimeGroup};
 use ark_ed_on_bls12_381_bandersnatch::{EdwardsAffine, EdwardsProjective, Fq};
 use ark_ff::{serial_batch_inversion_and_mul, Field, One, Zero};
@@ -523,28 +522,16 @@ impl Element {
 
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     unsafe fn batch_map_to_scalar_field_lanes(elements: &[Element], out: &mut [Fr]) {
-        // SAFETY: `Element` is `#[repr(transparent)]` over `EdwardsProjective`.
-        let raw = unsafe {
-            core::slice::from_raw_parts(
-                elements.as_ptr().cast::<EdwardsProjective>(),
-                elements.len(),
-            )
-        };
+        let points = projective_points(elements);
         // SAFETY: caller (`on_lanes`) verified `crate::ifma::available()`.
-        unsafe { crate::ifma_normalize::batch_map_to_scalar_field(raw, out) };
+        unsafe { crate::ifma_normalize::batch_map_to_scalar_field(points, out) };
     }
 
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     unsafe fn batch_to_commitments_lanes(elements: &[Element], out: &mut [[u8; 64]]) {
-        // SAFETY: `Element` is `#[repr(transparent)]` over `EdwardsProjective`.
-        let raw = unsafe {
-            core::slice::from_raw_parts(
-                elements.as_ptr().cast::<EdwardsProjective>(),
-                elements.len(),
-            )
-        };
+        let points = projective_points(elements);
         // SAFETY: caller (`on_lanes`) verified `crate::ifma::available()`.
-        unsafe { crate::ifma_normalize::batch_to_commitments(raw, out) };
+        unsafe { crate::ifma_normalize::batch_to_commitments(points, out) };
     }
 
     pub fn zero() -> Element {
@@ -744,21 +731,28 @@ impl AffineElement {
 
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     unsafe fn batch_map_to_scalar_field_lanes(elements: &[AffineElement], out: &mut [Fr]) {
-        // SAFETY: `AffineElement` is `#[repr(transparent)]` over `EdwardsAffine`.
-        let raw = unsafe {
-            core::slice::from_raw_parts(elements.as_ptr().cast::<EdwardsAffine>(), elements.len())
-        };
+        let points = affine_points(elements);
         // SAFETY: caller (`on_lanes`) verified `crate::ifma::available()`.
-        unsafe { crate::ifma_normalize::batch_map_to_scalar_field_affine(raw, out) };
+        unsafe { crate::ifma_normalize::batch_map_to_scalar_field_affine(points, out) };
     }
+}
+
+/// The curve points `elements` wrap, in place.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+fn projective_points(elements: &[Element]) -> &[EdwardsProjective] {
+    // SAFETY: `Element` is `#[repr(transparent)]` over `EdwardsProjective`.
+    unsafe { core::slice::from_raw_parts(elements.as_ptr().cast(), elements.len()) }
+}
+
+/// The affine curve points `elements` wrap, in place.
+fn affine_points(elements: &[AffineElement]) -> &[EdwardsAffine] {
+    // SAFETY: `AffineElement` is `#[repr(transparent)]` over `EdwardsAffine`.
+    unsafe { core::slice::from_raw_parts(elements.as_ptr().cast(), elements.len()) }
 }
 
 /// [`multi_scalar_mul`] on affine bases: no conversion, the bases as they are.
 pub fn multi_scalar_mul_affine(bases: &[AffineElement], scalars: &[Fr]) -> Element {
-    // SAFETY: `AffineElement` is `repr(transparent)` over `EdwardsAffine`.
-    let bases: &[EdwardsAffine] =
-        unsafe { core::slice::from_raw_parts(bases.as_ptr() as *const EdwardsAffine, bases.len()) };
-    Element(msm(bases, scalars))
+    Element(msm(affine_points(bases), scalars))
 }
 
 /// Canonicalizes an affine point and serializes it to 64 bytes.

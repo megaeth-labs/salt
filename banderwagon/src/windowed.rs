@@ -7,10 +7,6 @@ use salt_macros::into_iter;
 use salt_macros::prelude::*;
 use std::{vec, vec::Vec};
 
-/// The signature of the vector multi-scalar multiplication (`ifma_msm`), which is
-/// [`msm_windowed`]'s.
-pub(crate) type LaneMsm = fn(&[EdwardsAffine], &[Fr]) -> EdwardsProjective;
-
 /// Window-parallel Pippenger multi-scalar multiplication over affine bases.
 ///
 /// Mirrors the signed-digit bucket algorithm of arkworks' `msm_bigint_wnaf`,
