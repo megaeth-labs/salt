@@ -14,7 +14,7 @@
 //! per group of windows; buckets no point reached are read as the identity through a mask. A group of
 //! eight windows is accumulated and reduced as one unit, and the groups of a task can run on different
 //! threads ([`crate::spread`]): they share the digits and the prepared points and nothing else. Signed
-//! digits and the window combination are the scalar path's ([`crate::msm`]); the window size is the lanes'
+//! digits and the window combination are the scalar path's ([`crate::windowed`]); the window size is the lanes'
 //! own (`lane_window`). The result is the same group element the scalar path computes, which the tests
 //! check against `EdwardsProjective::msm` on random inputs including zero scalars, the identity, equal
 //! scalars (every point in one bucket) and every window size from 3 to 12.
@@ -25,10 +25,10 @@
 //! Group additions are the unified twisted-Edwards formulas in extended coordinates (Hisil–Wong–Carter–
 //! Dawson 2008, `a = -5`): mixed addition 9 lane products, full addition 11.
 #![allow(clippy::needless_range_loop)]
-use crate::element::LaneMsm;
 use crate::ifma::*;
-use crate::msm::{bucket_len, combine_windows, make_digits};
+use crate::lanes::LaneMsm;
 use crate::spread::spread_groups;
+use crate::windowed::{bucket_len, combine_windows, make_digits};
 use crate::Fq;
 use ark_ec::twisted_edwards::TECurveConfig;
 use ark_ed_on_bls12_381_bandersnatch::{BandersnatchConfig, EdwardsAffine, EdwardsProjective, Fr};

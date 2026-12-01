@@ -65,6 +65,7 @@ pub mod traits;
 pub mod types;
 pub use types::*;
 pub mod mem_store;
+mod node_addressing;
 pub use mem_store::MemStore;
 #[cfg(test)]
 pub mod fuzz;

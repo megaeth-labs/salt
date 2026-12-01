@@ -146,7 +146,6 @@
 //! ## Bucket Functions
 //!
 //! - `bucket_root_node_id`: Get the main trie node ID for a bucket
-//! - `subtree_root_level`: Determine subtree depth needed for capacity
 //!
 //! ## Subtree Functions
 //!
@@ -194,8 +193,8 @@
 
 use crate::{
     constant::{
-        BUCKET_SLOT_BITS, MAIN_TRIE_LEVELS, MAX_SUBTREE_LEVELS, MIN_BUCKET_SIZE,
-        MIN_BUCKET_SIZE_BITS, STARTING_NODE_ID, TRIE_WIDTH, TRIE_WIDTH_BITS,
+        BUCKET_SLOT_BITS, MAIN_TRIE_LEVELS, MAX_SUBTREE_LEVELS, MIN_BUCKET_SIZE_BITS,
+        STARTING_NODE_ID, TRIE_WIDTH, TRIE_WIDTH_BITS,
     },
     get_local_number,
     types::{get_bfs_level, BucketId, NodeId, SaltKey},
@@ -362,48 +361,6 @@ pub(crate) fn subtree_leaf_start_key(node_id: &NodeId) -> SaltKey {
 
     // Combine bucket and slot components into final SaltKey
     SaltKey(bucket_id + slot_id)
-}
-
-/// Determines the top level of a bucket's subtree based on its capacity.
-///
-/// Different bucket capacities require different subtree depths to efficiently
-/// organize their slots. This function calculates the minimal subtree depth needed
-/// to accommodate the given capacity.
-///
-/// # Subtree Level Mapping
-///
-/// The root climbs *upward* as capacity grows: a small bucket is a lone leaf at the
-/// deepest level, while a maximal one is rooted at level 0 over a full 5-level subtree.
-///
-/// ```text
-/// capacity ≤ 2^8  (256)             → level 4   a lone leaf, no internal nodes
-/// capacity ≤ 2^16 (65,536)          → level 3   over up to 256 leaves
-/// capacity ≤ 2^24 (16,777,216)      → level 2   over up to 65,536 leaves
-/// capacity ≤ 2^32 (4,294,967,296)   → level 1   over up to 16,777,216 leaves
-/// capacity ≤ 2^40 (1,099,511,627,776) → level 0 over up to 4,294,967,296 leaves
-/// ```
-///
-/// The last row is the ceiling, [`MAX_BUCKET_SIZE`](crate::constant::MAX_BUCKET_SIZE).
-///
-/// # Arguments
-/// * `capacity` - The total number of slots the bucket needs to accommodate. Callers
-///   must keep it at or below `MAX_BUCKET_SIZE`; past that `level` underflows (a
-///   panic in debug builds, a wrap in release builds).
-///
-/// # Returns
-/// The subtree level (0-4) that should serve as the root for this capacity
-pub(crate) fn subtree_root_level(mut capacity: u64) -> usize {
-    // Start from the deepest possible level
-    let mut level = MAX_SUBTREE_LEVELS - 1;
-
-    // Work upward until capacity fits in a single level
-    // Each level up can handle 256x more slots
-    while capacity > MIN_BUCKET_SIZE as u64 {
-        level -= 1; // Move up one level
-        capacity = (capacity + MIN_BUCKET_SIZE as u64 - 1) >> MIN_BUCKET_SIZE_BITS;
-    }
-
-    level
 }
 
 #[cfg(test)]
@@ -754,40 +711,6 @@ mod tests {
             // Start key should be the first slot in the 256-slot range
             let expected_start_slot = (slot_id / 256) * 256;
             assert_eq!(start_key, SaltKey::from((bucket_id, expected_start_slot)));
-        }
-    }
-
-    /// Tests the subtree_root_level function for various capacity values.
-    ///
-    /// Verifies that the function returns the correct subtree level based on
-    /// capacity thresholds and level transitions.
-    #[test]
-    fn test_subtree_root_level() {
-        // Test cases: (capacity, expected_level)
-        let cases = [
-            (1, 4),          // Single slot → deepest level
-            (256, 4),        // Exactly one leaf node
-            (257, 3),        // Just over one leaf → level 3
-            (65536, 3),      // 256^2 slots → still level 3
-            (65537, 2),      // Just over 256^2 → level 2
-            (16777216, 2),   // 256^3 slots → still level 2
-            (16777217, 1),   // Just over 256^3 → level 1
-            (4294967296, 1), // 256^4 slots → still level 1
-            (4294967297, 0), // Just over 256^4 → root level
-            // The top of the range: a maximally expanded bucket is rooted at level 0
-            // over 2^32 segments of 256 slots. Anything larger has nowhere to go.
-            (1 << 39, 0),             // largest capacity the old bound allowed
-            (MAX_BUCKET_SIZE - 1, 0), // BUCKET_SLOT_ID_MASK
-            (MAX_BUCKET_SIZE, 0),     // 2^40 — still fits the full subtree
-        ];
-
-        for (capacity, expected) in cases {
-            assert_eq!(
-                subtree_root_level(capacity),
-                expected,
-                "capacity={}",
-                capacity
-            );
         }
     }
 }

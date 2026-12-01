@@ -48,8 +48,8 @@
 //!
 //! # Submodules
 //!
-//! - [`prover`]: Core proof generation logic, including IPA multi-point proofs and
-//!   commitment serialization. Handles the cryptographic heavy lifting for creating proofs.
+//! - [`prover`]: Core proof generation logic, including IPA multi-point proofs. Handles the
+//!   cryptographic heavy lifting for creating proofs.
 //!
 //! - [`salt_witness`]: Low-level witness structure containing authenticated state subsets
 //!   with cryptographic proofs. Enforces security properties against state manipulation.
@@ -67,6 +67,7 @@ use crate::types::SaltKey;
 use std::string::String;
 use thiserror::Error;
 
+mod commitments;
 pub mod prover;
 pub mod salt_witness;
 pub mod shape;
@@ -76,9 +77,8 @@ pub mod witness;
 #[cfg(test)]
 mod test_utils;
 
-pub use prover::{
-    fx_hashmap_serde, PathCommitments, SaltProof, SerdeCommitment, SerdeMultiPointProof,
-};
+pub use commitments::{PathCommitments, SerdeCommitment};
+pub use prover::{fx_hashmap_serde, SaltProof, SerdeMultiPointProof};
 pub use salt_witness::SaltWitness;
 pub use subtrie::NodePolyCache;
 pub use witness::Witness;

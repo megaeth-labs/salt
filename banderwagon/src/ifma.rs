@@ -30,7 +30,8 @@ use ark_ff::{BigInt, BigInteger, FftField, Field, One, PrimeField, Zero};
 use core::arch::x86_64::*;
 use std::sync::OnceLock;
 
-use crate::element::{denominator, numerator, ChunkDecode, LaneDecoder, CHUNK, TASK_CHUNKS};
+use crate::decoder_arithmetic::{denominator, numerator};
+use crate::lanes::{ChunkDecode, LaneDecoder, CHUNK, TASK_CHUNKS};
 use crate::Fq;
 
 const MASK52: u64 = (1u64 << 52) - 1;

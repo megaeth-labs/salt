@@ -1,17 +1,9 @@
 //! Tracks state changes in SALT with before/after values for atomic updates and rollbacks.
-use crate::types::{
-    BucketMeta, SaltError, SaltKey, SaltValue, UnchainedTransition, MAX_SALT_VALUE_BYTES,
-};
+use crate::types::{describe_value, SaltError, SaltKey, SaltValue, UnchainedTransition};
 use derive_more::Deref;
-use hex;
 use serde::{Deserialize, Serialize};
 use std::collections::{btree_map::Entry, BTreeMap};
-use std::{
-    boxed::Box,
-    format,
-    string::{String, ToString},
-    vec::Vec,
-};
+use std::{boxed::Box, vec::Vec};
 
 /// Tracks state changes as (old, new) value pairs for atomic updates and rollbacks.
 ///
@@ -131,67 +123,6 @@ impl StateUpdates {
     }
 }
 
-/// Renders a stored value for diagnostics.
-fn describe_value(key: &SaltKey, val: &SaltValue) -> String {
-    if val.data_len() > MAX_SALT_VALUE_BYTES {
-        return format!(
-            "[MALFORMED] key_len: {}, value_len: {}, Raw: {}",
-            val.data[0],
-            val.data[1],
-            hex::encode(val.data)
-        );
-    }
-
-    if key.is_in_meta_bucket() {
-        match BucketMeta::try_from(val) {
-            Ok(m) => format!(
-                "[METADATA] Nonce: {}, Capacity: {}, Used: {:?}",
-                m.nonce, m.capacity, m.used
-            ),
-            Err(_) => format!(
-                "[METADATA - DECODE ERROR] Raw: {}",
-                hex::encode(&val.data[..val.data_len()])
-            ),
-        }
-    } else {
-        format!(
-            "Raw: {}, Plain Key: {:?}, Plain Value: {:?}",
-            hex::encode(&val.data[..val.data_len()]),
-            String::from_utf8_lossy(val.key()),
-            String::from_utf8_lossy(val.value())
-        )
-    }
-}
-
-impl std::fmt::Display for UnchainedTransition {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let key = &self.key;
-        let format_value = |val_opt: &Option<SaltValue>| match val_opt {
-            Some(val) => describe_value(key, val),
-            None => "None".to_string(),
-        };
-
-        write!(
-            f,
-            "\n=== Invalid State Transition ===\n\
-             Key: {} (bucket: {}, slot: {}, type: {})\n\
-             EXPECTED (existing entry's new_value): {}\n\
-             ACTUAL (incoming old_value): {}\n\
-             ================================\n",
-            key.0,
-            key.bucket_id(),
-            key.slot_id(),
-            if key.is_in_meta_bucket() {
-                "METADATA"
-            } else {
-                "DATA"
-            },
-            format_value(&self.expected),
-            format_value(&self.actual)
-        )
-    }
-}
-
 impl std::fmt::Debug for StateUpdates {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         writeln!(
@@ -255,6 +186,8 @@ impl std::fmt::Debug for StateUpdates {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::MAX_SALT_VALUE_BYTES;
+    use std::string::ToString;
 
     /// Helper to create test SaltValues with different patterns.
     fn test_salt_value(pattern: u8) -> SaltValue {
@@ -483,5 +416,46 @@ mod tests {
         assert_eq!(inverse.data[&key1], (Some(v1), None));
         assert_eq!(inverse.data[&key2], (Some(v3), Some(v2)));
         assert_eq!(updates, inverse.inverse());
+    }
+
+    #[test]
+    fn test_state_updates_debug_renders_all_transition_kinds() {
+        use crate::{bucket_metadata_key, constant::NUM_META_BUCKETS, BucketMeta};
+
+        let mut updates = StateUpdates::default();
+        let data_insert = SaltKey::from((NUM_META_BUCKETS as u32 + 1, 0));
+        let data_update = SaltKey::from((NUM_META_BUCKETS as u32 + 1, 1));
+        let data_delete = SaltKey::from((NUM_META_BUCKETS as u32 + 1, 2));
+        let meta_key = bucket_metadata_key(NUM_META_BUCKETS as u32 + 1);
+
+        updates.add(data_insert, None, Some(SaltValue::new(b"k1", b"v1")));
+        updates.add(
+            data_update,
+            Some(SaltValue::new(b"k2", b"old")),
+            Some(SaltValue::new(b"k2", b"new")),
+        );
+        updates.add(data_delete, Some(SaltValue::new(b"k3", b"bye")), None);
+        updates.add(
+            meta_key,
+            None,
+            Some(SaltValue::from(BucketMeta {
+                nonce: 2,
+                capacity: 512,
+                used: None,
+            })),
+        );
+
+        let rendered = std::format!("{updates:?}");
+        assert!(rendered.contains("Total entries: 4"), "{rendered}");
+        assert!(rendered.contains("Inserts: 2"), "{rendered}");
+        assert!(rendered.contains("Updates: 1"), "{rendered}");
+        assert!(rendered.contains("Deletes: 1"), "{rendered}");
+        assert!(rendered.contains("Plain Key: \"k1\""), "{rendered}");
+        assert!(rendered.contains("Plain Value: \"new\""), "{rendered}");
+        assert!(rendered.contains("None (deleted)"), "{rendered}");
+        assert!(
+            rendered.contains("[METADATA] Nonce: 2, Capacity: 512, Used: None"),
+            "{rendered}"
+        );
     }
 }

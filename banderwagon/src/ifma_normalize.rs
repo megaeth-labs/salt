@@ -16,7 +16,6 @@
 #![allow(clippy::needless_range_loop)]
 use crate::ifma::*;
 use crate::ifma_msm::transpose8;
-use crate::{AffineElement, Element};
 use ark_ed_on_bls12_381_bandersnatch::{EdwardsAffine, EdwardsProjective, Fq, Fr};
 use ark_ff::{BigInt, Field, PrimeField};
 use core::arch::x86_64::*;
@@ -27,22 +26,22 @@ const BLOCK: usize = 2048;
 const GROUPS: usize = BLOCK / 8;
 const CHAINS: usize = 4;
 
-/// Byte offsets of the projective coordinates inside an [`Element`] (ark's `Projective { x, y, t, z }`,
-/// 32-byte `Fq` each; the layout is read, not assumed).
+/// Byte offsets of the projective coordinates inside an [`EdwardsProjective`] (ark's
+/// `Projective { x, y, t, z }`, 32-byte `Fq` each; the layout is read, not assumed).
 const OX: usize = core::mem::offset_of!(EdwardsProjective, x);
 const OY: usize = core::mem::offset_of!(EdwardsProjective, y);
 const OZ: usize = core::mem::offset_of!(EdwardsProjective, z);
 const _: () = assert!(
-    core::mem::size_of::<Element>() == 128
+    core::mem::size_of::<EdwardsProjective>() == 128
         && core::mem::size_of::<Fq>() == 32
         && OX.is_multiple_of(8)
         && OY.is_multiple_of(8)
         && OZ.is_multiple_of(8)
 );
-/// An [`AffineElement`] is the 64-byte record `x` then `y` (ark's `Affine { x, y }`; the layout is read,
-/// not assumed): the lanes load it as they load a 64-byte commitment.
+/// An [`EdwardsAffine`] is the 64-byte record `x` then `y` (ark's `Affine { x, y }`; the layout is
+/// read, not assumed): the lanes load it as they load a 64-byte commitment.
 const _: () = assert!(
-    core::mem::size_of::<AffineElement>() == 64
+    core::mem::size_of::<EdwardsAffine>() == 64
         && core::mem::offset_of!(EdwardsAffine, x) == 0
         && core::mem::offset_of!(EdwardsAffine, y) == 32
 );
@@ -60,16 +59,16 @@ fn word(a: &[__m512i; 8], b: &[__m512i; 8], w: usize) -> __m512i {
 /// Loads eight consecutive points' `x`, `y`, `z` words as lane limbs of `x/16`, `y/16`, `z/16`.
 ///
 /// # Safety
-/// `pts` must point to eight consecutive [`Element`]s that are valid to read.
+/// `pts` must point to eight consecutive [`EdwardsProjective`]s that are valid to read.
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
-unsafe fn load_xyz(c: &Ctx, pts: *const Element) -> (L5, L5, L5) {
+unsafe fn load_xyz(c: &Ctx, pts: *const EdwardsProjective) -> (L5, L5, L5) {
     let base = pts as *const u8;
     let mut lo = [_mm512_setzero_si512(); 8];
     let mut hi = [_mm512_setzero_si512(); 8];
     for i in 0..8 {
-        // SAFETY: an `Element` is 128 bytes (asserted above), so these are the two halves of
-        // point `i` of the eight the caller vouches for.
+        // SAFETY: an `EdwardsProjective` is 128 bytes (asserted above), so these are the two
+        // halves of point `i` of the eight the caller vouches for.
         unsafe {
             lo[i] = _mm512_loadu_si512(base.add(128 * i) as *const _);
             hi[i] = _mm512_loadu_si512(base.add(128 * i + 64) as *const _);
@@ -298,7 +297,7 @@ fn invert_block(c: &Ctx, d: &[L5], s: &mut Scratch) {
 /// If `elements.len()` is not a multiple of eight or `out` is not as long: the stores write whole
 /// groups of eight records through raw pointers.
 #[target_feature(enable = "avx512f,avx512ifma")]
-pub(crate) fn batch_to_commitments(elements: &[Element], out: &mut [[u8; 64]]) {
+pub(crate) fn batch_to_commitments(elements: &[EdwardsProjective], out: &mut [[u8; 64]]) {
     assert!(elements.len().is_multiple_of(8) && out.len() == elements.len());
     let c = context();
     let g = groups_of(elements.len());
@@ -360,7 +359,7 @@ fn ratios_to_scalars(c: &Ctx, nums: &[L5], dens: &[L5], s: &mut Scratch, out: &m
 ///
 /// If `elements.len()` is not a multiple of eight or `out` is not as long.
 #[target_feature(enable = "avx512f,avx512ifma")]
-pub(crate) fn batch_map_to_scalar_field(elements: &[Element], out: &mut [Fr]) {
+pub(crate) fn batch_map_to_scalar_field(elements: &[EdwardsProjective], out: &mut [Fr]) {
     assert!(elements.len().is_multiple_of(8) && out.len() == elements.len());
     let c = context();
     let g = groups_of(elements.len());
@@ -389,8 +388,8 @@ pub(crate) fn batch_map_to_scalar_field(elements: &[Element], out: &mut [Fr]) {
 ///
 /// If `elements.len()` is not a multiple of eight or `out` is not as long.
 #[target_feature(enable = "avx512f,avx512ifma")]
-pub(crate) fn batch_map_to_scalar_field_affine(elements: &[AffineElement], out: &mut [Fr]) {
-    // SAFETY: an `AffineElement` is the 64-byte record `x` then `y` (asserted above), and a
+pub(crate) fn batch_map_to_scalar_field_affine(elements: &[EdwardsAffine], out: &mut [Fr]) {
+    // SAFETY: an `EdwardsAffine` is the 64-byte record `x` then `y` (asserted above), and a
     // `[u8; 64]` has no alignment to keep.
     let records = unsafe {
         core::slice::from_raw_parts(elements.as_ptr().cast::<[u8; 64]>(), elements.len())
@@ -437,7 +436,7 @@ fn records_to_scalars<const CHECKED: bool>(records: &[[u8; 64]], out: &mut [Fr])
                     );
                 }
                 #[cfg(debug_assertions)]
-                let _ = Element::from_bytes_unchecked_uncompressed(*bytes);
+                let _ = crate::decoder_arithmetic::decode_uncompressed_unchecked(bytes);
             }
         }
         let n = blk.len() / 8;
@@ -455,10 +454,7 @@ fn records_to_scalars<const CHECKED: bool>(records: &[[u8; 64]], out: &mut [Fr])
 mod tests {
     use super::*;
     use crate::element::tests::lanes_under_test;
-    use crate::element::{
-        batch_map_to_scalar_field_affine_scalar, batch_map_to_scalar_field_scalar,
-        batch_to_commitments_scalar, hash_commitments_scalar,
-    };
+    use crate::{AffineElement, Element};
     use ark_ec::CurveGroup;
     use ark_ed_on_bls12_381_bandersnatch::{EdwardsAffine, EdwardsProjective, Fq};
     use ark_ff::{One, UniformRand, Zero};
@@ -512,10 +508,11 @@ mod tests {
         }
         for n in [8usize, 16, 64, 2048, 2056, 4096 + 24] {
             let pts = points(n, n as u64);
-            let want = batch_to_commitments_scalar(&pts);
+            let want = Element::batch_to_commitments_scalar(&pts);
             let mut got = vec![[0u8; 64]; n];
+            let raw: Vec<EdwardsProjective> = pts.iter().map(|e| e.0).collect();
             // SAFETY: `lanes_under_test()` returned true, so the host has the extension.
-            unsafe { batch_to_commitments(&pts, &mut got) };
+            unsafe { batch_to_commitments(&raw, &mut got) };
             assert_eq!(got, want, "n = {n}");
         }
     }
@@ -542,14 +539,16 @@ mod tests {
                 .iter()
                 .map(|p| AffineElement(EdwardsAffine::new_unchecked(p.0.x / p.0.z, p.0.y / p.0.z)))
                 .collect();
-            let want = batch_map_to_scalar_field_affine_scalar(&affine);
+            let want = AffineElement::batch_map_to_scalar_field_scalar(&affine);
             let mut got = vec![Fr::zero(); n];
+            let raw_affine: Vec<EdwardsAffine> = affine.iter().map(|a| a.0).collect();
             // SAFETY: `lanes_under_test()` returned true, so the host has the extension.
-            unsafe { batch_map_to_scalar_field_affine(&affine, &mut got) };
+            unsafe { batch_map_to_scalar_field_affine(&raw_affine, &mut got) };
             assert_eq!(got, want, "n = {n}");
             // and the projective kernel on the same points
             let mut proj = vec![Fr::zero(); n];
-            let as_elements: Vec<Element> = affine.iter().map(|a| a.to_element()).collect();
+            let as_elements: Vec<EdwardsProjective> =
+                affine.iter().map(|a| a.to_element().0).collect();
             // SAFETY: `lanes_under_test()` returned true, so the host has the extension.
             unsafe { batch_map_to_scalar_field(&as_elements, &mut proj) };
             assert_eq!(proj, want, "n = {n} (projective)");
@@ -563,10 +562,11 @@ mod tests {
         }
         for n in [8usize, 24, 2048, 2056, 4096 + 8] {
             let pts = points(n, 100 + n as u64);
-            let want = batch_map_to_scalar_field_scalar(&pts);
+            let want = Element::batch_map_to_scalar_field_scalar(&pts);
             let mut got = vec![Fr::zero(); n];
+            let raw: Vec<EdwardsProjective> = pts.iter().map(|e| e.0).collect();
             // SAFETY: `lanes_under_test()` returned true, so the host has the extension.
-            unsafe { batch_map_to_scalar_field(&pts, &mut got) };
+            unsafe { batch_map_to_scalar_field(&raw, &mut got) };
             assert_eq!(got, want, "n = {n}");
         }
     }
@@ -589,7 +589,7 @@ mod tests {
                     b
                 })
                 .collect();
-            let want = hash_commitments_scalar(&bytes);
+            let want = Element::hash_commitments_scalar(&bytes);
             let mut got = vec![Fr::zero(); n];
             // SAFETY: `lanes_under_test()` returned true, so the host has the extension.
             unsafe { hash_commitments(&bytes, &mut got) };
@@ -632,7 +632,7 @@ mod tests {
         }
         for n in [64usize, 512, 4096, 32768] {
             let pts = points(n, 7);
-            let bytes = batch_to_commitments_scalar(&pts);
+            let bytes = Element::batch_to_commitments_scalar(&pts);
             let reps = (1 << 18) / n;
             let time = |f: &dyn Fn()| {
                 f();
@@ -643,19 +643,19 @@ mod tests {
                 t0.elapsed().as_nanos() as f64 / (reps * n) as f64
             };
             let s1 = time(&|| {
-                std::hint::black_box(batch_to_commitments_scalar(&pts));
+                std::hint::black_box(Element::batch_to_commitments_scalar(&pts));
             });
             let l1 = time(&|| {
                 std::hint::black_box(Element::batch_to_commitments(&pts));
             });
             let s2 = time(&|| {
-                std::hint::black_box(batch_map_to_scalar_field_scalar(&pts));
+                std::hint::black_box(Element::batch_map_to_scalar_field_scalar(&pts));
             });
             let l2 = time(&|| {
                 std::hint::black_box(Element::batch_map_to_scalar_field(&pts));
             });
             let s3 = time(&|| {
-                std::hint::black_box(hash_commitments_scalar(&bytes));
+                std::hint::black_box(Element::hash_commitments_scalar(&bytes));
             });
             let l3 = time(&|| {
                 std::hint::black_box(Element::hash_commitments(&bytes));

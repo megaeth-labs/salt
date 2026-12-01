@@ -286,7 +286,7 @@ impl Witness {
                 .collect();
 
             // Filter out keys that exceed old capacities (this can happen after bucket expansion)
-            witnessed_keys.extend(recorder.cache.into_keys().filter(|key| {
+            witnessed_keys.extend(recorder.into_accessed_keys().filter(|key| {
                 old_capacities
                     .get(&key.bucket_id())
                     .is_none_or(|&old_cap| key.slot_id() < old_cap)

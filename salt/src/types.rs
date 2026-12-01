@@ -8,11 +8,15 @@
 //! - Cryptographic types: [`CommitmentBytes`] and [`ScalarBytes`]
 
 use core::ops::RangeInclusive;
-use std::boxed::Box;
+use std::{
+    boxed::Box,
+    format,
+    string::{String, ToString},
+};
 
 use crate::constant::{
-    BUCKET_SLOT_BITS, BUCKET_SLOT_ID_MASK, MAX_BUCKET_SIZE, MIN_BUCKET_SIZE, MIN_BUCKET_SIZE_BITS,
-    NUM_BUCKETS, NUM_META_BUCKETS, TRIE_WIDTH,
+    BUCKET_SLOT_BITS, BUCKET_SLOT_ID_MASK, MAX_BUCKET_SIZE, MAX_SUBTREE_LEVELS, MIN_BUCKET_SIZE,
+    MIN_BUCKET_SIZE_BITS, NUM_BUCKETS, NUM_META_BUCKETS, TRIE_WIDTH,
 };
 use derive_more::{Deref, DerefMut};
 
@@ -68,6 +72,67 @@ pub struct UnchainedTransition {
     pub expected: Option<SaltValue>,
     /// Old value the rejected transition started from.
     pub actual: Option<SaltValue>,
+}
+
+/// Renders a stored value for diagnostics.
+pub(crate) fn describe_value(key: &SaltKey, val: &SaltValue) -> String {
+    if val.data_len() > MAX_SALT_VALUE_BYTES {
+        return format!(
+            "[MALFORMED] key_len: {}, value_len: {}, Raw: {}",
+            val.data[0],
+            val.data[1],
+            hex::encode(val.data)
+        );
+    }
+
+    if key.is_in_meta_bucket() {
+        match BucketMeta::try_from(val) {
+            Ok(m) => format!(
+                "[METADATA] Nonce: {}, Capacity: {}, Used: {:?}",
+                m.nonce, m.capacity, m.used
+            ),
+            Err(_) => format!(
+                "[METADATA - DECODE ERROR] Raw: {}",
+                hex::encode(&val.data[..val.data_len()])
+            ),
+        }
+    } else {
+        format!(
+            "Raw: {}, Plain Key: {:?}, Plain Value: {:?}",
+            hex::encode(&val.data[..val.data_len()]),
+            String::from_utf8_lossy(val.key()),
+            String::from_utf8_lossy(val.value())
+        )
+    }
+}
+
+impl std::fmt::Display for UnchainedTransition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let key = &self.key;
+        let format_value = |val_opt: &Option<SaltValue>| match val_opt {
+            Some(val) => describe_value(key, val),
+            None => "None".to_string(),
+        };
+
+        write!(
+            f,
+            "\n=== Invalid State Transition ===\n\
+             Key: {} (bucket: {}, slot: {}, type: {})\n\
+             EXPECTED (existing entry's new_value): {}\n\
+             ACTUAL (incoming old_value): {}\n\
+             ================================\n",
+            key.0,
+            key.bucket_id(),
+            key.slot_id(),
+            if key.is_in_meta_bucket() {
+                "METADATA"
+            } else {
+                "DATA"
+            },
+            format_value(&self.expected),
+            format_value(&self.actual)
+        )
+    }
 }
 
 /// 24-bit bucket identifier (up to ~16M buckets).
@@ -547,6 +612,48 @@ pub fn get_bfs_level(bfs_number: u64) -> usize {
         }
     }
     unreachable!("n = {bfs_number} should always match at least level 0")
+}
+
+/// Determines the top level of a bucket's subtree based on its capacity.
+///
+/// Different bucket capacities require different subtree depths to efficiently
+/// organize their slots. This function calculates the minimal subtree depth needed
+/// to accommodate the given capacity.
+///
+/// # Subtree Level Mapping
+///
+/// The root climbs *upward* as capacity grows: a small bucket is a lone leaf at the
+/// deepest level, while a maximal one is rooted at level 0 over a full 5-level subtree.
+///
+/// ```text
+/// capacity ≤ 2^8  (256)             → level 4   a lone leaf, no internal nodes
+/// capacity ≤ 2^16 (65,536)          → level 3   over up to 256 leaves
+/// capacity ≤ 2^24 (16,777,216)      → level 2   over up to 65,536 leaves
+/// capacity ≤ 2^32 (4,294,967,296)   → level 1   over up to 16,777,216 leaves
+/// capacity ≤ 2^40 (1,099,511,627,776) → level 0 over up to 4,294,967,296 leaves
+/// ```
+///
+/// The last row is the ceiling, [`MAX_BUCKET_SIZE`].
+///
+/// # Arguments
+/// * `capacity` - The total number of slots the bucket needs to accommodate. Callers
+///   must keep it at or below `MAX_BUCKET_SIZE`; past that `level` underflows (a
+///   panic in debug builds, a wrap in release builds).
+///
+/// # Returns
+/// The subtree level (0-4) that should serve as the root for this capacity
+pub(crate) fn subtree_root_level(mut capacity: u64) -> usize {
+    // Start from the deepest possible level
+    let mut level = MAX_SUBTREE_LEVELS - 1;
+
+    // Work upward until capacity fits in a single level
+    // Each level up can handle 256x more slots
+    while capacity > MIN_BUCKET_SIZE as u64 {
+        level -= 1; // Move up one level
+        capacity = (capacity + MIN_BUCKET_SIZE as u64 - 1) >> MIN_BUCKET_SIZE_BITS;
+    }
+
+    level
 }
 
 /// The valid range of metadata keys. Metadata keys span from bucket 0 slot 0
@@ -1091,5 +1198,100 @@ mod tests {
         assert_eq!(get_bfs_level(72340172838076673), 8, "First level 8 node");
         assert_eq!(get_bfs_level(9446744073709551615), 8, "Middle level 8 node");
         assert_eq!(get_bfs_level(u64::MAX), 8, "Largest node number in u64");
+    }
+
+    #[test]
+    fn unchained_transition_display_metadata_and_lossy_utf8() {
+        use std::string::ToString;
+
+        let meta_key = bucket_metadata_key(NUM_META_BUCKETS as BucketId);
+        let valid_meta = SaltValue::from(BucketMeta {
+            nonce: 7,
+            capacity: 512,
+            used: None,
+        });
+        let bad_meta = SaltValue::new(b"not-meta", b"bad");
+        let meta_out = UnchainedTransition {
+            key: meta_key,
+            expected: Some(valid_meta),
+            actual: Some(bad_meta.clone()),
+        }
+        .to_string();
+        assert!(meta_out.contains("type: METADATA"), "{meta_out}");
+        assert!(
+            meta_out.contains("[METADATA] Nonce: 7, Capacity: 512, Used: None"),
+            "{meta_out}"
+        );
+        assert!(
+            meta_out.contains("[METADATA - DECODE ERROR] Raw: "),
+            "{meta_out}"
+        );
+        assert!(
+            meta_out.contains(&hex::encode(&bad_meta.data[..bad_meta.data_len()])),
+            "{meta_out}"
+        );
+
+        // Mixed valid + invalid UTF-8 bytes must render identically to `String::from_utf8_lossy`.
+        let data_key = SaltKey::from((NUM_META_BUCKETS as BucketId + 1, 3));
+        let mixed_key = b"pre\xffmid\xfe\xfdend";
+        let mixed_val = b"\x80ok\xc3";
+        let mixed = SaltValue::new(mixed_key, mixed_val);
+        let data_out = UnchainedTransition {
+            key: data_key,
+            expected: Some(mixed.clone()),
+            actual: None,
+        }
+        .to_string();
+        let expected_key_dbg =
+            std::format!("{:?}", std::string::String::from_utf8_lossy(mixed_key));
+        let expected_val_dbg =
+            std::format!("{:?}", std::string::String::from_utf8_lossy(mixed_val));
+        assert!(data_out.contains("type: DATA"), "{data_out}");
+        assert!(
+            data_out.contains(&std::format!("Plain Key: {expected_key_dbg}")),
+            "{data_out}"
+        );
+        assert!(
+            data_out.contains(&std::format!("Plain Value: {expected_val_dbg}")),
+            "{data_out}"
+        );
+        assert!(
+            data_out.contains(&hex::encode(&mixed.data[..mixed.data_len()])),
+            "{data_out}"
+        );
+    }
+
+    /// Tests the subtree_root_level function for various capacity values.
+    ///
+    /// Verifies that the function returns the correct subtree level based on
+    /// capacity thresholds and level transitions.
+    #[test]
+    fn test_subtree_root_level() {
+        // Test cases: (capacity, expected_level)
+        let cases = [
+            (1, 4),          // Single slot → deepest level
+            (256, 4),        // Exactly one leaf node
+            (257, 3),        // Just over one leaf → level 3
+            (65536, 3),      // 256^2 slots → still level 3
+            (65537, 2),      // Just over 256^2 → level 2
+            (16777216, 2),   // 256^3 slots → still level 2
+            (16777217, 1),   // Just over 256^3 → level 1
+            (4294967296, 1), // 256^4 slots → still level 1
+            (4294967297, 0), // Just over 256^4 → root level
+            // The top of the range: a maximally expanded bucket is rooted at level 0
+            // over 2^32 segments of 256 slots. Anything larger has nowhere to go.
+            (1 << 39, 0),             // largest capacity the old bound allowed
+            (MAX_BUCKET_SIZE - 1, 0), // BUCKET_SLOT_ID_MASK
+            (MAX_BUCKET_SIZE, 0),     // 2^40 — still fits the full subtree
+        ];
+
+        for (capacity, expected) in cases {
+            assert_eq!(
+                subtree_root_level(capacity),
+                expected,
+                "capacity={}",
+                capacity
+            );
+        }
     }
 }

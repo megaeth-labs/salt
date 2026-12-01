@@ -21,7 +21,7 @@
 #![allow(clippy::needless_range_loop)]
 use crate::ifma::*;
 use crate::ifma_msm::transpose8;
-use crate::salt_committer::LANES;
+use crate::lanes::LANES;
 use crate::Fq;
 use ark_ec::twisted_edwards::TECurveConfig;
 use ark_ed_on_bls12_381_bandersnatch::{BandersnatchConfig, EdwardsAffine, EdwardsProjective, Fr};
@@ -134,7 +134,7 @@ impl Steps {
     }
 
     /// Fills the steps for up to eight scalars. Idle lanes copy lane 0's entries, unnegated, so
-    /// that their loads stay inside the tables; [`mul_index8`] gives them the last scalar's base,
+    /// that their loads stay inside the tables; [`Self::mul_index8`] gives them the last scalar's base,
     /// so what they compute is no product of the batch, and [`mul_index_batch`] drops it.
     fn plan(&mut self, scalars: &[Fr]) {
         let w = self.w;
@@ -159,6 +159,76 @@ impl Steps {
             }
         }
     }
+
+    /// One chain per lane over `self`, for the bases `indices` names (one to eight of them).
+    ///
+    /// # Safety
+    /// Every entry of `self` must be below the length of a base's table, in `tables` and in
+    /// `lane` alike: the points and products are read unchecked. A base index past `tables` panics.
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn mul_index8(
+        &self,
+        tables: &[Vec<EdwardsAffine>],
+        lane: &LaneTables,
+        indices: &[usize],
+    ) -> [EdwardsProjective; LANES] {
+        let c = context();
+        let three_p = three_p();
+        let zero = [_mm512_setzero_si512(); 5];
+        // idle lanes take the last base; the indexing is checked, so a base index past the tables
+        // panics here
+        let bases: [usize; LANES] = core::array::from_fn(|l| indices[l.min(indices.len() - 1)]);
+        let points = bases.map(|g| tables[g].as_ptr());
+        let products = bases.map(|g| lane.t[g].as_ptr());
+        let n = self.entry.len();
+        let prefetch = |i: usize| {
+            if i < n {
+                for l in 0..LANES {
+                    let e = self.entry[i][l] as usize;
+                    // SAFETY: by this function's contract `e` is below the length of both tables of
+                    // the lane's base, so each address is that of a whole point or product.
+                    unsafe {
+                        _mm_prefetch(points[l].add(e) as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(products[l].add(e) as *const i8, _MM_HINT_T0);
+                    }
+                }
+            }
+        };
+        prefetch(0);
+        prefetch(1);
+        let mut acc = Acc {
+            x: zero,
+            y: c.one,
+            t: zero,
+            z: c.one,
+        };
+        for i in 0..n {
+            prefetch(i + 2);
+            // each lane's point is one 64-byte row and its product half a row: loaded whole and
+            // transposed in registers, so no gather touches the tables
+            let mut rows = [_mm512_setzero_si512(); LANES];
+            let mut halves = [_mm256_setzero_si256(); LANES];
+            for l in 0..LANES {
+                let e = self.entry[i][l] as usize;
+                // SAFETY: as for the prefetches: entry `e` of the lane's base is a 64-byte point in
+                // `tables` and a 32-byte product in `lane`.
+                unsafe {
+                    rows[l] = _mm512_loadu_si512(points[l].add(e) as *const _);
+                    halves[l] = _mm256_loadu_si256(products[l].add(e) as *const _);
+                }
+            }
+            let words = transpose8(&rows);
+            let x = words_to_limbs(c, &[words[0], words[1], words[2], words[3]]);
+            let y = words_to_limbs(c, &[words[4], words[5], words[6], words[7]]);
+            let t = words_to_limbs(c, &transpose4(&halves));
+            // the negated point is (-x, y), and its product changes sign with x
+            let neg = self.neg[i];
+            let x = sel(neg, &x, &sub(c, &zero, &x));
+            let t = sel(neg, &t, &sub(c, &zero, &t));
+            acc = madd(c, three_p, &acc, &x, &y, &t);
+        }
+        unscale(c, &lane.unscale, &acc)
+    }
 }
 
 /// `scalars[j] * bases[indices[j]]` for every `j`, the elements `mul_index` computes one by one.
@@ -180,80 +250,10 @@ pub(crate) unsafe fn mul_index_batch(
         steps.plan(s);
         // SAFETY: `steps` plans at `w`, the window `tables` and `lane` were built at (this
         // function's contract), so every entry it names is inside a base's tables.
-        let r = unsafe { mul_index8(tables, lane, &steps, g) };
+        let r = unsafe { steps.mul_index8(tables, lane, g) };
         out.extend_from_slice(&r[..s.len()]);
     }
     out
-}
-
-/// One chain per lane over `steps`, for the bases `indices` names (one to eight of them).
-///
-/// # Safety
-/// Every entry of `steps` must be below the length of a base's table, in `tables` and in
-/// `lane` alike: the points and products are read unchecked. A base index past `tables` panics.
-#[target_feature(enable = "avx512f,avx512ifma")]
-unsafe fn mul_index8(
-    tables: &[Vec<EdwardsAffine>],
-    lane: &LaneTables,
-    steps: &Steps,
-    indices: &[usize],
-) -> [EdwardsProjective; LANES] {
-    let c = context();
-    let three_p = three_p();
-    let zero = [_mm512_setzero_si512(); 5];
-    // idle lanes take the last base; the indexing is checked, so a base index past the tables
-    // panics here
-    let bases: [usize; LANES] = core::array::from_fn(|l| indices[l.min(indices.len() - 1)]);
-    let points = bases.map(|g| tables[g].as_ptr());
-    let products = bases.map(|g| lane.t[g].as_ptr());
-    let n = steps.entry.len();
-    let prefetch = |i: usize| {
-        if i < n {
-            for l in 0..LANES {
-                let e = steps.entry[i][l] as usize;
-                // SAFETY: by this function's contract `e` is below the length of both tables of
-                // the lane's base, so each address is that of a whole point or product.
-                unsafe {
-                    _mm_prefetch(points[l].add(e) as *const i8, _MM_HINT_T0);
-                    _mm_prefetch(products[l].add(e) as *const i8, _MM_HINT_T0);
-                }
-            }
-        }
-    };
-    prefetch(0);
-    prefetch(1);
-    let mut acc = Acc {
-        x: zero,
-        y: c.one,
-        t: zero,
-        z: c.one,
-    };
-    for i in 0..n {
-        prefetch(i + 2);
-        // each lane's point is one 64-byte row and its product half a row: loaded whole and
-        // transposed in registers, so no gather touches the tables
-        let mut rows = [_mm512_setzero_si512(); LANES];
-        let mut halves = [_mm256_setzero_si256(); LANES];
-        for l in 0..LANES {
-            let e = steps.entry[i][l] as usize;
-            // SAFETY: as for the prefetches: entry `e` of the lane's base is a 64-byte point in
-            // `tables` and a 32-byte product in `lane`.
-            unsafe {
-                rows[l] = _mm512_loadu_si512(points[l].add(e) as *const _);
-                halves[l] = _mm256_loadu_si256(products[l].add(e) as *const _);
-            }
-        }
-        let words = transpose8(&rows);
-        let x = words_to_limbs(c, &[words[0], words[1], words[2], words[3]]);
-        let y = words_to_limbs(c, &[words[4], words[5], words[6], words[7]]);
-        let t = words_to_limbs(c, &transpose4(&halves));
-        // the negated point is (-x, y), and its product changes sign with x
-        let neg = steps.neg[i];
-        let x = sel(neg, &x, &sub(c, &zero, &x));
-        let t = sel(neg, &t, &sub(c, &zero, &t));
-        acc = madd(c, three_p, &acc, &x, &y, &t);
-    }
-    unscale(c, &lane.unscale, &acc)
 }
 
 /// 8 × 4 transpose of 64-bit words: `r[l]` holds lane `l`'s four words in; word `j` of every lane

@@ -25,6 +25,7 @@
 //!   [`crate::platform::DEFAULT_PRECOMP_WINDOW_SIZE`], or 7 where the multiplications run in lanes
 
 use crate::element::Element;
+use crate::lanes::LANES;
 use ark_ec::CurveGroup;
 use ark_ed_on_bls12_381_bandersnatch::{EdwardsAffine, EdwardsProjective, Fq, Fr};
 use ark_ff::PrimeField;
@@ -395,9 +396,6 @@ impl Committer {
         }
     }
 }
-
-/// Multiplications per vector register in [`Committer::mul_index_batch`]'s lane path.
-pub(crate) const LANES: usize = 8;
 
 /// Adds an affine point to a projective point using extended Edwards coordinates.
 ///

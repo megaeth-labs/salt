@@ -167,13 +167,11 @@ impl MultiPoint {
                         let mut aggregated = vec![Fr::zero(); crs.n];
                         for (query, challenge) in queries_challenges.iter() {
                             assert_eq!(
-                                query.poly.values().len(),
+                                query.poly.len(),
                                 crs.n,
                                 "a query polynomial must have one coefficient per CRS generator"
                             );
-                            for (acc, coeff) in aggregated.iter_mut().zip(query.poly.values()) {
-                                *acc += **challenge * coeff;
-                            }
+                            query.poly.add_scaled_into(**challenge, &mut aggregated);
                         }
 
                         (*point, LagrangeBasis::new(aggregated))
@@ -209,15 +207,7 @@ impl MultiPoint {
         let g1_x = reduce!(
             into_iter!(aggregated_queries)
                 .zip(g1_den)
-                .map(|((_, agg_f_x), den_inv)| {
-                    let term: Vec<_> = agg_f_x
-                        .values()
-                        .iter()
-                        .map(|coeff| den_inv * coeff)
-                        .collect();
-
-                    LagrangeBasis::new(term)
-                }),
+                .map(|((_, agg_f_x), den_inv)| agg_f_x * den_inv),
             LagrangeBasis::zero,
             |a, b| a + b
         );
@@ -228,11 +218,11 @@ impl MultiPoint {
 
         //3. Compute g_1(X) - g(X)
         // This is the polynomial, we will create an opening for
-        let g_3_x = &g1_x - &g_x;
+        let g_3_x = g1_x - g_x;
         let g_3_x_comm = g1_comm - g_x_comm;
 
         // 4. Compute the IPA for g_3
-        let a = g_3_x.values().to_vec();
+        let a = g_3_x.into_values();
         let b = LagrangeBasis::evaluate_lagrange_coefficients(precomp, crs.n, t);
         let g_3_ipa = match committer {
             Some(committer) => {
@@ -252,7 +242,7 @@ impl MultiPoint {
 /// when available, otherwise via the generic variable-base MSM.
 fn commit_dense(crs: &CRS, committer: Option<&Committer>, poly: &LagrangeBasis) -> Element {
     match committer {
-        Some(committer) => committer.msm_dense(poly.values()),
+        Some(committer) => poly.commit_with(committer),
         None => crs.commit_lagrange_poly(poly),
     }
 }

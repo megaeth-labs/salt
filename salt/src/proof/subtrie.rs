@@ -17,22 +17,24 @@
 use crate::{
     constant::{
         default_commitment, BUCKET_SLOT_BITS, BUCKET_SLOT_ID_MASK, DOMAIN_SIZE, MAX_SUBTREE_LEVELS,
-        META_BUCKET_SIZE, NUM_META_BUCKETS, STARTING_NODE_ID,
+        METADATA_BUCKET_LEVEL, META_BUCKET_SIZE, NUM_META_BUCKETS, STARTING_NODE_ID,
     },
     proof::{
-        prover::slot_to_field,
+        commitments::{PathCommitments, SerdeCommitment},
         shape::{connect_parent_id, logic_parent_id, parents_and_points, slot_position},
-        PathCommitments, ProofError, ProofResult, SerdeCommitment,
+        ProofError, ProofResult,
     },
     traits::{StateReader, TrieReader},
     trie::{
-        node_utils::{get_child_node, subtree_leaf_start_key, subtree_root_level},
-        trie::shared_committer,
+        node_utils::{get_child_node, subtree_leaf_start_key},
+        trie::{kv_hash, shared_committer},
     },
-    types::{BucketId, BucketMeta, CommitmentBytes, NodeId, SaltKey},
+    types::{
+        subtree_root_level, BucketId, BucketMeta, CommitmentBytes, NodeId, SaltKey, SaltValue,
+    },
     SlotId,
 };
-use banderwagon::{multi_scalar_mul, Element, Fr, PrimeField, Zero};
+use banderwagon::{multi_scalar_mul, Element, Fr, Zero};
 use ipa_multipoint::{lagrange_basis::LagrangeBasis, multiproof::ProverQuery};
 
 use salt_macros::prelude::*;
@@ -241,11 +243,26 @@ mod node_poly_cache {
 pub use node_poly_cache::NodePolyCache;
 
 // Constants for improved code readability
-pub(crate) const METADATA_BUCKET_LEVEL: u8 = 1;
 const ROOT_LEVEL_CHILD_START: NodeId = 1;
 
 /// Information returned by the subtrie creation process
 type SubTrieInfo = (Vec<ProverQuery>, PathCommitments, FxHashMap<BucketId, u8>);
+
+/// Converts a bucket slot entry into a field element for IPA polynomial commitments.
+///
+/// This function maps key-value pairs (or empty slots) to field elements that serve
+/// as polynomial evaluations in SALT's proof system.
+///
+/// # Arguments
+/// * `entry` - Optional key-value pair from a bucket slot
+///
+/// # Returns
+/// A field element (`Fr`) in the Banderwagon scalar field suitable for IPA polynomial
+/// commitment schemes.
+#[inline(always)]
+pub(crate) fn slot_to_field(entry: &Option<SaltValue>) -> Fr {
+    kv_hash(entry)
+}
 
 /// The polynomial of every internal node in `nodes` (logical ids), in order: its 256 child
 /// commitments mapped to the scalar field, with the level's default commitment where a child
@@ -564,9 +581,7 @@ fn batch_opens(misses: &[&ParentNode], rebuilt: &[Arc<LagrangeBasis>]) -> bool {
             .map(|(polys, challenges)| {
                 let mut sum = [Fr::zero(); DOMAIN_SIZE];
                 for (poly, challenge) in polys.iter().zip(challenges) {
-                    for (term, value) in sum.iter_mut().zip(poly.values()) {
-                        *term += *value * challenge;
-                    }
+                    poly.add_scaled_into(*challenge, &mut sum);
                 }
                 sum
             }),
@@ -594,10 +609,7 @@ fn batch_challenges(misses: &[&ParentNode], rebuilt: &[Arc<LagrangeBasis>]) -> V
         .zip(iter!(rebuilt))
         .map(|(parent, poly)| {
             let mut evaluations = [0u8; DOMAIN_SIZE * SCALAR_BYTES];
-            let limbs = poly.values().iter().flat_map(|value| value.into_bigint().0);
-            for (bytes, limb) in evaluations.chunks_exact_mut(8).zip(limbs) {
-                bytes.copy_from_slice(&limb.to_le_bytes());
-            }
+            poly.write_le_bytes(&mut evaluations);
             let mut hasher = blake3::Hasher::new();
             hasher.update(&parent.bytes).update(&evaluations);
             *hasher.finalize().as_bytes()
@@ -621,7 +633,7 @@ fn batch_challenges(misses: &[&ParentNode], rebuilt: &[Arc<LagrangeBasis>]) -> V
 
 /// Whether `poly` commits to `commitment` under the shared CRS.
 fn opens_to(poly: &LagrangeBasis, commitment: &Element) -> bool {
-    shared_committer().msm_dense(poly.values()) == *commitment
+    poly.commit_with(shared_committer()) == *commitment
 }
 
 /// The 256-slot polynomial of a leaf node: every slot's value hashed to the field, with the
@@ -688,7 +700,7 @@ mod tests {
         trie::trie::{StateRoot, DEFAULT_CRS},
     };
     use ark_ff::BigInt;
-    use banderwagon::{Fr, Zero};
+    use banderwagon::{Fr, PrimeField, Zero};
     use hashbrown::HashMap;
     use ipa_multipoint::{crs::CRS, multiproof::MultiPoint, transcript::Transcript};
     use rand::{rngs::StdRng, SeedableRng};
