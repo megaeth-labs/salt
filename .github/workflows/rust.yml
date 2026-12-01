@@ -16,8 +16,6 @@ jobs:
         uses: actions/checkout@v2
       - name: Install toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          cache-shared-key: perf-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Run cargo check
         uses: actions-rs/cargo@v1
@@ -35,8 +33,6 @@ jobs:
       
       - name: Install toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          cache-shared-key: perf-${{ hashFiles('**/Cargo.lock') }}
       
       - name: Install cargo-sort
         run: cargo install cargo-sort
@@ -53,8 +49,6 @@ jobs:
 
       - name: Install toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          cache-shared-key: perf-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Run cargo test
         uses: actions-rs/cargo@v1
@@ -80,7 +74,7 @@ jobs:
         uses: actions-rs/cargo@v1
         with:
           command: test
-          args: -p salt --features test-bucket-resize test_e2e_random_stress -- --ignored --nocapture
+          args: --features test-bucket-resize test_e2e_random_stress -- --ignored --nocapture
         env:
           NUM_DATA_BUCKETS: 2
           BUCKET_RESIZE_LOAD_FACTOR_PCT: 80
@@ -116,8 +110,6 @@ jobs:
 
       - name: Install toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          cache-shared-key: perf-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Run cargo test
         uses: actions-rs/cargo@v1
@@ -131,12 +123,9 @@ jobs:
       - name: Checkout sources
         uses: actions/checkout@v2
 
-      - name: Install nightly toolchain
-        uses: actions-rs/toolchain@v1
+      - name: Install toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          profile: minimal
-          toolchain: nightly
-          override: true
           target: riscv64imac-unknown-none-elf
 
       - name: Run cargo check for no_std target
@@ -187,8 +176,6 @@ jobs:
 
       - name: Install toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          cache-shared-key: perf-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Run cargo fmt
         uses: actions-rs/cargo@v1
@@ -218,8 +205,6 @@ jobs:
 
       - name: Install toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          cache-shared-key: perf-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Run cargo doc
         uses: actions-rs/cargo@v1
@@ -232,3 +217,37 @@ jobs:
         with:
           command: doc
           args: --no-deps --workspace --no-default-features --document-private-items
+
+  # Runs without an allowlist. The three runs cover the `cfg` combinations.
+  # To upgrade, change DESLOP_VERSION and set DESLOP_SHA256 to the hash of that
+  # release's x86_64-unknown-linux-musl tarball (see its `.sha256` asset).
+  deslop-please:
+    name: Architecture lints (deslop-please)
+    runs-on: ubuntu-latest
+    env:
+      DESLOP_VERSION: 0.2.0
+      DESLOP_SHA256: af80470b3d7cccb7218e066f8d505d72492d00fc1736c5843955badbeef2ac0d
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install deslop-please
+        run: |
+          set -euo pipefail
+          archive="deslop-please-x86_64-unknown-linux-musl-v${DESLOP_VERSION}.tar.gz"
+          base_url="https://github.com/deterministic-machines/deslop-please/releases/download/v${DESLOP_VERSION}"
+          workdir="$RUNNER_TEMP/deslop-please"
+          mkdir -p "$workdir"
+          curl -fsSL -o "$workdir/$archive" "$base_url/$archive"
+          echo "${DESLOP_SHA256}  ${workdir}/${archive}" | sha256sum -c -
+          tar -xzf "$workdir/$archive" -C "$workdir" deslop-please
+          echo "$workdir" >> "$GITHUB_PATH"
+
+      - name: Run deslop-please
+        run: |
+          deslop-please --version
+          deslop-please
+          deslop-please --all-features
+          deslop-please --no-default-features
