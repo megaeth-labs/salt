@@ -1,42 +1,42 @@
 {
   "schema": 1,
-  "generated_at": "2026-12-01T08:19:01.530712+00:00",
+  "generated_at": "2026-12-01T08:47:01.006286+00:00",
   "source_file": "output.txt",
   "benchmarks": [
     {
       "name": "update 10000 KVs/1 threads",
-      "time_ns": 53129000.0,
-      "throughput_value": 188.22,
+      "time_ns": 48808000.0,
+      "throughput_value": 204.88,
       "throughput_unit": "Kelem/s",
-      "throughput_elem_per_sec": 188220.0
+      "throughput_elem_per_sec": 204880.0
     },
     {
       "name": "update 10000 KVs/2 threads",
-      "time_ns": 29125000.0,
-      "throughput_value": 343.35,
+      "time_ns": 27164000.0,
+      "throughput_value": 368.13,
       "throughput_unit": "Kelem/s",
-      "throughput_elem_per_sec": 343350.0
+      "throughput_elem_per_sec": 368130.0
     },
     {
       "name": "update 10000 KVs/4 threads",
-      "time_ns": 17844000.0,
-      "throughput_value": 560.42,
+      "time_ns": 16474000.0,
+      "throughput_value": 607.02,
       "throughput_unit": "Kelem/s",
-      "throughput_elem_per_sec": 560420.0
+      "throughput_elem_per_sec": 607020.0
     },
     {
       "name": "update 10000 KVs/8 threads",
-      "time_ns": 12031000.0,
-      "throughput_value": 831.17,
+      "time_ns": 11301000.0,
+      "throughput_value": 884.84,
       "throughput_unit": "Kelem/s",
-      "throughput_elem_per_sec": 831170.0
+      "throughput_elem_per_sec": 884840.0
     },
     {
       "name": "update 10000 KVs/16 threads",
-      "time_ns": 9815600.0,
-      "throughput_value": 1.0188,
+      "time_ns": 9281700.0,
+      "throughput_value": 1.0774,
       "throughput_unit": "Melem/s",
-      "throughput_elem_per_sec": 1018799.9999999999
+      "throughput_elem_per_sec": 1077400.0
     }
   ]
 }
