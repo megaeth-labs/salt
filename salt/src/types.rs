@@ -208,7 +208,19 @@ impl TryFrom<&[u8]> for BucketMeta {
 impl TryFrom<&SaltValue> for BucketMeta {
     type Error = SaltError;
     fn try_from(value: &SaltValue) -> Result<Self, Self::Error> {
-        Self::try_from(value.key())
+        let (key_len, value_len) = (value.data[0] as usize, value.data[1] as usize);
+        if value_len != 0 {
+            return Err(SaltError::InvalidFormat {
+                message: "BucketMeta SaltValue must have empty value field",
+            });
+        }
+        let key = value
+            .data
+            .get(2..2 + key_len)
+            .ok_or(SaltError::InvalidFormat {
+                message: "SaltValue key_len overruns MAX_SALT_VALUE_BYTES",
+            })?;
+        Self::try_from(key)
     }
 }
 
@@ -462,7 +474,7 @@ impl From<BucketMeta> for SaltValue {
 impl TryFrom<SaltValue> for BucketMeta {
     type Error = SaltError;
     fn try_from(value: SaltValue) -> Result<Self, Self::Error> {
-        Self::try_from(value.key())
+        Self::try_from(&value)
     }
 }
 
@@ -834,8 +846,16 @@ mod tests {
             );
         }
 
-        // The same bound applies when the metadata arrives inside a SaltValue.
-        assert!(BucketMeta::try_from(SaltValue::from(meta(0))).is_err());
+        // The same bound applies when the metadata arrives inside a SaltValue
+        // (both borrowed and owned conversions).
+        for capacity in [0, MAX_BUCKET_SIZE + 1, u64::MAX] {
+            let sv = SaltValue::from(meta(capacity));
+            let expected = Err(SaltError::InvalidFormat {
+                message: "BucketMeta capacity must be in 1..=MAX_BUCKET_SIZE",
+            });
+            assert_eq!(BucketMeta::try_from(&sv), expected);
+            assert_eq!(BucketMeta::try_from(sv), expected);
+        }
     }
 
     /// Tests BucketMeta default constructor. Verifies that default values match
@@ -927,7 +947,8 @@ mod tests {
 
     /// Tests conversion between BucketMeta and SaltValue. For metadata, the key
     /// contains the 12-byte serialized BucketMeta and the value is empty. Verifies
-    /// bidirectional conversion preserves nonce and capacity correctly.
+    /// both borrowed (`&SaltValue`) and owned (`SaltValue`) conversions on valid
+    /// inputs, trailing value bytes, exact-max buffers, and overrunning headers.
     #[test]
     fn salt_value_bucket_meta_conversion() {
         let meta = BucketMeta {
@@ -935,15 +956,67 @@ mod tests {
             capacity: 1024,
             used: Some(100), // This value is not serialized
         };
+        let expected_meta = BucketMeta {
+            nonce: meta.nonce,
+            capacity: meta.capacity,
+            used: None, // Used field is not serialized
+        };
         let salt_value = SaltValue::from(meta);
 
         assert_eq!(salt_value.data[0], 12); // key length (BucketMeta serialized size)
         assert_eq!(salt_value.data[1], 0); // value length (empty for metadata)
 
-        let recovered_meta = BucketMeta::try_from(salt_value).unwrap();
-        assert_eq!(recovered_meta.nonce, meta.nonce);
-        assert_eq!(recovered_meta.capacity, meta.capacity);
-        assert_eq!(recovered_meta.used, None); // Used field is not serialized
+        // Valid happy path on both borrowed and owned conversions.
+        assert_eq!(BucketMeta::try_from(&salt_value), Ok(expected_meta));
+        assert_eq!(BucketMeta::try_from(salt_value), Ok(expected_meta));
+
+        // Non-empty value field must be rejected by both borrowed and owned conversions.
+        let with_extra_value = SaltValue::new(&meta.to_bytes(), b"extra");
+        let non_empty_err = Err(SaltError::InvalidFormat {
+            message: "BucketMeta SaltValue must have empty value field",
+        });
+        assert_eq!(BucketMeta::try_from(&with_extra_value), non_empty_err);
+        assert_eq!(BucketMeta::try_from(with_extra_value), non_empty_err);
+
+        // Exact off-by-one key_len overrun (key_len == 93, value_len == 0, data_len == 95)
+        // must return an error rather than panicking on slice bounds.
+        let mut overrun = SaltValue::from(meta);
+        overrun.data[0] = (MAX_SALT_VALUE_BYTES - 1) as u8;
+        overrun.data[1] = 0;
+        assert_eq!(overrun.data_len(), MAX_SALT_VALUE_BYTES + 1);
+        let overrun_err = Err(SaltError::InvalidFormat {
+            message: "SaltValue key_len overruns MAX_SALT_VALUE_BYTES",
+        });
+        assert_eq!(BucketMeta::try_from(&overrun), overrun_err);
+        assert_eq!(BucketMeta::try_from(overrun), overrun_err);
+
+        // Overrunning key_len combined with non-zero value_len must also return an error
+        // without panicking.
+        let mut overrun_with_value = SaltValue::from(meta);
+        overrun_with_value.data[0] = MAX_SALT_VALUE_BYTES as u8;
+        overrun_with_value.data[1] = 1;
+        assert_eq!(BucketMeta::try_from(&overrun_with_value), non_empty_err);
+        assert_eq!(BucketMeta::try_from(overrun_with_value), non_empty_err);
+
+        // Exact maximum buffer length (data_len == 94) with empty value field (key_len == 92)
+        // must pass slice bounds and fail the 12-byte metadata length check.
+        let mut exact_max_key = SaltValue::from(meta);
+        exact_max_key.data[0] = (MAX_SALT_VALUE_BYTES - 2) as u8;
+        exact_max_key.data[1] = 0;
+        assert_eq!(exact_max_key.data_len(), MAX_SALT_VALUE_BYTES);
+        let wrong_len_err = Err(SaltError::InvalidFormat {
+            message: "BucketMeta requires exactly 12 bytes",
+        });
+        assert_eq!(BucketMeta::try_from(&exact_max_key), wrong_len_err);
+        assert_eq!(BucketMeta::try_from(exact_max_key), wrong_len_err);
+
+        // Exact maximum buffer length (data_len == 94) with 12-byte key and 80-byte value
+        // must fail the empty-value-field check.
+        let mut exact_max_value = SaltValue::from(meta);
+        exact_max_value.data[1] = (MAX_SALT_VALUE_BYTES - 2 - 12) as u8;
+        assert_eq!(exact_max_value.data_len(), MAX_SALT_VALUE_BYTES);
+        assert_eq!(BucketMeta::try_from(&exact_max_value), non_empty_err);
+        assert_eq!(BucketMeta::try_from(exact_max_value), non_empty_err);
     }
 
     /// Tests the metadata storage mapping scheme. Each metadata bucket (0-65535) stores
