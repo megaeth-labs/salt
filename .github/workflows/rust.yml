@@ -257,3 +257,33 @@ jobs:
           deslop-please
           deslop-please --all-features
           deslop-please --no-default-features
+
+  repo-lints:
+    name: Repo invariant lints
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install comby
+        # Pin the version to match .github/workflows/mutation.yml so live comby
+        # rule verification runs identically in CI and locally.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpcre3 libev4
+          sudo curl -fsSL https://github.com/comby-tools/comby/releases/download/1.8.1/comby-1.8.1-x86_64-linux -o /usr/local/bin/comby
+          sudo chmod +x /usr/local/bin/comby
+          comby -version
+
+      - name: Run repository invariant linter
+        run: python3 scripts/repo_lint.py --require-comby
+
+      - name: Run repo tooling unit tests
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v

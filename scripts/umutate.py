@@ -3,7 +3,7 @@
 
 This is the engine for *custom operator packs* — the domain-specific complement
 to cargo-mutants. Each pack lives under `mutants/operators/<name>/` with a
-`manifest.toml` (see that dir for the schema). The engine is pack-agnostic: it
+`manifest.toml` (see `mutants/operators/README.md` for the schema). The engine is pack-agnostic: it
 runs whatever packs exist and feeds their results to the SAME shared gate that
 cargo-mutants uses (`scripts/mutation_gate.py`), via the
 caught/missed/timeout/unviable file contract (the `_adapt` step maps a mutant to
@@ -48,6 +48,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 OPERATORS_DIR = ROOT / "mutants" / "operators"
 DEFAULT_TEST_CMD = "cargo nextest run -p salt --no-default-features --features parallel"
+ALLOWED_MANIFEST_KEYS = frozenset(
+    {"name", "description", "targets", "rules", "match", "generator", "test_cmd", "build_cmd"}
+)
 ANALYZE_TIMEOUT = "600"  # seconds per mutant; generous for a full nextest run
 # The baseline runs the unmutated test command once; on a cold runner that first
 # run also pays the workspace's uncached build, which can exceed a single mutant's
@@ -73,10 +76,62 @@ def require_tools() -> None:
         )
 
 
-def load_packs(selected: list[str] | None) -> list[dict]:
+def validate_pack_manifest(manifest: Path, data: dict) -> dict:
+    """Validate a pack manifest strictly so dead or malformed keys fail closed."""
+    errors: list[str] = []
+    unknown = sorted(set(data.keys()) - ALLOWED_MANIFEST_KEYS)
+    if unknown:
+        errors.append(f"unknown key(s): {', '.join(unknown)}")
+
+    for req_str in ("name", "description", "rules"):
+        val = data.get(req_str)
+        if not isinstance(val, str) or not val.strip():
+            errors.append(f"missing or empty `{req_str}`")
+
+    name = data.get("name")
+    if isinstance(name, str) and name.strip() and name != manifest.parent.name:
+        errors.append(f"`name` ({name!r}) must match pack directory ({manifest.parent.name!r})")
+
+    targets = data.get("targets")
+    if (
+        not isinstance(targets, list)
+        or not targets
+        or not all(isinstance(t, str) and t.strip() for t in targets)
+    ):
+        errors.append("`targets` must be a non-empty list of non-empty strings")
+
+    for opt_str in ("match", "generator", "test_cmd", "build_cmd"):
+        if opt_str in data:
+            val = data[opt_str]
+            if not isinstance(val, str) or not val.strip():
+                errors.append(f"`{opt_str}` must be a non-empty string when set")
+
+    if isinstance(data.get("match"), str) and data["match"].strip():
+        try:
+            re.compile(data["match"])
+        except re.error as err:
+            errors.append(f"invalid regex in `match`: {err}")
+
+    if isinstance(data.get("generator"), str) and data["generator"].strip():
+        if not (manifest.parent / data["generator"]).is_file():
+            errors.append(f"`generator` file not found: {data['generator']}")
+
+    if errors:
+        raise ValueError(f"invalid manifest {manifest}:\n" + "\n".join(f"- {e}" for e in errors))
+
+    return data
+
+
+def load_packs(
+    selected: list[str] | None, operators_dir: Path | None = None
+) -> list[dict]:
+    if operators_dir is None:
+        operators_dir = OPERATORS_DIR
     packs = []
-    for manifest in sorted(OPERATORS_DIR.glob("*/manifest.toml")):
-        data = tomllib.loads(manifest.read_text())
+    for manifest in sorted(operators_dir.glob("*/manifest.toml")):
+        data = validate_pack_manifest(
+            manifest, tomllib.loads(manifest.read_text(encoding="utf-8"))
+        )
         data["_dir"] = manifest.parent
         if selected and data.get("name") not in selected:
             continue
@@ -85,14 +140,14 @@ def load_packs(selected: list[str] | None) -> list[dict]:
         found = {p.get("name") for p in packs}
         for name in selected:
             if name not in found:
-                sys.exit(f"no operator pack named '{name}' under {OPERATORS_DIR}")
+                sys.exit(f"no operator pack named '{name}' under {operators_dir}")
     return packs
 
 
 def ensure_rules(pack: dict) -> Path:
     """Run the pack's generator (if any) and return the rules file path."""
     pdir: Path = pack["_dir"]
-    rules = pdir / pack.get("rules", "rules.comby")
+    rules = pdir / pack["rules"]
     if "generator" in pack:
         gen = pdir / pack["generator"]
         r = _run([sys.executable, str(gen), "--output", str(rules)])
@@ -129,12 +184,16 @@ def changed_files_and_lines(base: str) -> tuple[set[str], dict[str, set[int]]]:
     return files, lines
 
 
-def resolve_targets(pack: dict, changed: set[str] | None,
-                    files_glob: str | None = None) -> list[str]:
+def resolve_targets(
+    pack: dict,
+    changed: set[str] | None,
+    files_glob: str | None = None,
+    root: Path = ROOT,
+) -> list[str]:
     cand: set[str] = set()
     for pat in pack.get("targets", []):
-        cand.update(glob.glob(pat, root_dir=str(ROOT), recursive=True))
-    cand = {f for f in cand if f.endswith(".rs") and (ROOT / f).is_file()}
+        cand.update(glob.glob(pat, root_dir=str(root), recursive=True))
+    cand = {f for f in cand if f.endswith(".rs") and (root / f).is_file()}
     if changed is not None:
         cand &= changed
     if files_glob:
@@ -142,7 +201,7 @@ def resolve_targets(pack: dict, changed: set[str] | None,
     match = pack.get("match")
     if match:
         rx = re.compile(match)
-        cand = {f for f in cand if rx.search((ROOT / f).read_text(errors="ignore"))}
+        cand = {f for f in cand if rx.search((root / f).read_text(errors="ignore"))}
     return sorted(cand)
 
 
@@ -179,34 +238,134 @@ def generate_mutants(pack: dict, rules: Path, src: str, mutant_dir: Path,
             m.unlink()
 
 
-def _test_line_ranges(text: str) -> set[int]:
-    """1-based line numbers inside `#[cfg(test)]` / `#[test]` blocks.
+def _rust_code_line(
+    line: str, block_comment_depth: int, raw_str_hashes: int | None
+) -> tuple[str, int, int | None]:
+    """Return `line` with Rust comments and string/char literals stripped."""
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        if raw_str_hashes is not None:
+            end_delim = '"' + "#" * raw_str_hashes
+            pos = line.find(end_delim, i)
+            if pos == -1:
+                return "".join(out), block_comment_depth, raw_str_hashes
+            i = pos + len(end_delim)
+            raw_str_hashes = None
+            continue
+        if block_comment_depth > 0:
+            if line[i : i + 2] == "/*":
+                block_comment_depth += 1
+                i += 2
+            elif line[i : i + 2] == "*/":
+                block_comment_depth -= 1
+                i += 2
+            else:
+                i += 1
+            continue
+        if line[i : i + 2] == "//":
+            break
+        if line[i : i + 2] == "/*":
+            block_comment_depth += 1
+            i += 2
+            continue
+        # Raw string literal: r"...", r#"..."#, br"...", br#"..."#
+        if line[i] in ("r", "b") and (i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_")):
+            rm = re.match(r'b?r(#*)"', line[i:])
+            if rm:
+                raw_str_hashes = len(rm.group(1))
+                i += rm.end()
+                continue
+        if line[i] == '"':
+            i += 1
+            while i < n:
+                if line[i] == "\\":
+                    i += 2
+                    continue
+                if line[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        # Char literal (distinguished from lifetimes like `'a` / `'de`).
+        if line[i] == "'" and i + 1 < n:
+            if line[i + 1] == "\\":
+                end = line.find("'", i + 2)
+                if end != -1:
+                    i = end + 1
+                    continue
+            elif i + 2 < n and line[i + 2] == "'":
+                i += 3
+                continue
+        out.append(line[i])
+        i += 1
+    return "".join(out), block_comment_depth, raw_str_hashes
 
-    A heuristic brace counter (it does not parse strings/comments), which is
-    sufficient to keep operator-pack mutation off test code; the production
-    sites these packs target live far from test modules."""
+
+def _test_line_ranges(text: str) -> set[int]:
+    """1-based line numbers inside `#[cfg(test)]` / `#[test]` items.
+
+    Stops the forward scan on a top-level `;` before `{`, so out-of-line
+    declarations such as `#[cfg(test)] mod test_utils;` only mark the attribute
+    and declaration lines and never swallow subsequent production items.
+    """
     lines = text.splitlines()
     n = len(lines)
+    code_lines: list[str] = []
+    bc_depth = 0
+    raw_hashes: int | None = None
+    for ln in lines:
+        code, bc_depth, raw_hashes = _rust_code_line(ln, bc_depth, raw_hashes)
+        code_lines.append(code)
+
     test: set[int] = set()
     i = 0
     while i < n:
-        s = lines[i].strip()
+        s = code_lines[i].strip()
         if s.startswith("#[cfg(test)]") or s.startswith("#[test]"):
             j = i
-            while j < n and "{" not in lines[j]:
+            paren_depth = 0
+            bracket_depth = 0
+            found_semi = False
+            found_brace = False
+            while j < n:
+                for ch in code_lines[j]:
+                    if ch == "(":
+                        paren_depth += 1
+                    elif ch == ")":
+                        paren_depth = max(0, paren_depth - 1)
+                    elif ch == "[":
+                        bracket_depth += 1
+                    elif ch == "]":
+                        bracket_depth = max(0, bracket_depth - 1)
+                    elif paren_depth == 0 and bracket_depth == 0:
+                        if ch == ";":
+                            found_semi = True
+                            break
+                        if ch == "{":
+                            found_brace = True
+                            break
+                if found_semi or found_brace:
+                    break
                 j += 1
-            if j >= n:
+            if found_semi:
+                for ln in range(i + 1, j + 2):  # 1-based, inclusive of i..j
+                    test.add(ln)
+                i = j + 1
+                continue
+            if not found_brace:
                 test.add(i + 1)
                 i += 1
                 continue
             depth, k, started = 0, j, False
             while k < n:
-                depth += lines[k].count("{") - lines[k].count("}")
-                started = started or "{" in lines[k]
+                depth += code_lines[k].count("{") - code_lines[k].count("}")
+                started = started or "{" in code_lines[k]
                 if started and depth <= 0:
                     break
                 k += 1
-            for ln in range(i + 1, k + 2):  # 1-based, inclusive of i..k
+            for ln in range(i + 1, min(k + 2, n + 1)):  # 1-based, inclusive of i..k
                 test.add(ln)
             i = k + 1
             continue
@@ -328,7 +487,10 @@ def cmd_plan(args) -> int:
         for pack in packs:
             rules = ensure_rules(pack)
             targets = resolve_targets(pack, changed_files, args.files)
-            print(f"\n## pack '{pack['name']}' — {len(targets)} target file(s)")
+            print(
+                f"\n## pack '{pack['name']}' — {len(targets)} target file(s): "
+                f"{pack['description']}"
+            )
             for src in targets:
                 md = Path(tmp) / pack["name"] / src.replace("/", "_")
                 allowed = changed_lines.get(src) if changed_lines is not None else None
@@ -439,7 +601,11 @@ def main() -> int:
     pr.set_defaults(func=cmd_run)
 
     args = p.parse_args()
-    return args.func(args)
+    try:
+        return args.func(args)
+    except ValueError as err:
+        print(f"ERROR: {err}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
