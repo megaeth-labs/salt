@@ -1,98 +1,45 @@
-# Mutation testing
+# Mutation Testing
 
-Mutation testing measures whether tests detect small source-code faults. A
-surviving mutant is a concrete place where the implementation can change and
-the test suite still passes.
-
-Target: production code in the `salt` crate.
+Measures whether tests catch faults in `salt/src/**`. Domain-specific comby operator packs live in [`mutants/operators/`](operators/README.md) and share the same gate and suppression registry.
 
 ## Layout
 
 | Path | Purpose |
 | --- | --- |
-| `.cargo/mutants.toml` | Canonical cargo-mutants config. |
-| `scripts/mutation_test.sh` | Driver for diff, full, and file-scoped runs. |
-| `scripts/mutation_gate.py` | Scores results, validates suppression metadata, and enforces suppressions. |
-| `mutants/suppressions.toml` | Reviewed equivalent/dead mutants. |
-| `.github/workflows/mutation.yml` | PR gate, sharded scheduled/manual full runs, and suppression hygiene. |
+| `.cargo/mutants.toml` | Canonical `cargo-mutants` config |
+| `scripts/mutation_test.sh` | Driver for `diff`, `file`, and `full` runs |
+| `scripts/mutation_gate.py` | Scores results, validates suppressions, and checks orphans |
+| `mutants/suppressions.toml` | Reviewed `equivalent` / `dead` / `timeout` suppressions |
+| `.github/workflows/mutation.yml` | PR gates (`cargo-mutants`, `spec-gate`), nightly sweeps, and `orphan-suppressions` |
 
-Scheduled and manual full runs shard the mutant universe across a job matrix
-(`cargo mutants --shard`) because a full crate run does not fit one hosted
-runner within the job timeout.
-
-## Local use
+## Local Usage
 
 ```bash
-# Mutate only changed lines under salt/src.
 scripts/mutation_test.sh diff origin/main
 python3 scripts/mutation_gate.py report \
   --results target/mutants/mutants.out \
   --suppressions mutants/suppressions.toml
 
-# Iterate on one file or subsystem.
 scripts/mutation_test.sh file 'salt/src/state/**'
-scripts/mutation_test.sh file 'salt/src/trie/trie.rs'
-
-# Full crate run.
 scripts/mutation_test.sh full
 ```
 
-Useful environment overrides:
+Environment overrides: `OUT_DIR` (default `target/mutants`), `SUPPRESS` (default `mutants/suppressions.toml`), `JOBS` (default `nproc` / `sysctl -n hw.ncpu` / `1`), and `PYTHON` (default `python3`; requires **Python ≥ 3.11** for `tomllib`).
 
-- `OUT_DIR`: mutation output directory, default `target/mutants`.
-- `SUPPRESS`: suppression file, default `mutants/suppressions.toml`.
-- `JOBS`: cargo-mutants worker count. Defaults to `nproc`, `sysctl -n hw.ncpu`,
-  or `1`.
-- `PYTHON`: Python executable used by the driver, default `python3`. The gate
-  script needs Python 3.11+ (it uses `tomllib`).
+## Gate Policy & CI
 
-## Gate policy
+The PR gate enforces **no new survivors** on changed lines:
+- Unsuppressed survivors (`missed.txt`) and timeouts (`timeout.txt`) fail the gate.
+- A missing results directory fails closed (`mutation_test.sh` always emits an empty result set when nothing is mutated).
+- Nightly/manual `cargo-mutants-full` shards across 8 jobs (`--shard 0/8`..`7/8`).
+- `orphan-suppressions` unions the `cargo-mutants` and `umutate.py` universes and fails if any suppression no longer matches a live mutant.
 
-The PR gate is diff-scoped and uses "no new survivors":
+## Suppressions & Triage
 
-- unsuppressed missed mutants fail the gate;
-- unsuppressed timeouts fail the gate because they are inconclusive;
-- equivalent or dead-code mutants require a reviewed suppression;
-- a missing results directory fails the gate. The driver always materializes a
-  result set — an explicit empty one when there is nothing to mutate — so a
-  missing directory means the mutation run misfired rather than "no findings".
+Prefer a killing test over a suppression. Suppress only after proving a mutant is equivalent, dead, or non-terminating.
 
-The score is useful, but the blocking rule is simpler: every changed-line mutant
-must be killed or intentionally suppressed.
+Required `[[suppress]]` fields: `kind` (`"line"` | `"function"`), `category` (`"equivalent"` | `"dead"` | `"timeout"`), `file`, `mutant` (`line`) or `pattern` (`function`), `justification`, and `reviewer`.
 
-## Suppressions
-
-Prefer tests over suppressions. Use a suppression only after manually proving a
-mutant is not a real test gap.
-
-Two supported forms:
-
-- `kind = "line"`: mutant text from `missed.txt` or `timeout.txt`, with the
-  leading `file:line:col:` locator stripped. Locator-free entries keep matching
-  when unrelated edits shift line numbers. Matching is scoped to the entry's
-  `file`, so identical mutant text in another module is not suppressed. When
-  the same mutant text appears at several sites in one file and only some are
-  reviewed, add `line = <n>` (from the locator) to pin the entry to its site;
-  the hygiene check fails when the pinned line drifts, forcing a re-review.
-- `kind = "function"`: regex passed to cargo-mutants as `--exclude-re`.
-
-Function suppressions are broad and can hide future behavior. Prefer `line`
-unless a whole function is genuinely dead or permanently equivalent.
-
-Every suppression must include:
-
-- `kind = "line"` or `kind = "function"`
-- `category = "equivalent"`, `category = "dead"`, or `category = "timeout"`
-- `file`
-- `mutant` or `pattern`
-- `justification`
-- `reviewer`
-
-Categories are matched asymmetrically: `equivalent` and `dead` entries prove
-the mutant cannot change observable behavior, so they cover survivors and
-(flaky) timeouts alike; `timeout` entries only prove the mutant hangs the
-suite, so they cover `timeout.txt` findings and never excuse a mutant that ran
-to completion and survived.
-
-The gate validates these fields before scoring. Suppression hygiene is enforced
-by CI with `mutation_gate.py orphans`.
+- **`kind = "line"`** *(preferred)*: Mutant description from `missed.txt`/`timeout.txt` without the leading `file:line:col:` locator; scoped to `file` and resilient to line shifts. Add `line = <n>` when identical mutant text appears at multiple sites in one file and only some are reviewed (`orphan-suppressions` flags drift).
+- **`kind = "function"`**: Regex passed to `cargo-mutants --exclude-re`; avoid unless the whole function is equivalent/dead (disallowed with `category = "timeout"`).
+- **Asymmetric categories**: `equivalent`/`dead` cover both survivors and flaky timeouts; `timeout` covers `timeout.txt` only and never excuses a survivor.
