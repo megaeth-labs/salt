@@ -26,6 +26,14 @@ from pathlib import Path
 MAX_SURVIVORS_SHOWN = 20
 VALID_KINDS = {"function", "line"}
 VALID_CATEGORIES = {"equivalent", "dead", "timeout"}
+ALLOWED_TOP_LEVEL_KEYS = frozenset({"suppress"})
+COMMON_KEYS = frozenset({"kind", "category", "file", "justification", "reviewer"})
+KIND_EXTRA_KEYS: dict[str, frozenset[str]] = {
+    "function": frozenset({"pattern"}),
+    "line": frozenset({"mutant", "line"}),
+}
+ALLOWED_FUNCTION_KEYS = COMMON_KEYS | KIND_EXTRA_KEYS["function"]
+ALLOWED_LINE_KEYS = COMMON_KEYS | KIND_EXTRA_KEYS["line"]
 
 
 @dataclass(frozen=True)
@@ -56,6 +64,9 @@ def load_suppressions(path: Path | None) -> tuple[list[Suppression], list[Suppre
         raise ValueError(f"suppressions file not found: {path}")
 
     data = tomllib.loads(path.read_text(encoding="utf-8"))
+    unknown_top = sorted(set(data.keys()) - ALLOWED_TOP_LEVEL_KEYS)
+    if unknown_top:
+        raise ValueError(f"unknown top-level key(s) in {path}: {', '.join(unknown_top)}")
     entries = data.get("suppress", [])
     if not isinstance(entries, list):
         raise ValueError("`suppress` must be an array of tables")
@@ -82,10 +93,25 @@ def load_suppressions(path: Path | None) -> tuple[list[Suppression], list[Suppre
                 f"suppression #{idx}: category must be one of {sorted(VALID_CATEGORIES)}"
             )
 
+        # On an invalid or missing `kind`, allow no kind-specific extra keys
+        # (empty kind-specific set) so bogus fields like `pattern`/`line` fail
+        # closed instead of being silently accepted.
+        allowed_keys = COMMON_KEYS | KIND_EXTRA_KEYS.get(kind or "", frozenset())
+        unknown_entry_keys = sorted(set(entry.keys()) - allowed_keys)
+        if unknown_entry_keys:
+            errors.append(
+                f"suppression #{idx}: unknown or dead key(s): {', '.join(unknown_entry_keys)}"
+            )
+
         pattern = None
         mutant = None
         if kind == "function":
             pattern = _required_string(entry, "pattern", idx, errors)
+            if pattern is not None:
+                try:
+                    re.compile(pattern)
+                except re.error as err:
+                    errors.append(f"suppression #{idx}: invalid regex in `pattern`: {err}")
         elif kind == "line":
             mutant = _required_string(entry, "mutant", idx, errors)
 
@@ -95,14 +121,13 @@ def load_suppressions(path: Path | None) -> tuple[list[Suppression], list[Suppre
                 "function suppressions exclude mutants from generation entirely"
             )
 
-        line_no = entry.get("line")
-        if line_no is not None:
-            if kind != "line":
-                errors.append(f"suppression #{idx}: `line` is only valid for kind `line`")
-                line_no = None
-            elif isinstance(line_no, bool) or not isinstance(line_no, int) or line_no <= 0:
+        line_no = None
+        if kind == "line" and "line" in entry:
+            raw_line = entry["line"]
+            if isinstance(raw_line, bool) or not isinstance(raw_line, int) or raw_line <= 0:
                 errors.append(f"suppression #{idx}: `line` must be a positive integer")
-                line_no = None
+            else:
+                line_no = raw_line
 
         if all((kind, category, file, justification, reviewer)) and (
             (kind == "function" and pattern) or (kind == "line" and mutant)
