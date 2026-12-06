@@ -420,13 +420,13 @@ where
                 let bucket_id = bucket_id_from_metadata_key(*key);
                 let old_meta: BucketMeta = meta_change
                     .0
-                    .clone()
+                    .as_ref()
                     .expect("old meta exist in updates")
                     .try_into()
                     .expect("old meta should be valid");
                 let new_meta: BucketMeta = meta_change
                     .1
-                    .clone()
+                    .as_ref()
                     .expect("new meta exist in updates")
                     .try_into()
                     .expect("new meta should be valid");

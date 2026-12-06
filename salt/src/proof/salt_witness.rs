@@ -198,7 +198,7 @@ impl StateReader for SaltWitness {
         let metadata_key = bucket_metadata_key(bucket_id);
         match self.kvs.get(&metadata_key) {
             Some(Some(salt_value)) => {
-                BucketMeta::try_from(salt_value.clone()).map_err(|_| SaltError::InvalidFormat {
+                BucketMeta::try_from(salt_value).map_err(|_| SaltError::InvalidFormat {
                     message: "Failed to decode metadata from SaltValue",
                 })
             }
@@ -905,5 +905,52 @@ mod tests {
         let witness = SaltWitness::create(&[salt_key], &mem_store).unwrap();
         assert_eq!(root, witness.state_root().unwrap());
         assert!(witness.verify_proof().is_ok());
+    }
+
+    #[test]
+    fn test_salt_witness_metadata_rejects_malformed_values() {
+        let bucket_id = NUM_META_BUCKETS as BucketId + 7;
+        let metadata_key = bucket_metadata_key(bucket_id);
+        let valid_meta = BucketMeta {
+            nonce: 99,
+            capacity: 512,
+            used: None,
+        };
+        let decode_err = Err(SaltError::InvalidFormat {
+            message: "Failed to decode metadata from SaltValue",
+        });
+
+        let witness_with = |val: SaltValue| SaltWitness {
+            kvs: BTreeMap::from([(metadata_key, Some(val))]),
+            proof: create_mock_proof(),
+        };
+
+        // Trailing value bytes in a metadata SaltValue must be rejected.
+        let with_extra_value = SaltValue::new(&valid_meta.to_bytes(), b"trailing");
+        assert_eq!(
+            witness_with(with_extra_value).metadata(bucket_id),
+            decode_err
+        );
+
+        // Overrunning key_len (off-by-one: key_len = 93, value_len = 0, data_len = 95)
+        // must return Err rather than panicking.
+        let mut overrun_key = SaltValue::from(valid_meta);
+        overrun_key.data[0] = (MAX_SALT_VALUE_BYTES - 1) as u8;
+        overrun_key.data[1] = 0;
+        assert_eq!(witness_with(overrun_key).metadata(bucket_id), decode_err);
+
+        // Overrunning key_len combined with non-zero value_len must also return Err.
+        let mut overrun_both = SaltValue::from(valid_meta);
+        overrun_both.data[0] = MAX_SALT_VALUE_BYTES as u8;
+        overrun_both.data[1] = 1;
+        assert_eq!(witness_with(overrun_both).metadata(bucket_id), decode_err);
+
+        // Invalid bucket capacity (0) inside metadata SaltValue must return Err.
+        let zero_capacity = SaltValue::from(BucketMeta {
+            nonce: 1,
+            capacity: 0,
+            used: None,
+        });
+        assert_eq!(witness_with(zero_capacity).metadata(bucket_id), decode_err);
     }
 }
