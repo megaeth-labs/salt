@@ -1,19 +1,26 @@
 //! State root computation and incremental trie updates.
 
+#[cfg(test)]
+use crate::constant::EMPTY_SLOT_HASH;
 use crate::{
     constant::{
-        default_commitment, BUCKET_SLOT_BITS, EMPTY_SLOT_HASH, MAIN_TRIE_LEVELS,
-        MAX_SUBTREE_LEVELS, META_BUCKET_SIZE, MIN_BUCKET_SIZE, NUM_BUCKETS, NUM_META_BUCKETS,
-        STARTING_NODE_ID, TRIE_WIDTH,
+        default_commitment, BUCKET_SLOT_BITS, MAIN_TRIE_LEVELS, MAX_SUBTREE_LEVELS,
+        META_BUCKET_SIZE, MIN_BUCKET_SIZE, NUM_BUCKETS, NUM_META_BUCKETS, STARTING_NODE_ID,
+        TRIE_WIDTH,
     },
     empty_salt::EmptySalt,
     state::updates::StateUpdates,
     traits::*,
-    trie::node_utils::*,
+    trie::{
+        kv_hash::{kv_hash_some, kv_hash_values_batch, EMPTY_SLOT_FR},
+        node_utils::*,
+    },
     types::*,
     Lazy,
 };
-use banderwagon::{platform, salt_committer::Committer, Element, Fr, PrimeField};
+#[cfg(test)]
+use banderwagon::PrimeField;
+use banderwagon::{platform, salt_committer::Committer, Element, Fr};
 use core::ops::Range;
 use hashbrown::{HashMap, HashSet};
 use ipa_multipoint::crs::CRS;
@@ -22,18 +29,14 @@ use salt_macros::{
     chunks, chunks_mut, into_iter, iter, num_threads, prelude::*, sort_unstable_by_key,
 };
 use std::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
-
 type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 type FxHashSet<K> = HashSet<K, FxBuildHasher>;
 pub(crate) static DEFAULT_CRS: Lazy<CRS> = Lazy::new(CRS::default);
 static SHARED_COMMITTER: Lazy<Arc<Committer>> = Lazy::new(|| Arc::new(build_shared_committer()));
-static EMPTY_SLOT_FR: Lazy<Fr> = Lazy::new(|| Fr::from_le_bytes_mod_order(&EMPTY_SLOT_HASH));
 static DEFAULT_META_FR: Lazy<Fr> = Lazy::new(|| kv_hash_some(&BucketMeta::default().into()));
-
 pub(crate) fn shared_committer() -> &'static Committer {
     SHARED_COMMITTER.as_ref()
 }
-
 /// Builds the shared committer outside the global rayon pool (issue #146) to prevent deadlock.
 fn build_shared_committer() -> Committer {
     let build = || DEFAULT_CRS.committer(platform::precomp_window_size());
@@ -59,19 +62,16 @@ fn build_shared_committer() -> Committer {
         build()
     }
 }
-
 /// Records updates to trie node commitments as `(node_id, (old, new))`.
 pub type TrieUpdates = Vec<(NodeId, (CommitmentBytes, CommitmentBytes))>;
 type LevelOutput = (TrieUpdates, Vec<(NodeId, Fr)>);
 type StateUpdateRef<'a> = (&'a SaltKey, &'a (Option<SaltValue>, Option<SaltValue>));
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LevelContractionOp {
     level: usize,
     update_range: (u64, u64),
     immediate_boundary: u64,
 }
-
 /// Manages computation and incremental updates of SALT trie commitments.
 #[derive(Debug)]
 pub struct StateRoot<'a, Store> {
@@ -84,7 +84,6 @@ pub struct StateRoot<'a, Store> {
     min_par_batch_size: usize,
     deferred_levels: usize,
 }
-
 impl<'a, Store> StateRoot<'a, Store>
 where
     Store: TrieReader + StateReader<Error = <Store as TrieReader>::Error>,
@@ -101,12 +100,10 @@ where
             deferred_levels: 1,
         }
     }
-
     pub fn with_min_par_batch_size(mut self, min_task_size: usize) -> Self {
         self.min_par_batch_size = min_task_size.max(1);
         self
     }
-
     pub fn with_deferred_levels(mut self, levels: usize) -> Self {
         assert!(
             levels > 0 && levels < MAIN_TRIE_LEVELS,
@@ -115,14 +112,12 @@ where
         self.deferred_levels = levels;
         self
     }
-
     fn flush_pending_cache(&mut self) {
         if !self.pending_cache.is_empty() {
             self.cache.reserve(self.pending_cache.len());
             self.cache.extend(self.pending_cache.drain(..));
         }
     }
-
     pub fn update(
         &mut self,
         state_updates: &StateUpdates,
@@ -139,7 +134,6 @@ where
         }
         Ok(())
     }
-
     pub fn finalize(&mut self) -> Result<(ScalarBytes, TrieUpdates), <Store as TrieReader>::Error> {
         self.flush_pending_cache();
         let mut updates: TrieUpdates = core::mem::take(&mut self.updates).into_iter().collect();
@@ -153,7 +147,6 @@ where
         );
         Ok((root_hash, updates))
     }
-
     pub fn update_fin(
         &mut self,
         state_updates: &StateUpdates,
@@ -187,7 +180,6 @@ where
         }
         Ok((root_hash, all))
     }
-
     fn propagate_levels(
         &self,
         mut deltas: Vec<(NodeId, Fr)>,
@@ -205,7 +197,6 @@ where
         };
         Ok((hash_commitment(root_c), levels))
     }
-
     fn propagate_main_trie(
         &self,
         acc: &mut TrieUpdates,
@@ -217,7 +208,6 @@ where
         levels.into_iter().for_each(|lu| acc.extend(lu));
         Ok(root_hash)
     }
-
     fn apply_updates_to_caches(&mut self, updates: TrieUpdates) {
         if !updates.is_empty() {
             self.cache.reserve(updates.len());
@@ -231,7 +221,6 @@ where
                 .or_insert((old, new));
         }
     }
-
     fn drop_updates_below_level(
         updates: &[(NodeId, (CommitmentBytes, CommitmentBytes))],
         level: usize,
@@ -239,7 +228,6 @@ where
         let t = STARTING_NODE_ID[level];
         updates.iter().filter(|(id, _)| *id < t).copied().collect()
     }
-
     fn update_bucket_subtrees_with_deltas(
         &mut self,
         state_updates: &StateUpdates,
@@ -264,7 +252,6 @@ where
                 (bid, sc)
             })
             .collect();
-
         let (mut entries, mut uncached, mut has_exp, mut last_bid) = (
             Vec::with_capacity(state_updates.data.len()),
             Vec::new(),
@@ -285,22 +272,18 @@ where
                 }
             }
         }
-        let ulevels: Vec<u8> = if uncached.len() >= 256 {
-            parallel_concat(
-                chunks!(uncached, self.par_batch_size(uncached.len()))
-                    .map(|c| {
-                        c.iter()
-                            .map(|&b| self.store.get_subtree_levels(b).map(|l| l as u8))
-                            .collect::<Result<Vec<_>, _>>()
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-                0,
-            )
-        } else {
-            uncached
-                .iter()
+        let read_lvls = |c: &[BucketId]| {
+            c.iter()
                 .map(|&b| self.store.get_subtree_levels(b).map(|l| l as u8))
-                .collect::<Result<_, _>>()?
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let ulevels: Vec<u8> = if uncached.len() >= 256 {
+            let parts = chunks!(uncached, self.par_batch_size(uncached.len()))
+                .map(read_lvls)
+                .collect::<Result<Vec<_>, _>>()?;
+            parallel_concat(parts, 0)
+        } else {
+            read_lvls(&uncached)?
         };
         if sc_map.is_empty() && !has_exp && ulevels.iter().all(|&l| l <= 1) {
             return self.update_leaf_nodes(
@@ -309,7 +292,6 @@ where
                 need_l3,
             );
         }
-
         let (mut uncomputed, mut extra): (TrieUpdates, [TrieUpdates; MAX_SUBTREE_LEVELS]) =
             Default::default();
         let (mut exp_kvs, mut non_exp_kvs) = (
@@ -373,7 +355,6 @@ where
                 exp_kvs.push((k, v));
             }
         }
-
         let mut triggers: [FxHashMap<BucketId, SubtrieChangeInfo>; MAX_SUBTREE_LEVELS] =
             Default::default();
         let (mut trie_u, mut l3_d) = self.update_leaf_nodes(
@@ -382,7 +363,6 @@ where
             need_l3,
         )?;
         let non_exp_len = trie_u.len();
-
         for (&bid, &sc) in &sc_map {
             if sc.new_cap < sc.old_cap {
                 let base = (bid as NodeId) << BUCKET_SLOT_BITS;
@@ -422,7 +402,6 @@ where
                 ));
             }
         }
-
         let mut sub_c = if need_handle.is_empty() {
             vec![]
         } else {
@@ -473,15 +452,13 @@ where
         }
         Ok((trie_u, l3_d))
     }
-
-    /// Fused node-ordered commitment update: groups `NodeId`-ordered items per chunk and runs
-    /// `Committer::commit_add_nodes` directly without global sorting or `Vec<Element>` temporaries.
-    fn eval_ordered_nodes<T: Sync>(
+    /// Runs `run_chunk` over `target_id`-aligned chunks of `items` in parallel and concatenates results.
+    fn eval_chunks<T: Sync>(
         &self,
         items: &[T],
         target_id: impl Fn(&T) -> NodeId + Sync,
-        extract: impl Fn(&T) -> (NodeId, u8, Fr) + Sync,
         need_fr: bool,
+        run_chunk: impl Fn(&[T]) -> Result<LevelOutput, <Store as TrieReader>::Error> + Sync,
     ) -> Result<LevelOutput, <Store as TrieReader>::Error> {
         if items.is_empty() {
             return Ok((Vec::new(), Vec::new()));
@@ -490,19 +467,11 @@ where
             .par_batch_size(items.len())
             .max(items.len().div_ceil(2 * num_threads!()));
         let chunks = aligned_chunks_by(items, bs, &target_id);
-        let run = |r: Range<usize>| -> Result<LevelOutput, <Store as TrieReader>::Error> {
-            let mut csr = CsrBatch::with_capacity(r.len());
-            for item in &items[r] {
-                let (id, p, s) = extract(item);
-                csr.push(id, p, s, || self.commitment(id))?;
-            }
-            Ok(csr.commit(&self.committer, need_fr))
-        };
         if chunks.len() == 1 {
-            return run(chunks[0].clone());
+            return run_chunk(&items[chunks[0].clone()]);
         }
         let parts = iter!(chunks)
-            .map(|r| run(r.clone()))
+            .map(|r| run_chunk(&items[r.clone()]))
             .collect::<Result<Vec<_>, _>>()?;
         let (us, fs): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
         Ok((
@@ -514,27 +483,37 @@ where
             },
         ))
     }
-
     fn update_leaf_nodes<N: Fn(&SaltKey) -> NodeId + Sync + Send>(
         &self,
         su: &[StateUpdateRef],
         to_id: N,
         need_fr: bool,
     ) -> Result<LevelOutput, <Store as TrieReader>::Error> {
-        self.eval_ordered_nodes(
+        let empty = *EMPTY_SLOT_FR;
+        self.eval_chunks(
             su,
             |(k, _)| to_id(k),
-            |&(k, (o, n))| {
-                (
-                    to_id(k),
-                    (k.slot_id() % TRIE_WIDTH as SlotId) as u8,
-                    kv_hash(n) - kv_hash(o),
-                )
-            },
             need_fr,
+            |slice| {
+                let mut vals = Vec::with_capacity(slice.len() * 2);
+                for &(_, (o, n)) in slice {
+                    vals.extend(n.as_ref().into_iter().chain(o.as_ref()));
+                }
+                let mut frs = vec![empty; vals.len()];
+                kv_hash_values_batch(&vals, &mut frs);
+                let mut it = frs.into_iter();
+                let mut csr = CsrBatch::with_capacity(slice.len());
+                for &(k, (o, n)) in slice {
+                    let hn = n.as_ref().map_or(empty, |_| it.next().unwrap());
+                    let ho = o.as_ref().map_or(empty, |_| it.next().unwrap());
+                    let id = to_id(k);
+                    let pos = (k.slot_id() % TRIE_WIDTH as SlotId) as u8;
+                    csr.push(id, pos, hn - ho, || self.commitment(id))?;
+                }
+                Ok(csr.commit(&self.committer, need_fr))
+            },
         )
     }
-
     fn updates_to_deltas(&self, updates: &TrieUpdates) -> Vec<(NodeId, Fr)> {
         if updates.is_empty() {
             return Vec::new();
@@ -554,7 +533,6 @@ where
             parallel_concat(chunks!(updates, bs).map(eval).collect(), 0)
         }
     }
-
     fn update_internal_from_deltas(
         &self,
         mut cd: Vec<(NodeId, Fr)>,
@@ -567,14 +545,22 @@ where
                 sort_unstable_by_key!(cd, |&(id, _)| id);
             }
         }
-        self.eval_ordered_nodes(
+        self.eval_chunks(
             &cd,
             |(id, _)| get_parent_node(id),
-            |&(id, s)| (get_parent_node(&id), vc_position_in_parent(&id) as u8, s),
             need_fr,
+            |slice| {
+                let mut csr = CsrBatch::with_capacity(slice.len());
+                for &(id, s) in slice {
+                    let pid = get_parent_node(&id);
+                    csr.push(pid, vc_position_in_parent(&id) as u8, s, || {
+                        self.commitment(pid)
+                    })?;
+                }
+                Ok(csr.commit(&self.committer, need_fr))
+            },
         )
     }
-
     fn par_batch_size(&self, n: usize) -> usize {
         self.min_par_batch_size.max(n.div_ceil(10 * num_threads!()))
     }
@@ -583,7 +569,6 @@ where
     fn aligned_chunks<T>(deltas: &[(NodeId, T)], ts: usize) -> Vec<Range<usize>> {
         aligned_chunks_by(deltas, ts, |&(id, _)| id)
     }
-
     #[inline(always)]
     fn commitment(&self, id: NodeId) -> Result<CommitmentBytes, <Store as TrieReader>::Error> {
         match self.cache.get(&id) {
@@ -592,7 +577,6 @@ where
         }
     }
 }
-
 struct CsrBatch {
     ids: Vec<NodeId>,
     old_cs: Vec<CommitmentBytes>,
@@ -601,7 +585,6 @@ struct CsrBatch {
     sc: Vec<Fr>,
     cur: NodeId,
 }
-
 impl CsrBatch {
     fn with_capacity(n: usize) -> Self {
         Self {
@@ -635,12 +618,8 @@ impl CsrBatch {
         self.offsets.push(self.pos.len() as u32);
         let (new_cs, dfrs) =
             committer.commit_add_nodes(&self.old_cs, &self.offsets, &self.pos, &self.sc, need_fr);
-        let us = self
-            .ids
-            .iter()
-            .copied()
-            .zip(self.old_cs.into_iter().zip(new_cs))
-            .collect();
+        let pairs = self.old_cs.into_iter().zip(new_cs);
+        let us = self.ids.iter().copied().zip(pairs).collect();
         let fs = if need_fr {
             self.ids.into_iter().zip(dfrs).collect()
         } else {
@@ -649,7 +628,6 @@ impl CsrBatch {
         (us, fs)
     }
 }
-
 fn aligned_chunks_by<T>(items: &[T], ts: usize, key: impl Fn(&T) -> NodeId) -> Vec<Range<usize>> {
     let (mut bounds, mut next) = (Vec::with_capacity(items.len() / ts + 2), ts);
     bounds.push(0);
@@ -665,7 +643,6 @@ fn aligned_chunks_by<T>(items: &[T], ts: usize, key: impl Fn(&T) -> NodeId) -> V
     bounds.push(items.len());
     bounds.windows(2).map(|w| w[0]..w[1]).collect()
 }
-
 fn parallel_concat<T: Copy + Send + Sync>(parts: Vec<Vec<T>>, extra_cap: usize) -> Vec<T> {
     let total: usize = parts.iter().map(Vec::len).sum();
     if total == 0 {
@@ -696,12 +673,11 @@ fn parallel_concat<T: Copy + Send + Sync>(parts: Vec<Vec<T>>, extra_cap: usize) 
     unsafe { out.set_len(total) };
     out
 }
-
 impl StateRoot<'_, EmptySalt> {
     /// Reconstructs the entire trie from scratch using data stored in the database.
     pub fn rebuild<S: StateReader>(reader: &S) -> Result<(ScalarBytes, TrieUpdates), S::Error> {
         Lazy::force(&SHARED_COMMITTER);
-        const CHUNK_SIZE: usize = META_BUCKET_SIZE * 16;
+        const CHUNK_SIZE: usize = META_BUCKET_SIZE * 64;
         let (def_meta_fr, empty_fr) = (*DEFAULT_META_FR, *EMPTY_SLOT_FR);
         let parts = into_iter!((NUM_META_BUCKETS..NUM_BUCKETS))
             .step_by(CHUNK_SIZE)
@@ -728,14 +704,23 @@ impl StateRoot<'_, EmptySalt> {
                         .update_bucket_subtrees_with_deltas(&StateUpdates { data: map }, true)
                         .unwrap());
                 }
-                let mut csr = CsrBatch::with_capacity(meta.len() + data.len());
-                for (es, base) in [(&meta, def_meta_fr), (&data, empty_fr)] {
-                    for (k, v) in es {
+                let total = meta.len() + data.len();
+                let mut refs = Vec::with_capacity(total);
+                refs.extend(meta.iter().map(|(_, v)| v));
+                refs.extend(data.iter().map(|(_, v)| v));
+                let mut frs = vec![empty_fr; total];
+                kv_hash_values_batch(&refs, &mut frs);
+                let mut csr = CsrBatch::with_capacity(total);
+                for (entries, slice, base_fr) in [
+                    (&meta[..], &frs[..meta.len()], def_meta_fr),
+                    (&data[..], &frs[meta.len()..], empty_fr),
+                ] {
+                    for ((k, _), &h) in entries.iter().zip(slice) {
                         let id = k.bucket_id() as NodeId + STARTING_NODE_ID[MAIN_TRIE_LEVELS - 1];
                         csr.push(
                             id,
                             (k.slot_id() % TRIE_WIDTH as SlotId) as u8,
-                            kv_hash_some(v) - base,
+                            h - base_fr,
                             || Ok::<_, S::Error>(default_commitment(id)),
                         )?;
                     }
@@ -743,7 +728,6 @@ impl StateRoot<'_, EmptySalt> {
                 Ok(csr.commit(shared_committer(), true))
             })
             .collect::<Result<Vec<_>, _>>()?;
-
         let (us, ds): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
         let (mut all, deltas) = (parallel_concat(us, 65_800), parallel_concat(ds, 0));
         let root_hash = StateRoot::new(&EmptySalt)
@@ -752,17 +736,7 @@ impl StateRoot<'_, EmptySalt> {
         Ok((root_hash, all))
     }
 }
-
-#[inline(always)]
-fn kv_hash_some(sv: &SaltValue) -> Fr {
-    Fr::from_le_bytes_mod_order(blake3::hash(&sv.data[2..sv.data_len()]).as_bytes())
-}
-
-#[inline(always)]
-pub(crate) fn kv_hash(entry: &Option<SaltValue>) -> Fr {
-    entry.as_ref().map_or_else(|| *EMPTY_SLOT_FR, kv_hash_some)
-}
-
+pub(crate) use crate::trie::kv_hash::kv_hash;
 fn compute_contraction_ops(old_cap: u64, new_cap: u64) -> Vec<LevelContractionOp> {
     debug_assert!(old_cap > new_cap);
     let (old_top, new_top, min_b) = (
@@ -792,7 +766,6 @@ fn compute_contraction_ops(old_cap: u64, new_cap: u64) -> Vec<LevelContractionOp
     }
     out
 }
-
 #[derive(Debug, Clone, Copy)]
 struct SubtrieChangeInfo {
     old_cap: u64,
@@ -803,7 +776,6 @@ struct SubtrieChangeInfo {
     new_id: NodeId,
     root_id: NodeId,
 }
-
 impl SubtrieChangeInfo {
     fn new(bid: BucketId, old_cap: u64, new_cap: u64) -> Self {
         let (old_lvl, new_lvl, prefix) = (

@@ -11,14 +11,12 @@ use banderwagon::{
 };
 use salt_macros::join;
 use std::{vec, vec::Vec};
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct IPAProof {
     pub(crate) L_vec: Vec<Element>,
     pub(crate) R_vec: Vec<Element>,
     pub(crate) a: Fr,
 }
-
 impl IPAProof {
     pub(crate) fn serialized_size(&self) -> usize {
         (self.L_vec.len() * 2 + 1) * 32
@@ -26,7 +24,6 @@ impl IPAProof {
     pub fn from_bytes(bytes: &[u8], poly_degree: usize) -> IOResult<IPAProof> {
         Self::from_bytes_after(bytes, poly_degree, 0).map(|(_, p)| p)
     }
-
     pub(crate) fn from_bytes_after(
         bytes: &[u8],
         poly_degree: usize,
@@ -54,7 +51,6 @@ impl IPAProof {
             },
         ))
     }
-
     pub fn to_bytes(&self) -> IOResult<Vec<u8>> {
         let mut bytes = Vec::with_capacity(self.serialized_size());
         for p in self.L_vec.iter().chain(&self.R_vec) {
@@ -65,7 +61,6 @@ impl IPAProof {
             .map_err(|_| SerdeError::InvalidData)?;
         Ok(bytes)
     }
-
     pub fn verify_multiexp(
         &self,
         tr: &mut Transcript,
@@ -77,7 +72,6 @@ impl IPAProof {
     ) -> bool {
         self.verify_inner(tr, crs, None, &b_vec, a_comm, input_point, output_point)
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn verify_multiexp_with_committer(
         &self,
@@ -104,7 +98,6 @@ impl IPAProof {
             output_point,
         )
     }
-
     #[allow(clippy::too_many_arguments)]
     fn verify_inner(
         &self,
@@ -145,24 +138,29 @@ impl IPAProof {
         }
         let q_i = w * (output_point + inner_product(b_vec, &g_i));
         g_i.push(q_i);
-        let vs = [ch.as_slice(), ch_inv.as_slice()].concat();
-        let vp = [self.L_vec.as_slice(), self.R_vec.as_slice()].concat();
-        let (a, b) = join!(
-            || match committer {
-                Some(c) => c.msm_dense(&g_i),
-                None => {
-                    let mut p = Vec::with_capacity(crs.G.len() + 1);
-                    p.extend_from_slice(&crs.G);
-                    p.push(crs.Q);
-                    multi_scalar_mul(&p, &g_i)
-                }
-            },
-            || multi_scalar_mul(&vp, &vs)
-        );
-        (a + b + a_comm).is_zero()
+        let sum = match committer {
+            Some(c) => {
+                let (vs, vp) = (
+                    [ch.as_slice(), ch_inv.as_slice()].concat(),
+                    [self.L_vec.as_slice(), self.R_vec.as_slice()].concat(),
+                );
+                let (a, b) = join!(|| c.msm_dense(&g_i), || multi_scalar_mul(&vp, &vs));
+                a + b
+            }
+            None => {
+                let mut p = Vec::with_capacity(crs.G.len() + 1 + self.L_vec.len() * 2);
+                p.extend_from_slice(&crs.G);
+                p.push(crs.Q);
+                p.extend_from_slice(&self.L_vec);
+                p.extend_from_slice(&self.R_vec);
+                g_i.extend_from_slice(&ch);
+                g_i.extend_from_slice(&ch_inv);
+                multi_scalar_mul(&p, &g_i)
+            }
+        };
+        (sum + a_comm).is_zero()
     }
 }
-
 #[inline]
 fn record_lr(
     tr: &mut Transcript,
@@ -180,7 +178,6 @@ fn record_lr(
     tr.append_raw(&lr[1].to_bytes());
     tr.challenge_scalar(b"x")
 }
-
 #[inline]
 fn ipa_header(tr: &mut Transcript, a: &[Fr], b: &[Fr], a_comm: Element, input_point: Fr) -> Fr {
     assert!(b.len() == a.len() && a.len().is_power_of_two());
@@ -190,7 +187,6 @@ fn ipa_header(tr: &mut Transcript, a: &[Fr], b: &[Fr], a_comm: Element, input_po
     tr.append_scalar(b"output point", &inner_product(a, b));
     tr.challenge_scalar(b"w")
 }
-
 #[inline]
 fn fold_ab(a_L: &mut [Fr], a_R: &[Fr], b_L: &mut [Fr], b_R: &[Fr], x: Fr, x_inv: Fr) {
     for i in 0..a_L.len() {
@@ -198,7 +194,6 @@ fn fold_ab(a_L: &mut [Fr], a_R: &[Fr], b_L: &mut [Fr], b_R: &[Fr], x: Fr, x_inv:
         b_L[i] += x_inv * b_R[i];
     }
 }
-
 #[inline]
 fn scale_coeff(coeff: &mut [Fr], half: usize, x_inv: Fr) {
     let mask = half * 2 - 1;
@@ -208,7 +203,6 @@ fn scale_coeff(coeff: &mut [Fr], half: usize, x_inv: Fr) {
         }
     }
 }
-
 pub fn create(
     tr: &mut Transcript,
     crs: CRS,
@@ -221,6 +215,7 @@ pub fn create(
     assert_eq!(crs.G.len(), n);
     let w = ipa_header(tr, &a_vec, &b_vec, a_comm, input_point);
     let (q_w, mut g) = join!(|| crs.Q * w, || batch_normalize(&crs.G));
+    let q_w_aff = q_w.into();
     let (mut a, mut b, num_rounds) = (&mut a_vec[..], &mut b_vec[..], log2(n));
     let (mut L_vec, mut R_vec) = (
         Vec::with_capacity(num_rounds as usize),
@@ -231,9 +226,15 @@ pub fn create(
     for k in 0..num_rounds {
         let (len, half) = (a.len(), a.len() / 2);
         let ((a_L, a_R), (b_L, b_R)) = (a.split_at_mut(half), b.split_at_mut(half));
-        let (gl, sl, gr, sr): (&[_], &[_], &[_], &[_]) = if coeff.is_empty() {
+        let (L, R) = if coeff.is_empty() {
             let (g_L, g_R) = g.split_at(half);
-            (g_L, a_R, g_R, a_L)
+            let ((ml, ql), (mr, qr)) = join!(
+                || join!(|| multi_scalar_mul_affine(g_L, a_R), || q_w
+                    * inner_product(a_R, b_L)),
+                || join!(|| multi_scalar_mul_affine(g_R, a_L), || q_w
+                    * inner_product(a_L, b_R))
+            );
+            (ml + ql, mr + qr)
         } else {
             let mask = len - 1;
             lg.clear();
@@ -250,15 +251,15 @@ pub fn create(
                     rs.push(a_L[i - half] * cf);
                 }
             }
-            (&lg, &ls, &rg, &rs)
+            lg.push(q_w_aff);
+            ls.push(inner_product(a_R, b_L));
+            rg.push(q_w_aff);
+            rs.push(inner_product(a_L, b_R));
+            join!(|| multi_scalar_mul_affine(&lg, &ls), || {
+                multi_scalar_mul_affine(&rg, &rs)
+            })
         };
-        let ((ml, ql), (mr, qr)) = join!(
-            || join!(|| multi_scalar_mul_affine(gl, sl), || q_w
-                * inner_product(a_R, b_L)),
-            || join!(|| multi_scalar_mul_affine(gr, sr), || q_w
-                * inner_product(a_L, b_R))
-        );
-        let x = record_lr(tr, &mut L_vec, &mut R_vec, ml + ql, mr + qr);
+        let x = record_lr(tr, &mut L_vec, &mut R_vec, L, R);
         if k + 1 < num_rounds {
             let x_inv = x.inverse().unwrap();
             if !coeff.is_empty() {
@@ -286,7 +287,6 @@ pub fn create(
         a: a[0],
     }
 }
-
 /// Byte-identical to [`create`], evaluating every `L`/`R` via fixed-base tables in `precomp`.
 pub fn create_with_precomp(
     tr: &mut Transcript,
@@ -345,11 +345,9 @@ pub fn create_with_precomp(
         a: a[0],
     }
 }
-
 fn log2(n: usize) -> u32 {
     n.next_power_of_two().trailing_zeros()
 }
-
 pub fn slow_vartime_multiscalar_mul<'a>(
     scalars: impl Iterator<Item = &'a Fr>,
     points: impl Iterator<Item = &'a Element>,
@@ -364,7 +362,6 @@ mod tests {
     use crate::math_utils::powers_of;
     use ark_std::{rand::SeedableRng, UniformRand};
     use rand_chacha::ChaCha20Rng;
-
     #[test]
     fn create_precomp_and_verify() {
         for n in [8usize, 256] {

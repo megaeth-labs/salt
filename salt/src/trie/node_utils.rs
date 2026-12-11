@@ -1,5 +1,4 @@
 //! Node addressing utilities for SALT's 4-level main trie and 5-level bucket subtrees.
-
 use crate::{
     constant::{
         BUCKET_SLOT_BITS, MAIN_TRIE_LEVELS, MAX_SUBTREE_LEVELS, MIN_BUCKET_SIZE_BITS,
@@ -8,14 +7,12 @@ use crate::{
     get_local_number,
     types::{get_bfs_level, BucketId, NodeId, SaltKey},
 };
-
 /// Returns a node's 0..256 position within its parent's vector commitment.
 pub(crate) fn vc_position_in_parent(node_id: &NodeId) -> usize {
     let local = get_local_number(*node_id);
     let level = get_bfs_level(local);
     ((local - STARTING_NODE_ID[level]) % TRIE_WIDTH as u64) as usize
 }
-
 /// Computes the `NodeId` of `parent`'s `child_idx`-th child (`0..256`).
 pub fn get_child_node(parent: &NodeId, child_idx: usize) -> NodeId {
     let local = get_local_number(*parent);
@@ -24,7 +21,6 @@ pub fn get_child_node(parent: &NodeId, child_idx: usize) -> NodeId {
     let rel = local - STARTING_NODE_ID[level];
     bucket_prefix + STARTING_NODE_ID[level + 1] + (rel << TRIE_WIDTH_BITS) + child_idx as NodeId
 }
-
 /// Computes the parent `NodeId` for a non-root node in the main trie or a bucket subtree.
 pub(crate) fn get_parent_node(node_id: &NodeId) -> NodeId {
     let local = get_local_number(*node_id);
@@ -33,19 +29,16 @@ pub(crate) fn get_parent_node(node_id: &NodeId) -> NodeId {
     let parent_rel = (local - STARTING_NODE_ID[level]) >> TRIE_WIDTH_BITS;
     bucket_prefix + parent_rel + STARTING_NODE_ID[level - 1]
 }
-
 /// Maps `bucket_id` to its level-3 root node ID in the main trie.
 pub(crate) fn bucket_root_node_id(bucket_id: BucketId) -> NodeId {
     bucket_id as NodeId + STARTING_NODE_ID[MAIN_TRIE_LEVELS - 1]
 }
-
 /// Maps a `SaltKey` to its level-4 leaf segment `NodeId` inside its bucket subtree.
 pub(crate) fn subtree_leaf_for_key(key: &SaltKey) -> NodeId {
     ((key.bucket_id() as u64) << BUCKET_SLOT_BITS)
         + (key.slot_id() >> MIN_BUCKET_SIZE_BITS)
         + STARTING_NODE_ID[MAX_SUBTREE_LEVELS - 1]
 }
-
 /// Returns the first `SaltKey` covered by a level-4 subtree leaf `NodeId`.
 pub(crate) fn subtree_leaf_start_key(node_id: &NodeId) -> SaltKey {
     let local = get_local_number(*node_id);
@@ -58,7 +51,6 @@ pub(crate) fn subtree_leaf_start_key(node_id: &NodeId) -> SaltKey {
 mod tests {
     use super::*;
     use crate::constant::{MAX_BUCKET_SIZE, NUM_BUCKETS, NUM_META_BUCKETS};
-
     #[test]
     fn navigation_and_positions() {
         let last_slot = SaltKey::from((NUM_META_BUCKETS as BucketId, MAX_BUCKET_SIZE - 1));
@@ -71,7 +63,6 @@ mod tests {
             get_local_number(parent),
             STARTING_NODE_ID[MAX_SUBTREE_LEVELS - 1] - 1
         );
-
         let b100k = 100_000u64 << BUCKET_SLOT_BITS;
         for (id, exp) in [
             (1, 0),

@@ -7,9 +7,7 @@
 //!
 //! The code is derived from [AHash v0.8.12](https://github.com/tkaitchuck/aHash)
 //! under MIT OR Apache-2.0. See [`NOTICE.md`](./NOTICE.md) for full attribution.
-
 /// Convert utilities extracted from AHash for efficient byte operations.
 pub mod convert;
-
 /// Deterministic fallback hasher implementation extracted from AHash.
 pub mod fallback;

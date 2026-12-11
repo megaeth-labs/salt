@@ -1,5 +1,4 @@
 //! Parent-child path analysis and encoded bridge node IDs for SALT proofs.
-
 use crate::{
     constant::{
         BUCKET_SLOT_BITS, MAIN_TRIE_LEVELS, MAX_SUBTREE_LEVELS, ROOT_NODE_ID, STARTING_NODE_ID,
@@ -12,9 +11,7 @@ use crate::{
 use hashbrown::HashMap;
 use rustc_hash::FxBuildHasher;
 use std::vec::Vec;
-
 type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
-
 fn main_trie_path(bid: BucketId, mut push: impl FnMut(NodeId, usize)) {
     let mut node = bucket_root_node_id(bid);
     for _ in 0..MAIN_TRIE_LEVELS - 1 {
@@ -24,7 +21,6 @@ fn main_trie_path(bid: BucketId, mut push: impl FnMut(NodeId, usize)) {
     }
     debug_assert_eq!(node, ROOT_NODE_ID);
 }
-
 fn subtree_path(bid: BucketId, mut node: NodeId, level: u8, mut push: impl FnMut(NodeId, usize)) {
     let mut count = level;
     while count > 2 {
@@ -40,7 +36,6 @@ fn subtree_path(bid: BucketId, mut node: NodeId, level: u8, mut push: impl FnMut
         );
     }
 }
-
 fn slot_node(bid: BucketId, leaf: NodeId, level: u8) -> NodeId {
     if level == 1 {
         bucket_root_node_id(bid)
@@ -48,14 +43,11 @@ fn slot_node(bid: BucketId, leaf: NodeId, level: u8) -> NodeId {
         leaf
     }
 }
-
 pub(super) fn slot_position(key: &SaltKey) -> usize {
     (key.slot_id() & 0xFF) as usize
 }
-
 /// Sorted, deduplicated internal `(node, pos)` pairs and leaf `(node, pos, key_idx)` triples.
 pub(crate) type SortedParentsAndPoints = (Vec<(NodeId, u8)>, Vec<(NodeId, u8, u32)>);
-
 pub(crate) fn sorted_parents_and_points(
     salt_keys: &[SaltKey],
     levels: &FxHashMap<BucketId, u8>,
@@ -88,7 +80,6 @@ pub(crate) fn sorted_parents_and_points(
     slots.dedup_by(|a, b| (a.0, a.1) == (b.0, b.1));
     (internal, slots)
 }
-
 pub const fn encode_parent(parent: NodeId, level: u8) -> NodeId {
     parent | ((level as u64) << 33)
 }
@@ -116,7 +107,6 @@ mod tests {
     use super::*;
     use rand::{rngs::StdRng, Rng, SeedableRng};
     use std::collections::{BTreeMap, BTreeSet};
-
     #[test]
     fn parents_points_and_encoded_bridge() {
         let cases = [

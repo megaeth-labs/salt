@@ -2,10 +2,8 @@
 //!
 //! Each regression lives in its own single-test binary so the process
 //! starts with the shared committer uninitialized.
-
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
-
 /// Runs `body` on a worker thread and fails the test if it does not finish
 /// within the deadline: a deadlock regression manifests as a hang, and this
 /// converts it into a reported failure.

@@ -1,5 +1,4 @@
 //! Salt witness for stateless validation against a state root.
-
 use crate::{
     constant::ROOT_NODE_ID,
     proof::{ProofError, SaltProof},
@@ -7,56 +6,55 @@ use crate::{
     types::*,
 };
 use core::ops::{Range, RangeInclusive};
-use salt_macros::{iter, prelude::*};
+use salt_macros::{iter, join, prelude::*};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, format, vec::Vec};
-
 /// Curated subset of state paired with its authenticating [`SaltProof`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SaltWitness {
     pub kvs: BTreeMap<SaltKey, Option<SaltValue>>,
     pub proof: SaltProof,
 }
-
 impl SaltWitness {
     pub fn create<Store: StateReader + TrieReader>(
         keys: &[SaltKey],
         store: &Store,
     ) -> Result<SaltWitness, ProofError> {
-        let kvs = iter!(keys)
-            .map(|&sk| {
-                let v = (if sk.is_in_meta_bucket() {
-                    store
-                        .metadata(bucket_id_from_metadata_key(sk))
-                        .map(|m| Some(m.into()))
-                } else {
-                    store.value(sk)
+        let (kvs, proof) = join!(
+            || iter!(keys)
+                .map(|&sk| {
+                    let v = (if sk.is_in_meta_bucket() {
+                        store
+                            .metadata(bucket_id_from_metadata_key(sk))
+                            .map(|m| Some(m.into()))
+                    } else {
+                        store.value(sk)
+                    })
+                    .map_err(|e| ProofError::StateReadError {
+                        reason: format!("Failed to read key: {e:?}"),
+                    })?;
+                    Ok((sk, v))
                 })
-                .map_err(|e| ProofError::StateReadError {
-                    reason: format!("Failed to read key: {e:?}"),
-                })?;
-                Ok((sk, v))
-            })
-            .collect::<Result<BTreeMap<_, _>, _>>()?;
-        let proof = SaltProof::create(kvs.keys().copied(), store)?;
-        Ok(SaltWitness { kvs, proof })
+                .collect::<Result<BTreeMap<_, _>, _>>(),
+            || SaltProof::create(keys.iter().copied(), store)
+        );
+        Ok(SaltWitness {
+            kvs: kvs?,
+            proof: proof?,
+        })
     }
-
     pub fn state_root(&self) -> Result<ScalarBytes, ProofError> {
         Ok(hash_commitment(
             self.commitment(ROOT_NODE_ID)
                 .map_err(|_| ProofError::MissingRootCommitment)?,
         ))
     }
-
     pub fn verify_proof(&self) -> Result<(), ProofError> {
         self.proof.check(&self.kvs, self.state_root()?)
     }
 }
-
 impl StateReader for SaltWitness {
     type Error = SaltError;
-
     fn value(&self, key: SaltKey) -> Result<Option<SaltValue>, Self::Error> {
         self.kvs
             .get(&key)
@@ -103,7 +101,6 @@ impl StateReader for SaltWitness {
             })
     }
 }
-
 impl TrieReader for SaltWitness {
     type Error = SaltError;
     fn commitment(&self, node_id: NodeId) -> Result<CommitmentBytes, Self::Error> {
@@ -137,11 +134,9 @@ mod tests {
     use banderwagon::{Element, Fr};
     use rand::{rngs::StdRng, SeedableRng};
     use std::vec;
-
     pub fn create_mock_proof() -> SaltProof {
         SaltProof::create([SaltKey(0)], &crate::empty_salt::EmptySalt).unwrap()
     }
-
     pub fn create_witness(
         bid: BucketId,
         meta: Option<BucketMeta>,
@@ -159,7 +154,6 @@ mod tests {
             proof: create_mock_proof(),
         }
     }
-
     fn random_kvs(l: usize) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
         let mut rng = StdRng::seed_from_u64(42);
         (0..l)
@@ -171,7 +165,6 @@ mod tests {
             })
             .collect()
     }
-
     #[test]
     fn stateless_execution_tamper_and_reader_security() {
         let (store, init_kvs) = (MemStore::new(), random_kvs(1000));
@@ -200,20 +193,17 @@ mod tests {
         tu.sort_unstable_by_key(|(a, _)| *a);
         ptu.sort_unstable_by_key(|(a, _)| *a);
         assert_eq!((&su, &tu, new_root), (&pu, &ptu, pr));
-
         w.kvs.insert(
             *su.data.keys().next().unwrap(),
             Some(SaltValue::new(&[0xaa; 20], &[0xbb; 40])),
         );
         assert!(w.verify_proof().is_err());
-
         let empty = MemStore::new();
         let (er, _) = StateRoot::new(&empty)
             .update_fin(&StateUpdates::default())
             .unwrap();
         let mw = SaltWitness::create(&[bucket_metadata_key(100000)], &empty).unwrap();
         assert!(mw.state_root().unwrap() == er && mw.verify_proof().is_ok());
-
         let (val, b1) = (mock_salt_value(), NUM_META_BUCKETS as u32);
         let m42 = BucketMeta {
             nonce: 42,
@@ -240,7 +230,6 @@ mod tests {
             w_empty.plain_value_fast(b"k").is_err()
                 && w_empty.bucket_used_slots(b1 - 1).unwrap() == 0
         );
-
         let wsec = create_witness(100000, None, vec![(1, Some(val.clone())), (2, None)]);
         assert!(matches!(wsec.value((100000, 1).into()), Ok(Some(_))));
         assert!(matches!(wsec.value((100000, 2).into()), Ok(None)));
@@ -256,7 +245,6 @@ mod tests {
             wmiss.state_root(),
             Err(ProofError::MissingRootCommitment)
         ));
-
         let m4 = Some(BucketMeta {
             nonce: 0,
             capacity: 4,
@@ -289,7 +277,6 @@ mod tests {
             def_f.bucket_used_slots(100000).unwrap(),
             (MIN_BUCKET_SIZE as u64).div_ceil(3)
         );
-
         let mut proof = create_mock_proof();
         let c1 = SerdeCommitment::from(Element::prime_subgroup_generator() * Fr::from(1u64));
         proof.parents_commitments = [(12345, c1)].into();
@@ -303,7 +290,6 @@ mod tests {
                 && wt.node_entries(0..1000).is_err()
         );
     }
-
     #[test]
     #[should_panic(expected = "Metadata should never be stored as None")]
     fn test_metadata_none_entry_panics() {

@@ -6,12 +6,9 @@
 //! caught a broken intermediate version of the fix). The original deadlock
 //! channel is covered by `shared_committer_init_os_winner.rs`.
 #![cfg(feature = "parallel")]
-
 mod common;
-
 use salt::empty_salt::EmptySalt;
 use salt::StateRoot;
-
 #[test]
 fn concurrent_first_touch_from_pool_jobs_and_threads() {
     common::run_guarded(|| {

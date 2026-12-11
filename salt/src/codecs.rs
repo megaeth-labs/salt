@@ -1,10 +1,8 @@
 //! [`reth_codecs`] fixed-width encodings for [`SaltKey`] and [`SaltValue`].
-
 use crate::{SaltKey, SaltValue, MAX_SALT_VALUE_BYTES};
 use bytes::{Buf, BufMut};
 use reth_codecs::{Compact, Compress, Decompress, DecompressError};
 use std::vec::Vec;
-
 impl Compact for SaltKey {
     #[inline]
     fn to_compact<B: BufMut + AsMut<[u8]>>(&self, buf: &mut B) -> usize {
@@ -16,7 +14,6 @@ impl Compact for SaltKey {
         (Self(buf.get_u64()), buf)
     }
 }
-
 impl Compact for SaltValue {
     #[inline]
     fn to_compact<B: BufMut + AsMut<[u8]>>(&self, buf: &mut B) -> usize {
@@ -30,7 +27,6 @@ impl Compact for SaltValue {
         (Self { data }, &buf[MAX_SALT_VALUE_BYTES..])
     }
 }
-
 macro_rules! impl_compression_for_compact {
     ($($name:ty),+) => {$(
         impl Compress for $name {
@@ -48,7 +44,6 @@ impl_compression_for_compact!(SaltKey, SaltValue);
 mod tests {
     use super::*;
     use std::vec;
-
     #[test]
     fn compact_and_compress_roundtrip() {
         assert_eq!(MAX_SALT_VALUE_BYTES, 94);
@@ -60,7 +55,6 @@ mod tests {
         assert_eq!(SaltKey::decompress(&buf).unwrap(), key);
         buf.push(0xaa);
         assert_eq!(SaltKey::from_compact(&buf, 8), (key, [0xaa].as_slice()));
-
         let val = SaltValue::new(&[0x11, 0x22], &[0x33, 0x44, 0x55]);
         let mut buf = vec![];
         assert_eq!(val.to_compact(&mut buf), MAX_SALT_VALUE_BYTES);

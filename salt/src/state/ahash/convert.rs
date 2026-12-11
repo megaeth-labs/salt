@@ -1,6 +1,5 @@
 // Derived from AHash v0.8.12 - see NOTICE.md for full attribution
 //! Explicit little-endian byte-slice readers for the deterministic hasher.
-
 macro_rules! def_read {
     ($($f:ident : $t:ty : $n:expr),* ; $($lf:ident : $lt:ty : $ln:expr),*) => {
         pub(crate) trait ReadFromSlice {
@@ -18,7 +17,6 @@ macro_rules! def_read {
         }
     };
 }
-
 def_read!(
     read_u16: u16: 2, read_u32: u32: 4, read_u64: u64: 8, read_u128: u128: 16;
     read_last_u32: u32: 4, read_last_u64: u64: 8, read_last_u128: u128: 16

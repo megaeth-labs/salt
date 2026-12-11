@@ -4,35 +4,24 @@ use banderwagon::Zero;
 use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
 use salt_macros::sort_unstable_by;
 use std::format;
-
 mod incremental_and_expansion;
 mod rebuild_and_commitments;
-
 const KV_BUCKET_OFFSET: NodeId = NUM_META_BUCKETS as NodeId;
 type SuEntry = (SaltKey, (Option<SaltValue>, Option<SaltValue>));
-
 fn bucket_meta(nonce: u32, capacity: SlotId) -> BucketMeta {
     BucketMeta {
         nonce,
         capacity,
-        ..Default::default()
+        used: None,
     }
 }
-
 fn sv(b: u8) -> SaltValue {
     SaltValue::new(&[b; 32], &[b; 32])
 }
-
 fn cap_upd(bid: BucketId, old_cap: SlotId, new_cap: SlotId) -> SuEntry {
-    (
-        bucket_metadata_key(bid),
-        (
-            Some(bucket_meta(0, old_cap).into()),
-            Some(bucket_meta(0, new_cap).into()),
-        ),
-    )
+    let f = |c| Some(bucket_meta(0, c).into());
+    (bucket_metadata_key(bid), (f(old_cap), f(new_cap)))
 }
-
 fn commit_and_check(
     trie: &mut StateRoot<MemStore>,
     store: &MemStore,
@@ -44,13 +33,14 @@ fn commit_and_check(
     assert_eq!(r, StateRoot::rebuild(store).unwrap().0);
     r
 }
-
+fn commit(store: &MemStore, su: StateUpdates) -> [u8; 32] {
+    commit_and_check(&mut StateRoot::new(store), store, su)
+}
 fn su_of(entries: impl IntoIterator<Item = SuEntry>) -> StateUpdates {
     StateUpdates {
         data: entries.into_iter().collect(),
     }
 }
-
 impl<'a, Store: TrieReader + StateReader<Error = <Store as TrieReader>::Error>>
     StateRoot<'a, Store>
 {

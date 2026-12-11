@@ -1,5 +1,4 @@
 #![allow(non_snake_case)]
-
 use crate::{
     crs::CRS,
     ipa::IPAProof,
@@ -11,11 +10,9 @@ use banderwagon::{
     fr_lincomb_into, multi_scalar_mul, multi_scalar_mul_affine, salt_committer::Committer,
     trait_defs::*, AffineElement, Element, Fr,
 };
-use salt_macros::{chunks, chunks_mut, join, prelude::*, thread_chunk_size};
+use salt_macros::{chunks, chunks_mut, join, num_threads, prelude::*, thread_chunk_size};
 use std::{borrow::Cow, sync::Arc, vec, vec::Vec};
-
 pub struct MultiPoint;
-
 #[derive(Clone, Debug)]
 pub struct ProverQuery {
     pub commitment: Element,
@@ -32,21 +29,18 @@ impl From<ProverQuery> for VerifierQuery {
         }
     }
 }
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct VerifierQuery {
     pub commitment: Element,
     pub point: Fr,
     pub result: Fr,
 }
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct IndexedQuery {
     pub commitment: u32,
     pub point: u32,
     pub result: Fr,
 }
-
 fn sum_vecs(n: usize, parts: impl IntoIterator<Item = Vec<Fr>>) -> Vec<Fr> {
     let mut acc = vec![Fr::zero(); n];
     for p in parts {
@@ -56,7 +50,6 @@ fn sum_vecs(n: usize, parts: impl IntoIterator<Item = Vec<Fr>>) -> Vec<Fr> {
     }
     acc
 }
-
 impl MultiPoint {
     pub fn open(
         crs: CRS,
@@ -66,7 +59,6 @@ impl MultiPoint {
     ) -> MultiPointProof {
         Self::open_inner(Cow::Owned(crs), None, precomp, tr, queries)
     }
-
     pub fn open_with_committer(
         crs: &CRS,
         committer: &Committer,
@@ -81,7 +73,6 @@ impl MultiPoint {
         );
         Self::open_inner(Cow::Borrowed(crs), Some(committer), precomp, tr, queries)
     }
-
     fn open_inner(
         crs: Cow<'_, CRS>,
         committer: Option<&Committer>,
@@ -91,36 +82,49 @@ impl MultiPoint {
     ) -> MultiPointProof {
         let n = crs.n;
         tr.domain_sep(b"multiproof");
-        record_queries(
-            tr,
-            &queries,
-            |q| q.commitment,
-            |c| c.to_bytes(),
-            |q| domain_point_bytes(q.point as u32),
-            |q| &q.result,
-        );
-        let (mut buckets, powers_of_r) = (
-            vec![Vec::new(); n],
-            powers_of_par(tr.challenge_scalar(b"r"), queries.len()),
-        );
-        for (q, c) in queries.iter().zip(&powers_of_r) {
-            buckets[q.point].push((q, c));
-        }
-        let grouped: Vec<_> = buckets
-            .into_iter()
-            .enumerate()
-            .filter(|(_, v)| !v.is_empty())
-            .collect();
-
-        let agg_chunk = |chunk: &[(usize, Vec<(&ProverQuery, &Fr)>)]| {
+        let build_grouped = || {
+            let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); n];
+            for (i, q) in queries.iter().enumerate() {
+                buckets[q.point].push(i as u32);
+            }
+            buckets
+                .into_iter()
+                .enumerate()
+                .filter(|(_, v)| !v.is_empty())
+                .collect::<Vec<_>>()
+        };
+        let mut do_record = || {
+            record_queries(
+                tr,
+                &queries,
+                |q| q.commitment,
+                |c| c.to_bytes(),
+                |sub, out| {
+                    for (q, d) in sub.iter().zip(out) {
+                        *d = domain_point_bytes(q.point as u32);
+                    }
+                },
+                |q| q.result,
+            )
+        };
+        // Overlap query-index bucketing with SHA-256 only when large enough to amortize `join!`.
+        let grouped = if queries.len() >= PAR_TRANSCRIPT_QUERIES {
+            join!(do_record, build_grouped).1
+        } else {
+            do_record();
+            build_grouped()
+        };
+        let powers_of_r = powers_of_par(tr.challenge_scalar(b"r"), queries.len());
+        let agg_chunk = |chunk: &[(usize, Vec<u32>)]| {
             let (mut lg, mut list) = (vec![Fr::zero(); n], Vec::with_capacity(chunk.len()));
             let mut terms = Vec::new();
-            for (pt, qcs) in chunk {
+            for (pt, idxs) in chunk {
                 let mut agg = vec![Fr::zero(); n];
                 terms.clear();
-                terms.extend(qcs.iter().map(|&(q, c)| {
+                terms.extend(idxs.iter().map(|&idx| {
+                    let q = &queries[idx as usize];
                     assert_eq!(q.poly.len(), n, "query polynomial length must match CRS");
-                    (*c, q.poly.values())
+                    (powers_of_r[idx as usize], q.poly.values())
                 }));
                 fr_lincomb_into(&mut agg, &terms);
                 let poly = LagrangeBasis::new(agg);
@@ -132,7 +136,15 @@ impl MultiPoint {
         let (aggregated, g_x_vals) = if grouped.len() < 16 {
             agg_chunk(&grouped)
         } else {
-            let (ls, gs): (Vec<_>, Vec<_>) = chunks!(grouped, thread_chunk_size!(grouped.len()))
+            let cs = if queries.len() < 512 {
+                grouped
+                    .len()
+                    .div_ceil((num_threads!() / 2).clamp(1, 16))
+                    .max(4)
+            } else {
+                thread_chunk_size!(grouped.len())
+            };
+            let (ls, gs): (Vec<_>, Vec<_>) = chunks!(grouped, cs)
                 .map(agg_chunk)
                 .collect::<Vec<_>>()
                 .into_iter()
@@ -146,7 +158,6 @@ impl MultiPoint {
         };
         let g_x_comm = commit(&g_x);
         tr.append_point(b"D", &g_x_comm);
-
         let t = tr.challenge_scalar(b"t");
         let mut g1_den: Vec<_> = aggregated
             .iter()
@@ -163,10 +174,10 @@ impl MultiPoint {
             fr_lincomb_into(&mut acc, &terms);
             acc
         };
-        let g1_x = LagrangeBasis::new(if aggregated.len() < 16 {
+        let g1_x = LagrangeBasis::new(if aggregated.len() < 32 {
             accum(&aggregated, &g1_den)
         } else {
-            let cs = thread_chunk_size!(aggregated.len());
+            let cs = thread_chunk_size!(aggregated.len()).max(8);
             sum_vecs(
                 n,
                 chunks!(aggregated, cs)
@@ -177,7 +188,6 @@ impl MultiPoint {
         });
         let g1_comm = commit(&g1_x);
         tr.append_point(b"E", &g1_comm);
-
         let (a, g3, b) = (
             (g1_x - g_x).into_values(),
             g1_comm - g_x_comm,
@@ -193,22 +203,19 @@ impl MultiPoint {
         }
     }
 }
-
 const BYTES_PER_QUERY: usize = 99;
 const TRANSCRIPT_CHUNK_QUERIES: usize = 4096;
 const PAR_TRANSCRIPT_QUERIES: usize = 512;
 const SERIAL_BUFFER_QUERIES: usize = 64;
-
 #[inline(always)]
-fn write_query_bytes(dst: &mut [u8], commitment: &[u8; 32], point: &[u8; 32], result: &Fr) {
+fn write_query_bytes(dst: &mut [u8], commitment: &[u8; 32], point: &[u8; 32], result: &[u8; 32]) {
     (dst[0], dst[33], dst[66]) = (b'C', b'z', b'y');
     dst[1..33].copy_from_slice(commitment);
     dst[34..66].copy_from_slice(point);
-    result
-        .serialize_compressed(&mut dst[67..99])
-        .expect("Failed to serialize result");
+    dst[67..99].copy_from_slice(result);
 }
 
+#[cfg(test)]
 #[inline(always)]
 fn fr_bytes(f: &Fr) -> [u8; 32] {
     let mut b = [0u8; 32];
@@ -222,7 +229,6 @@ fn domain_point_bytes(point: u32) -> [u8; 32] {
     b[..4].copy_from_slice(&point.to_le_bytes());
     b
 }
-
 fn domain_inverses(precomp: &PrecomputedWeights, n: usize, t: Fr) -> (Vec<Fr>, Vec<Fr>) {
     let (mut inv, mut tmj, mut a_t) = (Vec::with_capacity(n), t, Fr::one());
     for _ in 0..n {
@@ -238,7 +244,6 @@ fn domain_inverses(precomp: &PrecomputedWeights, n: usize, t: Fr) -> (Vec<Fr>, V
         .collect();
     (inv, b)
 }
-
 fn push_run(cs: &mut Vec<Element>, sc: &mut Vec<Fr>, c: Element, h: Fr) {
     match (cs.last(), sc.last_mut()) {
         (Some(last), Some(acc)) if *last == c => *acc += h,
@@ -248,27 +253,44 @@ fn push_run(cs: &mut Vec<Element>, sc: &mut Vec<Fr>, c: Element, h: Fr) {
         }
     }
 }
-
 fn record_queries<T: Sync, K: Copy + PartialEq>(
     tr: &mut Transcript,
     queries: &[T],
     key_of: impl Fn(&T) -> K + Sync,
     bytes_of: impl Fn(K) -> [u8; 32] + Sync,
-    pt_of: impl Fn(&T) -> [u8; 32] + Sync,
-    res_of: impl Fn(&T) -> &Fr + Sync,
+    pt_fill: impl Fn(&[T], &mut [[u8; 32]]) + Sync,
+    res_of: impl Fn(&T) -> Fr + Sync,
 ) {
     let fill_slice = |qc: &[T], out: &mut [u8], prev: &mut Option<(K, [u8; 32])>| {
-        for (q, dst) in qc.iter().zip(out.chunks_exact_mut(BYTES_PER_QUERY)) {
-            let k = key_of(q);
-            let comm = match *prev {
-                Some((pk, b)) if pk == k => b,
-                _ => {
-                    let b = bytes_of(k);
-                    *prev = Some((k, b));
-                    b
-                }
-            };
-            write_query_bytes(dst, &comm, &pt_of(q), res_of(q));
+        let mut fr_buf = [Fr::zero(); SERIAL_BUFFER_QUERIES];
+        let mut fr_b = [[0u8; 32]; SERIAL_BUFFER_QUERIES];
+        let mut pt_b = [[0u8; 32]; SERIAL_BUFFER_QUERIES];
+        for (sub, dst_sub) in qc
+            .chunks(SERIAL_BUFFER_QUERIES)
+            .zip(out.chunks_mut(SERIAL_BUFFER_QUERIES * BYTES_PER_QUERY))
+        {
+            let k = sub.len();
+            for i in 0..k {
+                fr_buf[i] = res_of(&sub[i]);
+            }
+            banderwagon::fr_to_le_bytes_batch(&fr_buf[..k], &mut fr_b[..k]);
+            pt_fill(sub, &mut pt_b[..k]);
+            for (i, (q, dst)) in sub
+                .iter()
+                .zip(dst_sub.chunks_exact_mut(BYTES_PER_QUERY))
+                .enumerate()
+            {
+                let key = key_of(q);
+                let comm = match *prev {
+                    Some((pk, b)) if pk == key => b,
+                    _ => {
+                        let b = bytes_of(key);
+                        *prev = Some((key, b));
+                        b
+                    }
+                };
+                write_query_bytes(dst, &comm, &pt_b[i], &fr_b[i]);
+            }
         }
     };
     if queries.len() >= PAR_TRANSCRIPT_QUERIES {
@@ -305,13 +327,11 @@ fn record_queries<T: Sync, K: Copy + PartialEq>(
         tr.append_raw(&buf[..len]);
     }
 }
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct MultiPointProof {
     open_proof: IPAProof,
     g_x_comm: Element,
 }
-
 impl MultiPointProof {
     pub fn from_bytes(bytes: &[u8], poly_degree: usize) -> crate::IOResult<MultiPointProof> {
         let (mut leading, open_proof) = IPAProof::from_bytes_after(bytes, poly_degree, 1)?;
@@ -320,14 +340,12 @@ impl MultiPointProof {
             g_x_comm: leading.pop().unwrap(),
         })
     }
-
     pub fn to_bytes(&self) -> crate::IOResult<Vec<u8>> {
         let mut bytes = Vec::with_capacity(self.open_proof.serialized_size() + 32);
         bytes.extend(self.g_x_comm.to_bytes());
         bytes.extend(self.open_proof.to_bytes()?);
         Ok(bytes)
     }
-
     #[allow(clippy::too_many_arguments)]
     fn finish_check(
         &self,
@@ -348,23 +366,21 @@ impl MultiPointProof {
             None => self.open_proof.verify_multiexp(tr, crs, b, g3, t, g2_t),
         }
     }
-
     fn verify_challenges<T: Sync, K: Copy + PartialEq>(
         &self,
         tr: &mut Transcript,
         queries: &[T],
         key_of: impl Fn(&T) -> K + Sync,
         bytes_of: impl Fn(K) -> [u8; 32] + Sync,
-        pt_of: impl Fn(&T) -> [u8; 32] + Sync,
-        res_of: impl Fn(&T) -> &Fr + Sync,
+        pt_fill: impl Fn(&[T], &mut [[u8; 32]]) + Sync,
+        res_of: impl Fn(&T) -> Fr + Sync,
     ) -> (Fr, Fr) {
         tr.domain_sep(b"multiproof");
-        record_queries(tr, queries, key_of, bytes_of, pt_of, res_of);
+        record_queries(tr, queries, key_of, bytes_of, pt_fill, res_of);
         let r = tr.challenge_scalar(b"r");
         tr.append_point(b"D", &self.g_x_comm);
         (r, tr.challenge_scalar(b"t"))
     }
-
     pub fn check(
         &self,
         crs: &CRS,
@@ -373,36 +389,70 @@ impl MultiPointProof {
         tr: &mut Transcript,
     ) -> bool {
         let n = crs.n;
-        let (r, t) = self.verify_challenges(
-            tr,
-            queries,
-            |q| q.commitment,
-            |c| c.to_bytes(),
-            |q| fr_bytes(&q.point),
-            |q| &q.result,
-        );
-        let (inv, b) = domain_inverses(precomp, n, t);
-        let eval_chunk = |qc: &[VerifierQuery], mut r_i: Fr| {
-            let (mut g2, mut cs, mut sc) = (Fr::zero(), Vec::new(), Vec::new());
-            let (mut prev_pt, mut prev_inv, mut ood) = (None::<Fr>, Fr::zero(), Vec::new());
-            for (i, q) in qc.iter().enumerate() {
-                let d_inv = if prev_pt == Some(q.point) {
-                    Some(prev_inv)
-                } else {
-                    let w = q.point.into_bigint().0;
-                    if w[1] | w[2] | w[3] == 0 && (w[0] as usize) < n {
-                        let iv = inv[w[0] as usize];
-                        (prev_pt, prev_inv) = (Some(q.point), iv);
-                        Some(iv)
-                    } else {
-                        ood.push((i, t - q.point, r_i));
-                        None
+        // Overlap domain-point classification with SHA-256 only for large batches.
+        let classify_pts = || {
+            let mut idx = vec![u16::MAX; queries.len()];
+            let classify = |qc: &[VerifierQuery], dst: &mut [u16]| {
+                let (mut pts, mut pb) = ([Fr::zero(); 64], [[0u8; 32]; 64]);
+                for (sub, d) in qc.chunks(64).zip(dst.chunks_mut(64)) {
+                    let k = sub.len();
+                    for j in 0..k {
+                        pts[j] = sub[j].point;
                     }
-                };
-                if let Some(iv) = d_inv {
-                    let h = iv * r_i;
+                    banderwagon::fr_to_le_bytes_batch(&pts[..k], &mut pb[..k]);
+                    for j in 0..k {
+                        let w = |o| u64::from_le_bytes(pb[j][o..o + 8].try_into().unwrap());
+                        let (lo, hi) = (w(0) as usize, w(8) | w(16) | w(24));
+                        d[j] = if hi == 0 && lo < n.min(u16::MAX as usize) {
+                            lo as u16
+                        } else {
+                            u16::MAX
+                        };
+                    }
+                }
+            };
+            if queries.len() >= 1024 {
+                let cs = thread_chunk_size!(queries.len());
+                chunks!(queries, cs)
+                    .zip(chunks_mut!(idx, cs))
+                    .for_each(|(qc, d)| classify(qc, d));
+            } else {
+                classify(queries, &mut idx);
+            }
+            idx
+        };
+        let mut do_ch = || {
+            self.verify_challenges(
+                tr,
+                queries,
+                |q| q.commitment,
+                |c| c.to_bytes(),
+                |sub, out| {
+                    let mut pts = [Fr::zero(); SERIAL_BUFFER_QUERIES];
+                    for (i, q) in sub.iter().enumerate() {
+                        pts[i] = q.point;
+                    }
+                    banderwagon::fr_to_le_bytes_batch(&pts[..sub.len()], out);
+                },
+                |q| q.result,
+            )
+        };
+        let ((r, t), pt_idx) = if queries.len() >= PAR_TRANSCRIPT_QUERIES {
+            join!(do_ch, classify_pts)
+        } else {
+            (do_ch(), classify_pts())
+        };
+        let (inv, b) = domain_inverses(precomp, n, t);
+        let eval_chunk = |qc: &[VerifierQuery], ic: &[u16], mut r_i: Fr| {
+            let (mut g2, mut cs, mut sc, mut ood) =
+                (Fr::zero(), Vec::new(), Vec::new(), Vec::new());
+            for (i, (q, &pi)) in qc.iter().zip(ic).enumerate() {
+                if pi != u16::MAX {
+                    let h = inv[pi as usize] * r_i;
                     g2 += h * q.result;
                     push_run(&mut cs, &mut sc, q.commitment, h);
+                } else {
+                    ood.push((i, t - q.point, r_i));
                 }
                 r_i *= r;
             }
@@ -418,12 +468,13 @@ impl MultiPointProof {
             (g2, cs, sc)
         };
         let (g2_t, comms, scalars) = if queries.len() < 1024 {
-            eval_chunk(queries, Fr::one())
+            eval_chunk(queries, &pt_idx, Fr::one())
         } else {
             let csz = thread_chunk_size!(queries.len());
             let parts: Vec<_> = chunks!(queries, csz)
+                .zip(chunks!(pt_idx, csz))
                 .enumerate()
-                .map(|(ci, qc)| eval_chunk(qc, r.pow([(ci * csz) as u64])))
+                .map(|(ci, (qc, ic))| eval_chunk(qc, ic, r.pow([(ci * csz) as u64])))
                 .collect();
             let (mut g2, mut ac, mut asc) = (Fr::zero(), Vec::new(), Vec::new());
             for (pg, pc, ps) in parts {
@@ -444,7 +495,6 @@ impl MultiPointProof {
             g2_t,
         )
     }
-
     pub fn check_indexed(
         &self,
         crs: &CRS,
@@ -453,9 +503,8 @@ impl MultiPointProof {
         queries: &[IndexedQuery],
         tr: &mut Transcript,
     ) -> bool {
-        self.check_indexed_inner(crs, None, precomp, commitments, queries, tr)
+        self.check_indexed_inner(crs, None, precomp, commitments, None, queries, tr)
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn check_indexed_with_committer(
         &self,
@@ -466,9 +515,31 @@ impl MultiPointProof {
         queries: &[IndexedQuery],
         tr: &mut Transcript,
     ) -> bool {
-        self.check_indexed_inner(crs, Some(committer), precomp, commitments, queries, tr)
+        self.check_indexed_inner(
+            crs,
+            Some(committer),
+            precomp,
+            commitments,
+            None,
+            queries,
+            tr,
+        )
     }
-
+    /// Like [`Self::check_indexed_with_committer`], reusing caller-serialized commitment bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_indexed_with_committer_and_bytes(
+        &self,
+        crs: &CRS,
+        committer: &Committer,
+        precomp: &PrecomputedWeights,
+        commitments: &[AffineElement],
+        commitment_bytes: &[[u8; 32]],
+        queries: &[IndexedQuery],
+        tr: &mut Transcript,
+    ) -> bool {
+        let cb = Some(commitment_bytes);
+        self.check_indexed_inner(crs, Some(committer), precomp, commitments, cb, queries, tr)
+    }
     #[allow(clippy::too_many_arguments)]
     fn check_indexed_inner(
         &self,
@@ -476,6 +547,7 @@ impl MultiPointProof {
         committer: Option<&Committer>,
         precomp: &PrecomputedWeights,
         commitments: &[AffineElement],
+        precomputed_bytes: Option<&[[u8; 32]]>,
         queries: &[IndexedQuery],
         tr: &mut Transcript,
     ) -> bool {
@@ -486,10 +558,14 @@ impl MultiPointProof {
         {
             return false;
         }
-        let cb: Vec<_> = if commitments.len() >= 64 {
-            AffineElement::batch_to_bytes(commitments)
-        } else {
-            Vec::new()
+        let owned_cb: Vec<_>;
+        let cb: &[[u8; 32]] = match precomputed_bytes {
+            Some(b) if b.len() == commitments.len() => b,
+            _ if commitments.len() >= 64 => {
+                owned_cb = AffineElement::batch_to_bytes(commitments);
+                &owned_cb
+            }
+            _ => &[],
         };
         let (r, t) = self.verify_challenges(
             tr,
@@ -502,19 +578,21 @@ impl MultiPointProof {
                     cb[i as usize]
                 }
             },
-            |q| domain_point_bytes(q.point),
-            |q| &q.result,
+            |sub, out| {
+                for (q, d) in sub.iter().zip(out) {
+                    *d = domain_point_bytes(q.point);
+                }
+            },
+            |q| q.result,
         );
-
         let (inv, b) = domain_inverses(precomp, n, t);
         let mut cs = vec![Fr::zero(); commitments.len()];
         let g2_t = if queries.len() < 1024 {
             let (mut g2, mut r_i) = (Fr::zero(), Fr::one());
             for q in queries {
                 let h = inv[q.point as usize] * r_i;
-                g2 += h * q.result;
-                cs[q.commitment as usize] += h;
-                r_i *= r;
+                (g2, cs[q.commitment as usize], r_i) =
+                    (g2 + h * q.result, cs[q.commitment as usize] + h, r_i * r);
             }
             g2
         } else {
@@ -542,21 +620,12 @@ impl MultiPointProof {
             let mut g2 = Fr::zero();
             for (pg, runs) in parts {
                 g2 += pg;
-                for (c, s) in runs {
-                    cs[c as usize] += s;
-                }
+                runs.into_iter().for_each(|(c, s)| cs[c as usize] += s);
             }
             g2
         };
-        self.finish_check(
-            crs,
-            committer,
-            tr,
-            multi_scalar_mul_affine(commitments, &cs),
-            b,
-            t,
-            g2_t,
-        )
+        let agg = multi_scalar_mul_affine(commitments, &cs);
+        self.finish_check(crs, committer, tr, agg, b, t, g2_t)
     }
 }
 
@@ -565,7 +634,6 @@ mod tests {
     use super::*;
     use crate::math_utils::inner_product;
     use ark_std::{test_rng, UniformRand};
-
     #[test]
     fn consistency_vectors_and_serde_validation() {
         let (n, crs, pre) = (
@@ -580,10 +648,8 @@ mod tests {
             hex::encode(comm_a.to_bytes()),
             "1b9dff8f5ebbac250d291dfe90e36283a227c64b113c37f1bfb9e7a743cdb128"
         );
-
-        let z = Fr::from(2101_u128);
+        let (z, mut pt) = (Fr::from(2101_u128), Transcript::new(b"test"));
         let b = LagrangeBasis::evaluate_lagrange_coefficients(&pre, n, z);
-        let mut pt = Transcript::new(b"test");
         let ipa = crate::ipa::create(&mut pt, crs.clone(), poly.clone(), comm_a, b.clone(), z);
         let (pc, y) = (pt.challenge_scalar(b"state"), inner_product(&poly, &b));
         assert_eq!(
@@ -602,7 +668,6 @@ mod tests {
         let ipa_b = ipa.to_bytes().unwrap();
         assert_eq!(IPAProof::from_bytes(&ipa_b, n).unwrap(), ipa);
         assert_eq!(hex::encode(&ipa_b), "2827a99a1c4af64086fc4e0abdb723b4ab2884b95313dcacd9f3d9f145da769666734f5bd65bf868a15cd436df1cc545156e825ae96342bc815c40f2a65c661d51793eb547a4e7d2539ca28a0b404bb8c7d7be4b4f266db0e917ef4535f2432c3a4eeff260fe989738f5d5fd92f32ba57cdf1ccfce348989f63b527605ac03c355ad804584867bb3acc583a3de86f19cec757ab64f64260d0094bc0661b969bf46db6f9f262a65cc416aa3cb6e71f39fcb0743b6e26c60a6a50b285ae296620159c9ebb7136e72708a37323e88d3e41e0950f91402665d0464fae7ffb8de0bbf6b83e8b5ea4e8b5256b96664d6efd627ce66e64db4928514a592992c6b682aac564665b67e62b9af40d6b5794295345417f2c0394e16342135823bae31685596155a2c8bfb7b27c5aa6c460fe712a6b0610b5fa887dca0894bf13456129ff5a9019ad363a6a9c5a7459d44d974c14837104ce17619ecb2679a05ab811608ad9729a4344a698d3baf40d9a4bdac8e23a06f5009219c3f88b1331bb107e9313afe1e0219e32ccdd31a48d4c023f8ee6b6e42a71756136abbb01af78a0c6881f0da4a4a1b34e9955f4c3e8eb8822f693d74052f830243804f5e3e6e576a8ed47ceb0524f2fac4e6067021d7042880852d2094c31d5202b7ea7b2bcf2c32f1069f0f462057f909ddd6e251377a067f5bde437bae7faa183777cd253aa6f32392c70b012552b98261341d4ba6d2e58bd7c7ef4c2374df4d01b55fa6f1b12bbc689c00");
-
         let poly_b = LagrangeBasis::new(
             (0..n)
                 .rev()
@@ -615,8 +680,9 @@ mod tests {
             point: 0,
             result: Fr::one(),
         };
+        let cb = crs.commit_lagrange_poly(&poly_b);
         let qb = ProverQuery {
-            commitment: crs.commit_lagrange_poly(&poly_b),
+            commitment: cb,
             poly: poly_b.into(),
             point: 0,
             result: Fr::from(32_u128),
@@ -646,7 +712,7 @@ mod tests {
             MultiPointProof::from_bytes(&bad, n).is_err()
         }));
         let longer = [b_mp.as_slice(), &b_mp[..32]].concat();
-        assert!([
+        let bad_lens = [
             0,
             1,
             31,
@@ -654,16 +720,16 @@ mod tests {
             b_mp.len() - 32,
             b_mp.len() - 1,
             b_mp.len() + 1,
-            b_mp.len() + 32
-        ]
-        .into_iter()
-        .all(|w| MultiPointProof::from_bytes(&longer[..w], n).is_err()));
+            b_mp.len() + 32,
+        ];
+        assert!(bad_lens
+            .into_iter()
+            .all(|w| MultiPointProof::from_bytes(&longer[..w], n).is_err()));
         assert!(
             IPAProof::from_bytes(&b_mp, n).is_err()
                 && IPAProof::from_bytes(&b_mp[33..], n).is_err()
         );
     }
-
     #[test]
     fn committer_indexed_and_transcript_consistency() {
         let (mut rng, crs, pre) = (
@@ -686,7 +752,6 @@ mod tests {
             .collect();
         let mut inter = grouped.clone();
         inter.sort_by_key(|&(i, pt)| (pt, i));
-
         for pairs in [grouped, inter] {
             let pqs: Vec<_> = pairs
                 .iter()
@@ -706,20 +771,11 @@ mod tests {
                 })
                 .collect();
             let vqs: Vec<VerifierQuery> = pqs.iter().cloned().map(Into::into).collect();
-            let p1 = MultiPoint::open(crs.clone(), &pre, &mut Transcript::new(b"st"), pqs.clone());
-            let p2 = MultiPoint::open_with_committer(
-                &crs,
-                &committer,
-                &pre,
-                &mut Transcript::new(b"st"),
-                pqs,
-            );
+            let tr = || Transcript::new(b"st");
+            let p1 = MultiPoint::open(crs.clone(), &pre, &mut tr(), pqs.clone());
+            let p2 = MultiPoint::open_with_committer(&crs, &committer, &pre, &mut tr(), pqs);
             assert_eq!(p1.to_bytes().unwrap(), p2.to_bytes().unwrap());
-            let (mut t1, mut t2, mut t3) = (
-                Transcript::new(b"st"),
-                Transcript::new(b"st"),
-                Transcript::new(b"st"),
-            );
+            let (mut t1, mut t2, mut t3) = (tr(), tr(), tr());
             assert!(
                 p2.check(&crs, &pre, &vqs, &mut t1)
                     && p2.check_indexed(&crs, &pre, &affine, &idx, &mut t2)
@@ -739,10 +795,9 @@ mod tests {
             for mutate in mutates {
                 let mut bad = idx.clone();
                 mutate(&mut bad[0]);
-                assert!(!p2.check_indexed(&crs, &pre, &affine, &bad, &mut Transcript::new(b"st")));
+                assert!(!p2.check_indexed(&crs, &pre, &affine, &bad, &mut tr()));
             }
         }
-
         let big_c: Vec<_> = (0..97)
             .map(|_| Element::prime_subgroup_generator() * Fr::rand(&mut rng))
             .collect();
@@ -769,8 +824,12 @@ mod tests {
                 s,
                 |q| q.commitment,
                 |c| c.to_bytes(),
-                |q| fr_bytes(&q.point),
-                |q| &q.result,
+                |sub, out| {
+                    sub.iter()
+                        .zip(out)
+                        .for_each(|(q, d)| *d = fr_bytes(&q.point));
+                },
+                |q| q.result,
             );
             t.pending_digest()
         };
@@ -796,8 +855,12 @@ mod tests {
                 &big_i[..n],
                 |q| q.commitment,
                 |i| big_a[i as usize].to_bytes(),
-                |q| domain_point_bytes(q.point),
-                |q| &q.result,
+                |sub, out| {
+                    sub.iter()
+                        .zip(out)
+                        .for_each(|(q, d)| *d = domain_point_bytes(q.point));
+                },
+                |q| q.result,
             );
             assert_eq!(t1.pending_digest(), rec_v(&big_v[..n]), "{n}");
         }

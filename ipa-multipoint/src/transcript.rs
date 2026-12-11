@@ -1,17 +1,14 @@
 use banderwagon::{trait_defs::*, Element, Fr};
 use sha2::{Digest, Sha256};
-
 pub trait TranscriptProtocol {
     fn challenge_scalar(&mut self, label: &'static [u8]) -> Fr;
     fn append_point(&mut self, label: &'static [u8], point: &Element);
     fn append_scalar(&mut self, label: &'static [u8], point: &Fr);
     fn domain_sep(&mut self, label: &'static [u8]);
 }
-
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 mod shani {
     use core::arch::x86_64::*;
-
     const H0: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
@@ -28,11 +25,9 @@ mod shani {
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
         0xc67178f2,
     ];
-
     pub(super) fn available() -> bool {
         std::is_x86_feature_detected!("sha") && std::is_x86_feature_detected!("sse4.1")
     }
-
     #[derive(Clone)]
     pub(super) struct ShaNi {
         h: [u32; 8],
@@ -40,7 +35,6 @@ mod shani {
         len: usize,
         total: u64,
     }
-
     impl ShaNi {
         pub(super) fn new() -> Self {
             Self {
@@ -50,7 +44,6 @@ mod shani {
                 total: 0,
             }
         }
-
         pub(super) fn update(&mut self, mut data: &[u8]) {
             self.total = self.total.wrapping_add(data.len() as u64);
             if self.len > 0 {
@@ -75,10 +68,8 @@ mod shani {
                 self.len = rem.len();
             }
         }
-
         pub(super) fn finalize(&self) -> [u8; 32] {
-            let mut tmp = self.clone();
-            let bits = tmp.total.wrapping_mul(8);
+            let (mut tmp, bits) = (self.clone(), self.total.wrapping_mul(8));
             tmp.buf[tmp.len] = 0x80;
             tmp.len += 1;
             if tmp.len > 56 {
@@ -94,19 +85,17 @@ mod shani {
             // SAFETY: `ShaNi` is only constructed when `available()` is true.
             unsafe { compress(&mut tmp.h, &blk) };
             let mut out = [0u8; 32];
-            for (dst, &w) in out.chunks_exact_mut(4).zip(&tmp.h) {
-                dst.copy_from_slice(&w.to_be_bytes());
-            }
+            out.chunks_exact_mut(4)
+                .zip(&tmp.h)
+                .for_each(|(d, &w)| d.copy_from_slice(&w.to_be_bytes()));
             out
         }
-
         pub(super) fn finalize_reset(&mut self) -> [u8; 32] {
             let out = self.finalize();
             *self = Self::new();
             out
         }
     }
-
     #[target_feature(enable = "sha,ssse3,sse4.1")]
     unsafe fn compress(h: &mut [u32; 8], data: &[u8]) {
         let shuf = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
@@ -176,18 +165,15 @@ mod shani {
         *h = [t0[3], t0[2], t1[3], t1[2], t0[1], t0[0], t1[1], t1[0]];
     }
 }
-
 enum Hasher {
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     Ni(shani::ShaNi),
     Sw(Sha256),
 }
-
 /// Streaming SHA-256 Fiat-Shamir transcript (hardware SHA-NI when available).
 pub struct Transcript {
     hasher: Hasher,
 }
-
 impl Transcript {
     pub fn new(label: &'static [u8]) -> Transcript {
         let mut tr = Transcript {
@@ -205,12 +191,10 @@ impl Transcript {
         tr.append_raw(label);
         tr
     }
-
     pub fn append_u64(&mut self, label: &'static [u8], number: u64) {
         self.append_raw(label);
         self.append_raw(&number.to_be_bytes());
     }
-
     pub fn append_raw(&mut self, message: &[u8]) {
         match &mut self.hasher {
             #[cfg(all(feature = "std", target_arch = "x86_64"))]
@@ -228,7 +212,6 @@ impl Transcript {
         }
     }
 }
-
 impl TranscriptProtocol for Transcript {
     fn challenge_scalar(&mut self, label: &'static [u8]) -> Fr {
         self.domain_sep(label);
@@ -241,19 +224,16 @@ impl TranscriptProtocol for Transcript {
         self.append_scalar(label, &scalar);
         scalar
     }
-
     fn append_point(&mut self, label: &'static [u8], point: &Element) {
         self.append_raw(label);
         self.append_raw(&point.to_bytes());
     }
-
     fn append_scalar(&mut self, label: &'static [u8], scalar: &Fr) {
         let mut bytes = [0u8; 32];
         scalar.serialize_compressed(&mut bytes[..]).unwrap();
         self.append_raw(label);
         self.append_raw(&bytes);
     }
-
     fn domain_sep(&mut self, label: &'static [u8]) {
         self.append_raw(label);
     }
@@ -262,13 +242,11 @@ impl TranscriptProtocol for Transcript {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn hex_fr(s: &Fr) -> std::string::String {
         let mut b = [0u8; 32];
         s.serialize_compressed(&mut b[..]).unwrap();
         hex::encode(b)
     }
-
     #[test]
     fn test_vectors() {
         let mut tr = Transcript::new(b"simple_protocol");

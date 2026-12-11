@@ -1,9 +1,7 @@
 #![cfg(feature = "std")]
-
 use banderwagon::{platform, salt_committer::Committer, Fr};
 use ipa_multipoint::crs::CRS;
 use std::time::Instant;
-
 fn main() {
     println!("Benchmarking Pedersen hashing...");
     const N: usize = 5000;

@@ -3,42 +3,29 @@ use salt::{
     EphemeralSaltState, MemStore, PlainStateProvider, SaltWitness, StateRoot, StateUpdates, Witness,
 };
 use std::collections::BTreeMap;
-
 type PlainBatch = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
-
 fn batch(entries: &[(&[u8], Option<&[u8]>)]) -> PlainBatch {
     entries
         .iter()
-        .map(|(key, value)| ((*key).to_vec(), value.map(Vec::from)))
+        .map(|(k, v)| (k.to_vec(), v.map(Vec::from)))
         .collect()
 }
-
-fn compute_state_updates(store: &MemStore, batch: &PlainBatch) -> StateUpdates {
+fn state_upd(store: &MemStore, b: &PlainBatch) -> StateUpdates {
     EphemeralSaltState::new(store)
         .cache_read()
-        .update_fin(batch.iter())
-        .expect("compute state updates")
+        .update_fin(b.iter())
+        .unwrap()
 }
-
-fn compute_trie_update_root(
-    store: &MemStore,
-    updates: &StateUpdates,
-) -> ([u8; 32], salt::TrieUpdates) {
-    let mut trie = StateRoot::new(store);
-    trie.update_fin(updates).expect("compute trie updates")
-}
-
-fn apply_full_update(store: &MemStore, updates: StateUpdates) -> [u8; 32] {
-    store.update_state(updates.clone());
-    let (root, trie_updates) = compute_trie_update_root(store, &updates);
-    store.update_trie(trie_updates);
+fn apply_full(store: &MemStore, u: StateUpdates) -> [u8; 32] {
+    store.update_state(u.clone());
+    let (root, tu) = StateRoot::new(store).update_fin(&u).unwrap();
+    store.update_trie(tu);
     root
 }
-
 #[test]
 fn witness_replay_matches_full_store_and_survives_codec_round_trip() {
     let store = MemStore::new();
-    let initial_batch = batch(&[
+    let init = batch(&[
         (b"account:alice", Some(b"balance:100")),
         (b"account:bob", Some(b"balance:50")),
         (b"storage:alice:slot:0", Some(b"0x01")),
@@ -48,76 +35,52 @@ fn witness_replay_matches_full_store_and_survives_codec_round_trip() {
             Some(b"0xbeef"),
         ),
     ]);
-    let initial_updates = compute_state_updates(&store, &initial_batch);
-    let initial_root = apply_full_update(&store, initial_updates);
-
-    let block_updates = batch(&[
+    let init_root = apply_full(&store, state_upd(&store, &init));
+    let blk = batch(&[
         (b"account:alice", Some(b"balance:125")),
         (b"storage:alice:slot:1", None),
         (b"storage:alice:slot:2", Some(b"0x03")),
         (b"new:contract:codehash", Some(b"0xc0de")),
     ]);
-    let lookups = vec![
-        b"account:alice".to_vec(),
-        b"account:bob".to_vec(),
-        b"missing:read:key".to_vec(),
-    ];
-
-    let witness = Witness::create([], &lookups, &block_updates, &store).expect("create witness");
-    assert_eq!(witness.state_root().unwrap(), initial_root);
-    witness.verify().expect("verify witness");
-
-    let witness_bytes =
-        bincode::serde::encode_to_vec(&witness.salt_witness, legacy()).expect("encode witness");
-    let (salt_witness, consumed): (SaltWitness, usize) =
-        bincode::serde::decode_from_slice(&witness_bytes, legacy()).expect("decode witness");
-    assert_eq!(consumed, witness_bytes.len());
-    let witness = Witness::from(salt_witness);
-    assert_eq!(witness.state_root().unwrap(), initial_root);
-    witness.verify().expect("verify round-tripped witness");
-
-    let full_updates = compute_state_updates(&store, &block_updates);
-    let witness_updates = EphemeralSaltState::new(&witness)
+    let lookups = [&b"account:alice"[..], b"account:bob", b"missing:read:key"].map(|k| k.to_vec());
+    let wit = Witness::create([], &lookups, &blk, &store).unwrap();
+    assert_eq!(wit.state_root().unwrap(), init_root);
+    wit.verify().unwrap();
+    let raw = bincode::serde::encode_to_vec(&wit.salt_witness, legacy()).unwrap();
+    let (sw, n): (SaltWitness, usize) = bincode::serde::decode_from_slice(&raw, legacy()).unwrap();
+    assert_eq!(n, raw.len());
+    let wit = Witness::from(sw);
+    assert_eq!(wit.state_root().unwrap(), init_root);
+    wit.verify().unwrap();
+    let fu = state_upd(&store, &blk);
+    let wu = EphemeralSaltState::new(&wit)
         .cache_read()
-        .update_fin(block_updates.iter())
-        .expect("replay updates from witness");
-    assert_eq!(witness_updates, full_updates);
-
-    let full_next_store = store.clone();
-    full_next_store.update_state(full_updates.clone());
-    let (full_next_root, mut full_trie_updates) =
-        compute_trie_update_root(&full_next_store, &full_updates);
-
-    let mut witness_trie = StateRoot::new(&witness);
-    let (witness_next_root, mut witness_trie_updates) = witness_trie
-        .update_fin(&witness_updates)
-        .expect("compute trie updates from witness");
-    assert_eq!(witness_next_root, full_next_root);
-
-    full_trie_updates.sort_unstable_by_key(|(node_id, _)| *node_id);
-    witness_trie_updates.sort_unstable_by_key(|(node_id, _)| *node_id);
-    assert_eq!(witness_trie_updates, full_trie_updates);
-
-    full_next_store.update_trie(full_trie_updates);
-    let provider = PlainStateProvider::new(&full_next_store);
+        .update_fin(blk.iter())
+        .unwrap();
+    assert_eq!(wu, fu);
+    let next = store.clone();
+    next.update_state(fu.clone());
+    let (fr, mut ftu) = StateRoot::new(&next).update_fin(&fu).unwrap();
+    let (wr, mut wtu) = StateRoot::new(&wit).update_fin(&wu).unwrap();
+    ftu.sort_unstable_by_key(|(id, _)| *id);
+    wtu.sort_unstable_by_key(|(id, _)| *id);
+    assert_eq!((wr, &wtu), (fr, &ftu));
+    next.update_trie(ftu);
+    let p = PlainStateProvider::new(&next);
     assert_eq!(
-        provider.plain_value(b"account:alice", None).unwrap(),
+        p.plain_value(b"account:alice", None).unwrap(),
         Some(b"balance:125".to_vec())
     );
+    assert_eq!(p.plain_value(b"storage:alice:slot:1", None).unwrap(), None);
     assert_eq!(
-        provider.plain_value(b"storage:alice:slot:1", None).unwrap(),
-        None
-    );
-    assert_eq!(
-        provider.plain_value(b"storage:alice:slot:2", None).unwrap(),
+        p.plain_value(b"storage:alice:slot:2", None).unwrap(),
         Some(b"0x03".to_vec())
     );
 }
-
 #[test]
 fn inverse_updates_round_trip_back_to_the_empty_state() {
     let store = MemStore::new();
-    let updates = compute_state_updates(
+    let u = state_upd(
         &store,
         &batch(&[
             (b"rollback:key:0", Some(b"value:0")),
@@ -125,21 +88,12 @@ fn inverse_updates_round_trip_back_to_the_empty_state() {
             (b"rollback:key:2", Some(b"value:2")),
         ]),
     );
-
-    let populated_root = apply_full_update(&store, updates.clone());
-    assert_ne!(
-        populated_root,
-        StateRoot::rebuild(&MemStore::new()).unwrap().0,
-        "fixture must change the empty root"
-    );
-
-    store.update_state(updates.inverse());
-    let (rolled_back_root, _) = StateRoot::rebuild(&store).unwrap();
     let empty_root = StateRoot::rebuild(&MemStore::new()).unwrap().0;
-    assert_eq!(rolled_back_root, empty_root);
-
-    let provider = PlainStateProvider::new(&store);
-    assert_eq!(provider.plain_value(b"rollback:key:0", None).unwrap(), None);
-    assert_eq!(provider.plain_value(b"rollback:key:1", None).unwrap(), None);
-    assert_eq!(provider.plain_value(b"rollback:key:2", None).unwrap(), None);
+    assert_ne!(apply_full(&store, u.clone()), empty_root);
+    store.update_state(u.inverse());
+    assert_eq!(StateRoot::rebuild(&store).unwrap().0, empty_root);
+    let p = PlainStateProvider::new(&store);
+    for k in [b"rollback:key:0", b"rollback:key:1", b"rollback:key:2"] {
+        assert_eq!(p.plain_value(k, None).unwrap(), None);
+    }
 }

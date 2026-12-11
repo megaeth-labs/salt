@@ -3,7 +3,6 @@ use crate::{default_crs, lagrange_basis::LagrangeBasis};
 use banderwagon::{salt_committer::Committer, try_reduce_to_element, Element, SerializationError};
 use std::{string::String, vec::Vec};
 use thiserror::Error;
-
 #[derive(Error, Debug)]
 pub enum CrsError {
     #[error("Empty input: CRS requires at least one point")]
@@ -15,7 +14,6 @@ pub enum CrsError {
     #[error("Point deserialization failed: {0}")]
     Deserialization(SerializationError),
 }
-
 impl From<hex::FromHexError> for CrsError {
     fn from(e: hex::FromHexError) -> Self {
         Self::HexDecode(e)
@@ -26,7 +24,6 @@ impl From<SerializationError> for CrsError {
         Self::Deserialization(e)
     }
 }
-
 #[allow(non_snake_case)]
 #[derive(Debug, Clone)]
 pub struct CRS {
@@ -34,7 +31,6 @@ pub struct CRS {
     pub G: Vec<Element>,
     pub Q: Element,
 }
-
 impl Default for CRS {
     fn default() -> Self {
         let raw = hex::decode(default_crs::DEFAULT_CRS_HEX).expect("default CRS hex");
@@ -43,7 +39,6 @@ impl Default for CRS {
         CRS::from_bytes(chunks).expect("default CRS should be valid")
     }
 }
-
 impl CRS {
     #[allow(non_snake_case)]
     pub fn new(n: usize, seed: &'static [u8]) -> CRS {
@@ -53,11 +48,9 @@ impl CRS {
         let Q = pts.pop().unwrap();
         CRS { n, G: pts, Q }
     }
-
     pub fn max_number_of_elements(&self) -> usize {
         self.n
     }
-
     #[allow(non_snake_case)]
     pub fn from_bytes(bytes: &[[u8; 32]]) -> Result<CRS, CrsError> {
         if bytes.is_empty() {
@@ -71,7 +64,6 @@ impl CRS {
             Q,
         })
     }
-
     pub fn from_hex(hex_encoded_crs: &[&str]) -> Result<CRS, CrsError> {
         let bytes: Vec<[u8; 32]> = hex_encoded_crs
             .iter()
@@ -83,7 +75,6 @@ impl CRS {
             .collect::<Result<_, _>>()?;
         CRS::from_bytes(&bytes)
     }
-
     pub fn to_bytes(&self) -> Vec<[u8; 32]> {
         self.G
             .iter()
@@ -91,15 +82,12 @@ impl CRS {
             .map(Element::to_bytes)
             .collect()
     }
-
     pub fn to_hex(&self) -> Vec<String> {
         self.to_bytes().into_iter().map(hex::encode).collect()
     }
-
     pub fn commit_lagrange_poly(&self, polynomial: &LagrangeBasis) -> Element {
         polynomial.commit(&self.G)
     }
-
     /// Fixed-base tables over `[G[0..n], Q]` for accelerated proving and verification.
     pub fn committer(&self, window_size: usize) -> Committer {
         let bases: Vec<Element> = self
@@ -111,14 +99,12 @@ impl CRS {
         Committer::new(&bases, window_size)
     }
 }
-
 impl core::ops::Index<usize> for CRS {
     type Output = Element;
     fn index(&self, index: usize) -> &Self::Output {
         &self.G[index]
     }
 }
-
 fn generate_random_elements(n: usize, seed: &'static [u8]) -> Vec<Element> {
     use sha2::{Digest, Sha256};
     (0u64..)
@@ -135,7 +121,6 @@ fn generate_random_elements(n: usize, seed: &'static [u8]) -> Vec<Element> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn crs_consistency_and_roundtrip() {
         use sha2::{Digest, Sha256};

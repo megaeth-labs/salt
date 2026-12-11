@@ -1,15 +1,12 @@
 //! End-to-end fuzz testing for SALT blockchain state management.
 #![cfg(feature = "std")]
-
 use serde::{Deserialize, Serialize};
-
 /// State modification referencing a key in the pre-generated KV pool.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Operation {
     Insert(u16, u8),
     Delete(u16),
 }
-
 /// Simulated block with incremental mini-block mutations and read lookups.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Block {
@@ -29,59 +26,52 @@ mod tests {
     };
     use rand::{rngs::StdRng, Rng, SeedableRng};
     use std::collections::BTreeMap;
-
     fn env<T: std::str::FromStr>(key: &str, default: T) -> T {
         std::env::var(key)
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(default)
     }
-
     fn e2e_test(blocks: &[Block]) {
         let pool: Vec<_> = (0..env("RANDOM_KV_POOL_SIZE", 4096))
-            .map(|i| (format!("key_{i:05x}").into_bytes(), vec![i as u8]))
+            .map(|i| format!("key_{i:05x}").into_bytes())
             .collect();
         let (db, mut ref_state) = (MemStore::new(), BTreeMap::new());
         let mut pre_root = StateRoot::rebuild(&db).unwrap().0;
-
         for block in blocks {
             let (mut state, mut trie, mut su) = (
                 EphemeralSaltState::new(&db),
                 StateRoot::new(&db),
                 StateUpdates::default(),
             );
-            let lookup_res: Vec<_> = block
-                .lookups
-                .iter()
-                .map(|&idx| {
-                    let key = &pool[idx as usize % pool.len()].0;
-                    let got = state.plain_value(key).unwrap();
-                    assert_eq!(got, ref_state.get(key).cloned());
-                    (key.clone(), got)
-                })
-                .collect();
+            let mut lookup_res = Vec::with_capacity(block.lookups.len());
+            for &idx in &block.lookups {
+                let key = &pool[idx as usize % pool.len()];
+                let got = state.plain_value(key).unwrap();
+                assert_eq!(got, ref_state.get(key).cloned());
+                lookup_res.push((key.clone(), got));
+            }
             let lookups: Vec<_> = lookup_res.iter().map(|(k, _)| k.clone()).collect();
             let mut all_mods = BTreeMap::new();
             for mini in &block.mini_blocks {
-                let kvs: Vec<_> = mini
-                    .iter()
-                    .map(|op| match *op {
+                let mut kvs = Vec::with_capacity(mini.len());
+                for op in mini {
+                    let (k, v) = match *op {
                         Operation::Insert(i, v) => {
-                            (pool[i as usize % pool.len()].0.clone(), Some(vec![v]))
+                            (pool[i as usize % pool.len()].clone(), Some(vec![v]))
                         }
-                        Operation::Delete(i) => (pool[i as usize % pool.len()].0.clone(), None),
-                    })
-                    .collect();
-                for (k, v) in &kvs {
+                        Operation::Delete(i) => (pool[i as usize % pool.len()].clone(), None),
+                    };
                     all_mods.insert(k.clone(), v.clone());
-                    match v {
+                    match &v {
                         Some(val) => {
                             ref_state.insert(k.clone(), val.clone());
                         }
                         None => {
-                            ref_state.remove(k);
+                            ref_state.remove(&k);
                         }
                     }
+                    kvs.push((k, v));
                 }
                 let mu = state.update(kvs.iter().map(|(k, v)| (k, v))).unwrap();
                 trie.update(&mu).unwrap();
@@ -91,11 +81,9 @@ mod tests {
             trie.update(&cu).unwrap();
             let (post_root, tu) = trie.finalize().unwrap();
             su.merge(cu);
-
             let wit = Witness::create([], &lookups, &all_mods, &db).unwrap();
             db.update_state(su);
             db.update_trie(tu);
-
             let wit =
                 Witness::from(dec_legacy::<SaltWitness>(&enc_legacy(&wit.salt_witness)).unwrap());
             wit.verify().unwrap();
@@ -125,7 +113,6 @@ mod tests {
             SaltKey::bucket_range(NUM_META_BUCKETS as BucketId, (NUM_BUCKETS - 1) as BucketId);
         assert_eq!(db.entries(range).unwrap().len(), ref_state.len());
     }
-
     #[test]
     #[ignore]
     fn test_e2e_random_stress() {
@@ -138,47 +125,30 @@ mod tests {
         );
         for iter in 0..iters {
             let mut rng = StdRng::seed_from_u64(iter as u64);
+            let mk_op = |r: &mut StdRng| {
+                if r.random_bool(0.7) {
+                    Operation::Insert(r.random(), r.random())
+                } else {
+                    Operation::Delete(r.random())
+                }
+            };
             let blocks: Vec<_> = (0..nb)
                 .map(|_| Block {
                     mini_blocks: (0..nm)
-                        .map(|_| {
-                            (0..no)
-                                .map(|_| {
-                                    if rng.random_bool(0.7) {
-                                        Operation::Insert(rng.random(), rng.random())
-                                    } else {
-                                        Operation::Delete(rng.random())
-                                    }
-                                })
-                                .collect()
-                        })
+                        .map(|_| (0..no).map(|_| mk_op(&mut rng)).collect())
                         .collect(),
                     lookups: (0..nl).map(|_| rng.random()).collect(),
                 })
                 .collect();
-            if let Err(err) =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| e2e_test(&blocks)))
-            {
-                let ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs();
-                let file = format!("random_stress_failure_{ts}.json");
-                if let Ok(json) = serde_json::to_string_pretty(&blocks) {
-                    let _ = std::fs::write(&file, json);
-                    eprintln!("Failed at iteration {iter}; saved to {file}");
-                }
-                std::panic::resume_unwind(err);
-            }
+            e2e_test(&blocks);
         }
     }
-
     #[test]
     #[ignore]
     fn replay_test_failure() {
-        let file = std::env::var("TEST_FAILURE").expect("TEST_FAILURE must be set");
-        let blocks: Vec<Block> =
-            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-        e2e_test(&blocks);
+        let path = std::env::var("TEST_FAILURE").expect("TEST_FAILURE must be set");
+        e2e_test(
+            &serde_json::from_str::<Vec<Block>>(&std::fs::read_to_string(path).unwrap()).unwrap(),
+        );
     }
 }

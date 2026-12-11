@@ -13,24 +13,19 @@ use core::{
     ops::{Range, RangeInclusive},
 };
 use std::vec::Vec;
-
 /// Read-only access to SALT state storage (see [`MemStore`](crate::MemStore)).
 #[auto_impl::auto_impl(&, Arc)]
 pub trait StateReader: Debug + Send + Sync {
     type Error: Debug + Send + Sync + Error + 'static;
-
     /// Returns the stored value at `key`, or `None` if absent.
     fn value(&self, key: SaltKey) -> Result<Option<SaltValue>, Self::Error>;
-
     /// Returns all non-empty entries in `range`, ordered by key.
     fn entries(
         &self,
         range: RangeInclusive<SaltKey>,
     ) -> Result<Vec<(SaltKey, SaltValue)>, Self::Error>;
-
     /// Returns metadata for data bucket `bucket_id` (defaulting if unset).
     fn metadata(&self, bucket_id: BucketId) -> Result<BucketMeta, Self::Error>;
-
     /// Returns occupied slot count for data bucket `bucket_id` (0 for meta/invalid buckets).
     fn bucket_used_slots(&self, bucket_id: BucketId) -> Result<u64, Self::Error> {
         if !is_valid_data_bucket(bucket_id) {
@@ -41,10 +36,8 @@ pub trait StateReader: Debug + Send + Sync {
         )?;
         Ok(entries.len() as u64)
     }
-
     /// Fast lookup from plain key to [`SaltKey`] for partial-state backends (e.g. witnesses).
     fn plain_value_fast(&self, plain_key: &[u8]) -> Result<SaltKey, Self::Error>;
-
     /// Returns the number of levels (1..=5) in `bucket_id`'s subtree.
     fn get_subtree_levels(&self, bucket_id: BucketId) -> Result<usize, Self::Error> {
         if bucket_id < NUM_META_BUCKETS as u32 {
@@ -53,15 +46,12 @@ pub trait StateReader: Debug + Send + Sync {
         Ok(MAX_SUBTREE_LEVELS - subtree_root_level(self.metadata(bucket_id)?.capacity))
     }
 }
-
 /// Read-only access to SALT trie commitments (see [`MemStore`](crate::MemStore)).
 #[auto_impl::auto_impl(&, Arc)]
 pub trait TrieReader: Sync {
     type Error: Debug + Send + Sync + Error + 'static;
-
     /// Returns the 64-byte commitment for `node_id` (or its default commitment if unset).
     fn commitment(&self, node_id: NodeId) -> Result<CommitmentBytes, Self::Error>;
-
     /// Returns all explicitly stored `(node_id, commitment)` pairs in `range`, ordered by id.
     fn node_entries(
         &self,
@@ -77,14 +67,12 @@ mod tests {
         state::updates::StateUpdates, types::SaltError,
     };
     use spin::RwLock;
-
     #[derive(Debug)]
     struct Mock {
         entries: Vec<(SaltKey, SaltValue)>,
         ranges: RwLock<Vec<RangeInclusive<SaltKey>>>,
         meta: Result<BucketMeta, SaltError>,
     }
-
     impl StateReader for Mock {
         type Error = SaltError;
         fn value(&self, _: SaltKey) -> Result<Option<SaltValue>, Self::Error> {
@@ -106,7 +94,6 @@ mod tests {
             })
         }
     }
-
     #[test]
     fn subtree_levels_and_used_slots_defaults() {
         let (store, bid) = (MemStore::new(), NUM_META_BUCKETS as u32);
@@ -125,18 +112,12 @@ mod tests {
             (4294967297, 5),
         ] {
             let mut u = StateUpdates::default();
-            u.add(
-                bucket_metadata_key(bid),
-                None,
-                Some(
-                    BucketMeta {
-                        nonce: 0,
-                        capacity: cap,
-                        used: Some(0),
-                    }
-                    .into(),
-                ),
-            );
+            let bm = BucketMeta {
+                nonce: 0,
+                capacity: cap,
+                used: Some(0),
+            };
+            u.add(bucket_metadata_key(bid), None, Some(bm.into()));
             store.update_state(u);
             assert_eq!(store.get_subtree_levels(bid).unwrap(), exp);
         }
@@ -149,7 +130,6 @@ mod tests {
             .into_iter()
             .all(|id| empty.bucket_used_slots(id).unwrap() == 0));
         assert!(empty.ranges.read().is_empty());
-
         let mock = Mock {
             entries: (1..=3)
                 .map(|i| {

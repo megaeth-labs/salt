@@ -6,14 +6,12 @@
 //! with $|k_1|, |k_2| < 2^{127}$.
 use ark_ed_on_bls12_381_bandersnatch::{EdwardsProjective, Fq, Fr};
 use ark_ff::{BigInt, Field, PrimeField};
-
 /// Short lattice basis $v_1 = (a_1, -b_1)$, $v_2 = (2 b_1, a_1)$ with $a_1^2 + 2 b_1^2 = r$.
 const A1: u128 = 0x555f_e200_4be6_928e_4b02_f94a_9789_181f;
 const B1: u128 = 0x0814_b3ee_e55e_8f5d_f8e2_591a_23d6_1f44;
 /// $\lfloor a_1 \cdot 2^{254} / r + 1/2 \rfloor$ and $\lfloor b_1 \cdot 2^{254} / r + 1/2 \rfloor$.
 const G1: u128 = 0xbc87_7d6c_1507_3d8c_b7ae_b1de_8fd1_d1f0;
 const G2: u128 = 0x11d8_3c49_f61d_9ef7_a64e_dd79_d51d_da2b;
-
 /// Endomorphism curve constants: $b = \sqrt{2}-1$, $c_1 = \sqrt{2}+1$, $K = \sqrt{-8}/4$.
 pub(crate) const ENDO_B: Fq = Fq::new(BigInt([
     0x11f0_feb1_e8da_ef4b,
@@ -33,7 +31,6 @@ pub(crate) const ENDO_K: Fq = Fq::new(BigInt([
     0x0fd8_97a1_6bf2_b9e1,
     0x5028_1ac0_f92f_c1b2,
 ]));
-
 /// Exact rounded quotient $\lfloor (k \cdot g + 2^{253}) / 2^{254} \rfloor$ for 256-bit `k` and 128-bit `g`.
 #[inline(always)]
 fn mul_round_shr254(k: &[u64; 4], g: u128) -> u128 {
@@ -60,7 +57,6 @@ fn mul_round_shr254(k: &[u64; 4], g: u128) -> u128 {
     // Shift right by 254 = 3*64 + 62 bits.
     (t[3] >> 62) | (t[4] << 2) | (t[5] << 66)
 }
-
 /// Decomposes `s` into `(k1, k2)` with $|k_1|, |k_2| < 2^{127}$ and $k_1 + k_2 \lambda_{\text{even}} \equiv s \pmod r$.
 #[inline]
 pub(crate) fn decompose(s: &Fr) -> (i128, i128) {
@@ -75,7 +71,6 @@ pub(crate) fn decompose(s: &Fr) -> (i128, i128) {
     let k2 = c1.wrapping_mul(B1).wrapping_sub(c2.wrapping_mul(A1)) as i128;
     (k1, k2)
 }
-
 /// Projective Bandersnatch endomorphism $\psi(X:Y:T:Z) = [\lambda_{\text{even}}] P$ (2S + 8M).
 #[inline]
 pub(crate) fn endomorphism_proj(p: &EdwardsProjective) -> EdwardsProjective {
@@ -89,31 +84,49 @@ pub(crate) fn endomorphism_proj(p: &EdwardsProjective) -> EdwardsProjective {
     let dy = z2 + by2;
     EdwardsProjective::new_unchecked(nx * dy, ny * dx, nx * ny, dx * dy)
 }
-
-/// Scalar multiplication `s * p` using Bandersnatch GLV 2-scalar Shamir's trick (127 bits).
+/// 4-bit wNAF decomposition of a `< 2^127` non-negative integer (odd digits in `[-7, 7]`).
+#[inline]
+pub(crate) fn wnaf4(mut n: u128) -> ([i8; 128], usize) {
+    let (mut out, mut len) = ([0i8; 128], 0usize);
+    while n > 0 {
+        if n & 1 != 0 {
+            let mut d = (n & 15) as i8;
+            if d >= 8 {
+                d -= 16;
+                n = n.wrapping_add((-d) as u128);
+            } else {
+                n -= d as u128;
+            }
+            out[len] = d;
+        }
+        n >>= 1;
+        len += 1;
+    }
+    (out, len)
+}
+/// Scalar multiplication `s * p` using Bandersnatch GLV 2-scalar 4-bit wNAF (127 bits, ~51 adds).
 pub(crate) fn mul_glv(p: EdwardsProjective, s: Fr) -> EdwardsProjective {
     let (k1, k2) = decompose(&s);
-    let (p1, u1) = if k1 < 0 {
-        (-p, k1.unsigned_abs())
-    } else {
-        (p, k1 as u128)
-    };
+    let (p1, (w1, l1)) = (if k1 < 0 { -p } else { p }, wnaf4(k1.unsigned_abs()));
     let q = endomorphism_proj(&p);
-    let (p2, u2) = if k2 < 0 {
-        (-q, k2.unsigned_abs())
-    } else {
-        (q, k2 as u128)
+    let (p2, (w2, l2)) = (if k2 < 0 { -q } else { q }, wnaf4(k2.unsigned_abs()));
+    let build = |base: EdwardsProjective| {
+        let d2 = base + base;
+        let t3 = base + d2;
+        let t5 = t3 + d2;
+        [base, t3, t5, t5 + d2]
     };
-    let p12 = p1 + p2;
-    let bits = 128 - (u1 | u2).leading_zeros();
+    let (t1, t2) = (build(p1), build(p2));
     let mut acc = EdwardsProjective::default();
-    for i in (0..bits).rev() {
+    for i in (0..l1.max(l2)).rev() {
         acc += acc;
-        match (((u1 >> i) & 1) as u8, ((u2 >> i) & 1) as u8) {
-            (1, 0) => acc += p1,
-            (0, 1) => acc += p2,
-            (1, 1) => acc += p12,
-            _ => {}
+        if w1[i] != 0 {
+            let e = t1[(w1[i].unsigned_abs() >> 1) as usize];
+            acc = if w1[i] > 0 { acc + e } else { acc - e };
+        }
+        if w2[i] != 0 {
+            let e = t2[(w2[i].unsigned_abs() >> 1) as usize];
+            acc = if w2[i] > 0 { acc + e } else { acc - e };
         }
     }
     acc
@@ -127,14 +140,12 @@ mod tests {
     use ark_ff::{One, UniformRand, Zero};
     use rand_chacha::rand_core::SeedableRng;
     use std::vec;
-
     const LAMBDA_EVEN: Fr = Fr::new(BigInt([
         0xa3bf_e574_a0f3_08dc,
         0x2fca_e947_0373_ff02,
         0x1ed6_2cab_d72f_aed5,
         0x0946_75f8_802d_babe,
     ]));
-
     fn i128_to_fr(v: i128) -> Fr {
         let m = Fr::from(v.unsigned_abs());
         if v < 0 {
@@ -143,7 +154,6 @@ mod tests {
             m
         }
     }
-
     #[test]
     fn glv_decompose_and_endomorphism_match() {
         let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(0x61);
@@ -162,7 +172,6 @@ mod tests {
             assert!(k2.unsigned_abs() < (1u128 << 127));
             assert_eq!(i128_to_fr(k1) + i128_to_fr(k2) * LAMBDA_EVEN, s);
         }
-
         let g = EdwardsProjective::generator();
         let t2 = EdwardsProjective::from(
             ark_ed_on_bls12_381_bandersnatch::EdwardsAffine::new_unchecked(Fq::zero(), -Fq::one()),

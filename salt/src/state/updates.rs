@@ -6,14 +6,12 @@ use std::{
     boxed::Box,
     collections::{btree_map::Entry, BTreeMap},
 };
-
 /// Tracks state changes as `(old, new)` pairs, automatically dropping no-op entries.
 #[derive(Clone, Deref, PartialEq, Eq, Default, Deserialize, Serialize)]
 pub struct StateUpdates {
     #[deref]
     pub data: BTreeMap<SaltKey, (Option<SaltValue>, Option<SaltValue>)>,
 }
-
 impl StateUpdates {
     pub fn add(
         &mut self,
@@ -24,7 +22,6 @@ impl StateUpdates {
         self.try_add(salt_key, old_value, new_value)
             .unwrap_or_else(|e| panic!("{e}"));
     }
-
     pub fn try_add(
         &mut self,
         key: SaltKey,
@@ -55,18 +52,15 @@ impl StateUpdates {
         }
         Ok(())
     }
-
     pub fn merge(&mut self, other: Self) {
         self.try_merge(other).unwrap_or_else(|e| panic!("{e}"));
     }
-
     pub fn try_merge(&mut self, other: Self) -> Result<(), SaltError> {
         for (k, (o, n)) in other.data {
             self.try_add(k, o, n)?;
         }
         Ok(())
     }
-
     pub fn inverse(mut self) -> Self {
         self.data
             .values_mut()
@@ -74,7 +68,6 @@ impl StateUpdates {
         self
     }
 }
-
 impl std::fmt::Debug for StateUpdates {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (mut ins, mut upd, mut del) = (0, 0, 0);
@@ -110,11 +103,9 @@ mod tests {
         bucket_metadata_key, constant::NUM_META_BUCKETS, types::MAX_SALT_VALUE_BYTES, BucketMeta,
     };
     use std::string::ToString;
-
     fn sv(p: u8) -> SaltValue {
         SaltValue::new(&[p; 32], &[p; 32])
     }
-
     #[test]
     fn add_merge_inverse_and_debug() {
         let mut u = StateUpdates::default();
@@ -125,7 +116,6 @@ mod tests {
         u.add(k0, Some(v2.clone()), None);
         u.add(k0, None, None);
         assert!(u.data.is_empty());
-
         u.add(k1, None, Some(v1.clone()));
         let mut o = StateUpdates::default();
         o.add(k1, Some(v1.clone()), Some(v2.clone()));
@@ -149,7 +139,6 @@ mod tests {
             u.try_merge(bad),
             Err(SaltError::UnchainedTransition(Box::new(exp_err)))
         );
-
         let dk = SaltKey::from((70000, 50));
         let ut = |e, a| {
             UnchainedTransition {
@@ -176,29 +165,19 @@ mod tests {
             mo.contains("[MALFORMED] key_len: 255, value_len: 255")
                 && mo.contains(&hex::encode(mal.data))
         );
-
         let (mut du, b) = (StateUpdates::default(), NUM_META_BUCKETS as u32 + 1);
-        du.add((b, 0).into(), None, Some(SaltValue::new(b"k1", b"v1")));
-        du.add(
-            (b, 1).into(),
-            Some(SaltValue::new(b"k2", b"old")),
-            Some(SaltValue::new(b"k2", b"new")),
-        );
-        du.add((b, 2).into(), Some(SaltValue::new(b"k3", b"bye")), None);
-        du.add(
-            bucket_metadata_key(b),
-            None,
-            Some(
-                BucketMeta {
-                    nonce: 2,
-                    capacity: 512,
-                    used: None,
-                }
-                .into(),
-            ),
-        );
+        let mk = |k: &[u8], v: &[u8]| Some(SaltValue::new(k, v));
+        du.add((b, 0).into(), None, mk(b"k1", b"v1"));
+        du.add((b, 1).into(), mk(b"k2", b"old"), mk(b"k2", b"new"));
+        du.add((b, 2).into(), mk(b"k3", b"bye"), None);
+        let bm = BucketMeta {
+            nonce: 2,
+            capacity: 512,
+            used: None,
+        };
+        du.add(bucket_metadata_key(b), None, Some(bm.into()));
         let s = std::format!("{du:?}");
-        assert!([
+        for needle in [
             "Total entries: 4",
             "Inserts: 2",
             "Updates: 1",
@@ -206,12 +185,11 @@ mod tests {
             "Plain Key: \"k1\"",
             "Plain Value: \"new\"",
             "None (deleted)",
-            "[METADATA] Nonce: 2, Capacity: 512, Used: None"
-        ]
-        .into_iter()
-        .all(|n| s.contains(n)));
+            "[METADATA] Nonce: 2, Capacity: 512, Used: None",
+        ] {
+            assert!(s.contains(needle));
+        }
     }
-
     #[test]
     #[should_panic(expected = "Invalid State Transition")]
     fn add_panics_on_non_chaining() {

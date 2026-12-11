@@ -1,13 +1,11 @@
 #![no_std]
 //! Feature-gated parallelism macros (`parallel` -> rayon, otherwise sequential).
-
 pub mod prelude {
     #[cfg(not(feature = "parallel"))]
     pub use core::iter::{IntoIterator, Iterator};
     #[cfg(feature = "parallel")]
     pub use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 }
-
 macro_rules! def_par {
     ($(#[$m:meta])* $name:ident { $(($($pat:tt)*) => { $($par:tt)* } | { $($seq:tt)* });+ $(;)? }) => {
         $(#[$m])*
@@ -22,7 +20,6 @@ macro_rules! def_par {
         }
     };
 }
-
 /// Chunk size spreading `len` items across [`num_threads!`], clamped to `>= 1`.
 #[macro_export]
 macro_rules! thread_chunk_size {
@@ -30,7 +27,6 @@ macro_rules! thread_chunk_size {
         ($len).div_ceil($crate::num_threads!()).max(1)
     };
 }
-
 def_par!(/// Number of worker threads (`rayon::current_num_threads()` under `parallel`, else 1).
     num_threads { () => { rayon::current_num_threads() } | { 1 } });
 def_par!(/// Parallel or sequential `into_iter`.

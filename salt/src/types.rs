@@ -1,5 +1,4 @@
 //! Core SALT types: [`SaltKey`], [`SaltValue`], [`BucketMeta`], [`NodeId`], [`CommitmentBytes`], [`ScalarBytes`].
-
 use crate::constant::{
     BUCKET_SLOT_BITS, BUCKET_SLOT_ID_MASK, MAX_BUCKET_SIZE, MAX_SUBTREE_LEVELS, MIN_BUCKET_SIZE,
     MIN_BUCKET_SIZE_BITS, NUM_BUCKETS, NUM_META_BUCKETS, TRIE_WIDTH,
@@ -13,13 +12,11 @@ use std::{
     string::{String, ToString},
 };
 use thiserror::Error;
-
 pub type CommitmentBytes = [u8; 64];
 pub type ScalarBytes = [u8; 32];
 pub type BucketId = u32;
 pub type SlotId = u64;
 pub type NodeId = u64;
-
 /// Hash a 64-byte commitment into its 32-byte compressed format.
 pub fn hash_commitment(commitment: CommitmentBytes) -> ScalarBytes {
     use banderwagon::{CanonicalSerialize, Element};
@@ -30,7 +27,6 @@ pub fn hash_commitment(commitment: CommitmentBytes) -> ScalarBytes {
         .expect("Failed to serialize scalar to bytes");
     bytes
 }
-
 #[derive(Error, Debug, Clone, PartialEq)]
 pub enum SaltError {
     #[error("Invalid data format: {message}")]
@@ -42,14 +38,12 @@ pub enum SaltError {
     #[error("{0}")]
     UnchainedTransition(Box<UnchainedTransition>),
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnchainedTransition {
     pub key: SaltKey,
     pub expected: Option<SaltValue>,
     pub actual: Option<SaltValue>,
 }
-
 pub(crate) fn describe_value(key: &SaltKey, val: &SaltValue) -> String {
     if val.data_len() > MAX_SALT_VALUE_BYTES {
         return format!(
@@ -76,7 +70,6 @@ pub(crate) fn describe_value(key: &SaltKey, val: &SaltValue) -> String {
         )
     }
 }
-
 impl std::fmt::Display for UnchainedTransition {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let show = |v: &Option<SaltValue>| {
@@ -95,14 +88,12 @@ impl std::fmt::Display for UnchainedTransition {
         )
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BucketMeta {
     pub nonce: u32,
     pub capacity: u64,
     pub used: Option<u64>,
 }
-
 impl Default for BucketMeta {
     fn default() -> Self {
         Self {
@@ -112,7 +103,6 @@ impl Default for BucketMeta {
         }
     }
 }
-
 impl TryFrom<&[u8]> for BucketMeta {
     type Error = SaltError;
     fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
@@ -132,7 +122,6 @@ impl TryFrom<&[u8]> for BucketMeta {
             })
     }
 }
-
 impl TryFrom<&SaltValue> for BucketMeta {
     type Error = SaltError;
     fn try_from(v: &SaltValue) -> Result<Self, Self::Error> {
@@ -145,7 +134,6 @@ impl TryFrom<SaltValue> for BucketMeta {
         Self::try_from(v.key())
     }
 }
-
 impl BucketMeta {
     pub const fn is_valid_capacity(capacity: u64) -> bool {
         capacity != 0 && capacity <= MAX_BUCKET_SIZE
@@ -160,7 +148,6 @@ impl BucketMeta {
         self.nonce == 0 && self.capacity == MIN_BUCKET_SIZE as u64
     }
 }
-
 impl Serialize for BucketMeta {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         self.to_bytes().serialize(s)
@@ -171,25 +158,23 @@ impl<'de> Deserialize<'de> for BucketMeta {
         BucketMeta::try_from(&<[u8; 12]>::deserialize(d)?[..]).map_err(serde::de::Error::custom)
     }
 }
-
 /// 64-bit storage key: high 24 bits `bucket_id` | low 40 bits `slot_id`.
 #[derive(
     Clone,
     Copy,
-    Deref,
-    DerefMut,
     Debug,
     Default,
     PartialEq,
     Eq,
-    Deserialize,
-    Serialize,
     PartialOrd,
     Ord,
     Hash,
+    Deref,
+    DerefMut,
+    Deserialize,
+    Serialize,
 )]
 pub struct SaltKey(pub u64);
-
 impl SaltKey {
     #[inline]
     pub const fn bucket_id(&self) -> BucketId {
@@ -206,7 +191,6 @@ impl SaltKey {
         SaltKey::from((start, 0))..=SaltKey::from((end, BUCKET_SLOT_ID_MASK))
     }
 }
-
 impl From<(BucketId, SlotId)> for SaltKey {
     #[inline]
     fn from((b, s): (BucketId, SlotId)) -> Self {
@@ -219,9 +203,7 @@ impl From<u64> for SaltKey {
         Self(v)
     }
 }
-
 pub const MAX_SALT_VALUE_BYTES: usize = 94;
-
 /// Length-prefixed encoding: `key_len`(1) | `value_len`(1) | `key` | `value`, zero-padded to 94B.
 #[derive(Clone, Debug, Deref, DerefMut, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaltValue {
@@ -233,7 +215,6 @@ pub struct SaltValue {
     )]
     pub data: [u8; MAX_SALT_VALUE_BYTES],
 }
-
 fn deserialize_checked_data<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<[u8; MAX_SALT_VALUE_BYTES], D::Error> {
@@ -245,7 +226,6 @@ fn deserialize_checked_data<'de, D: serde::Deserializer<'de>>(
     }
     Ok(data)
 }
-
 impl SaltValue {
     pub fn new(key: &[u8], value: &[u8]) -> Self {
         let mut data = [0u8; MAX_SALT_VALUE_BYTES];
@@ -265,17 +245,14 @@ impl SaltValue {
         2 + self.data[0] as usize + self.data[1] as usize
     }
 }
-
 impl From<BucketMeta> for SaltValue {
     fn from(v: BucketMeta) -> Self {
         Self::new(&v.to_bytes(), &[])
     }
 }
-
 pub fn get_local_number(node_id: NodeId) -> u64 {
     node_id & BUCKET_SLOT_ID_MASK
 }
-
 #[inline]
 pub fn is_subtree_node(node_id: NodeId) -> bool {
     let bid = node_id >> BUCKET_SLOT_BITS;
@@ -285,7 +262,6 @@ pub fn is_subtree_node(node_id: NodeId) -> bool {
     );
     bid != 0
 }
-
 pub const fn leftmost_node(level: u32) -> Option<u64> {
     let width = TRIE_WIDTH as u128;
     match width.checked_pow(level) {
@@ -295,14 +271,12 @@ pub const fn leftmost_node(level: u32) -> Option<u64> {
         _ => None,
     }
 }
-
 pub fn get_bfs_level(bfs_number: u64) -> usize {
     (0..=8)
         .rev()
         .find(|&l| leftmost_node(l).is_some_and(|x| bfs_number >= x))
         .unwrap() as usize
 }
-
 pub(crate) fn subtree_root_level(mut capacity: u64) -> usize {
     let mut level = MAX_SUBTREE_LEVELS - 1;
     while capacity > MIN_BUCKET_SIZE as u64 {
@@ -311,15 +285,12 @@ pub(crate) fn subtree_root_level(mut capacity: u64) -> usize {
     }
     level
 }
-
 pub const METADATA_KEYS_RANGE: RangeInclusive<SaltKey> =
     SaltKey(0)..=SaltKey(((NUM_META_BUCKETS - 1) as u64) << BUCKET_SLOT_BITS | BUCKET_SLOT_ID_MASK);
-
 #[inline]
 pub fn is_valid_data_bucket(bucket_id: BucketId) -> bool {
     (NUM_META_BUCKETS as BucketId..NUM_BUCKETS as BucketId).contains(&bucket_id)
 }
-
 #[inline]
 pub fn bucket_metadata_key(bucket_id: BucketId) -> SaltKey {
     assert!(
@@ -331,7 +302,6 @@ pub fn bucket_metadata_key(bucket_id: BucketId) -> SaltKey {
         (bucket_id as SlotId) % MIN_BUCKET_SIZE as SlotId,
     ))
 }
-
 #[inline]
 pub fn bucket_id_from_metadata_key(key: SaltKey) -> BucketId {
     assert!(
@@ -345,7 +315,6 @@ pub fn bucket_id_from_metadata_key(key: SaltKey) -> BucketId {
 mod tests {
     use super::*;
     use crate::proof::test_utils::{dec_legacy, enc_legacy};
-
     #[test]
     fn key_meta_value_and_bfs_invariants() {
         let k = SaltKey::from((0x123456, 0x789ABCDEF0));
@@ -355,73 +324,55 @@ mod tests {
         assert!(!SaltKey::from((70000, 50)).is_in_meta_bucket());
         let sb = NUM_META_BUCKETS as BucketId;
         let r = SaltKey::bucket_range(sb, sb + 2);
-        assert_eq!(*r.start(), (sb, 0).into());
-        assert_eq!(*r.end(), (sb + 2, BUCKET_SLOT_ID_MASK).into());
-
-        let meta = BucketMeta {
-            nonce: 0x12345678,
-            capacity: 0x123456789A,
-            used: Some(100),
+        assert_eq!(
+            (*r.start(), *r.end()),
+            ((sb, 0).into(), (sb + 2, BUCKET_SLOT_ID_MASK).into())
+        );
+        let bm = |n, c, u| BucketMeta {
+            nonce: n,
+            capacity: c,
+            used: u,
         };
+        let meta = bm(0x12345678, 0x123456789A, Some(100));
         let b = meta.to_bytes();
         let rec = BucketMeta::try_from(&b[..]).unwrap();
-        assert_eq!(
-            (rec.nonce, rec.capacity, rec.used),
-            (meta.nonce, meta.capacity, None)
-        );
+        assert_eq!(rec, bm(meta.nonce, meta.capacity, None));
         let enc = enc_legacy(&meta);
-        assert_eq!(enc.as_slice(), &b[..]);
-        assert_eq!(dec_legacy::<BucketMeta>(&enc).unwrap(), rec);
+        assert_eq!(
+            (enc.as_slice(), dec_legacy::<BucketMeta>(&enc).unwrap()),
+            (&b[..], rec)
+        );
         for c in [1, MIN_BUCKET_SIZE as u64, MAX_BUCKET_SIZE] {
-            let m = BucketMeta {
-                nonce: 7,
-                capacity: c,
-                used: None,
-            };
+            let m = bm(7, c, None);
             assert!(BucketMeta::is_valid_capacity(c));
             assert_eq!(BucketMeta::try_from(&m.to_bytes()[..]).unwrap().capacity, c);
         }
         for c in [0, MAX_BUCKET_SIZE + 1, u64::MAX] {
-            let m = BucketMeta {
-                nonce: 7,
-                capacity: c,
-                used: None,
-            };
+            let m = bm(7, c, None);
             assert!(!BucketMeta::is_valid_capacity(c));
             assert!(BucketMeta::try_from(&m.to_bytes()[..]).is_err());
         }
         assert!(BucketMeta::try_from(&[1u8; 10][..]).is_err());
         assert!(BucketMeta::try_from(&[1u8; 20][..]).is_err());
-        let bm = BucketMeta {
-            nonce: 0xDEADBEEF,
-            capacity: 1024,
-            used: None,
-        };
-        assert_eq!(
-            BucketMeta::try_from(SaltValue::from(BucketMeta {
-                used: Some(100),
-                ..bm
-            }))
-            .unwrap(),
-            bm
-        );
-
+        let bm0 = bm(0xDEADBEEF, 1024, None);
+        let sv_m = SaltValue::from(bm(0xDEADBEEF, 1024, Some(100)));
+        assert_eq!(BucketMeta::try_from(sv_m).unwrap(), bm0);
         let val = SaltValue::new(&[0x11; 20], &[0x22; 72]);
         let enc = enc_legacy(&val);
-        assert_eq!(enc.as_slice(), &val.data[..]);
-        assert_eq!(dec_legacy::<SaltValue>(&enc).unwrap(), val);
         assert_eq!(
-            serde_json::from_str::<SaltValue>(&serde_json::to_string(&val).unwrap()).unwrap(),
-            val
+            (enc.as_slice(), dec_legacy::<SaltValue>(&enc).unwrap()),
+            (&val.data[..], val.clone())
         );
+        let js = serde_json::to_string(&val).unwrap();
+        assert_eq!(serde_json::from_str::<SaltValue>(&js).unwrap(), val);
         let (mut bad, mut kbad) = (val.data, [0u8; MAX_SALT_VALUE_BYTES]);
         (bad[1], kbad[0]) = (73, u8::MAX);
-        assert!(dec_legacy::<SaltValue>(&bad).is_err() && dec_legacy::<SaltValue>(&kbad).is_err());
+        assert!(dec_legacy::<SaltValue>(&bad).is_err());
+        assert!(dec_legacy::<SaltValue>(&kbad).is_err());
         assert_eq!(
             dec_legacy::<SaltValue>(&[0u8; MAX_SALT_VALUE_BYTES]).unwrap(),
             SaltValue::new(&[], &[])
         );
-
         for (bid, mb, slot) in [
             (sb, 256, 0),
             (100000, 390, 160),
@@ -471,24 +422,14 @@ mod tests {
         ] {
             assert_eq!(subtree_root_level(c), e);
         }
-
         let mo = UnchainedTransition {
             key: bucket_metadata_key(sb),
-            expected: Some(
-                BucketMeta {
-                    nonce: 7,
-                    capacity: 512,
-                    used: None,
-                }
-                .into(),
-            ),
+            expected: Some(bm(7, 512, None).into()),
             actual: Some(SaltValue::new(b"not-meta", b"bad")),
         }
         .to_string();
-        assert!(
-            mo.contains("type: METADATA")
-                && mo.contains("[METADATA] Nonce: 7, Capacity: 512, Used: None")
-        );
+        assert!(mo.contains("type: METADATA"));
+        assert!(mo.contains("[METADATA] Nonce: 7, Capacity: 512, Used: None"));
         assert!(mo.contains("[METADATA - DECODE ERROR] Raw: "));
         let mixed = SaltValue::new(b"pre\xffend", b"\x80ok");
         let do_ = UnchainedTransition {
@@ -502,7 +443,6 @@ mod tests {
                 && do_.contains(&hex::encode(&mixed.data[..mixed.data_len()]))
         );
     }
-
     #[test]
     #[should_panic]
     fn panic_invalid_bucket_meta_and_subtree_namespace() {

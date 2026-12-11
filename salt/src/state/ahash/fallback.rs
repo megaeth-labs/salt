@@ -1,7 +1,6 @@
 // Derived from AHash v0.8.12 - see NOTICE.md for full attribution
 //! Deterministic AHash fallback implementation for consensus applications.
 use super::convert::ReadFromSlice;
-
 const PI2: [u64; 4] = [
     0x4528_21e6_38d0_1377,
     0xbe54_66cf_34e9_0c6c,
@@ -10,7 +9,6 @@ const PI2: [u64; 4] = [
 ];
 const MULTIPLE: u64 = 6364136223846793005;
 const ROT: u32 = 23;
-
 #[inline(always)]
 fn read_small(d: &[u8]) -> [u64; 2] {
     debug_assert!(d.len() <= 8);
@@ -24,13 +22,11 @@ fn read_small(d: &[u8]) -> [u64; 2] {
         [0, 0]
     }
 }
-
 #[inline(always)]
 const fn folded_multiply(s: u64, by: u64) -> u64 {
     let r = (s as u128).wrapping_mul(by as u128);
     (r as u64) ^ ((r >> 64) as u64)
 }
-
 #[derive(Debug, Clone)]
 pub struct RandomState {
     pub k0: u64,
@@ -38,7 +34,6 @@ pub struct RandomState {
     pub k2: u64,
     pub k3: u64,
 }
-
 impl RandomState {
     #[inline]
     pub const fn with_seeds(k0: u64, k1: u64, k2: u64, k3: u64) -> Self {
@@ -50,14 +45,12 @@ impl RandomState {
         }
     }
 }
-
 #[derive(Debug, Clone)]
 pub struct DeterministicHasher {
     buffer: u64,
     pad: u64,
     extra_keys: [u64; 2],
 }
-
 impl DeterministicHasher {
     #[inline(always)]
     fn update(&mut self, x: u64) {
@@ -72,7 +65,6 @@ impl DeterministicHasher {
         self.buffer = (self.buffer.wrapping_add(self.pad) ^ c).rotate_left(ROT);
     }
 }
-
 impl core::hash::Hasher for DeterministicHasher {
     #[inline]
     fn write_u8(&mut self, i: u8) {
@@ -98,7 +90,6 @@ impl core::hash::Hasher for DeterministicHasher {
     fn write_usize(&mut self, i: usize) {
         self.write_u64(i as u64);
     }
-
     #[inline]
     fn write(&mut self, mut data: &[u8]) {
         self.buffer = self
@@ -119,13 +110,11 @@ impl core::hash::Hasher for DeterministicHasher {
             self.large_update((v[0] as u128) | ((v[1] as u128) << 64));
         }
     }
-
     #[inline]
     fn finish(&self) -> u64 {
         folded_multiply(self.buffer, self.pad).rotate_left((self.buffer & 63) as u32)
     }
 }
-
 impl core::hash::BuildHasher for RandomState {
     type Hasher = DeterministicHasher;
     #[inline]
@@ -142,7 +131,6 @@ impl core::hash::BuildHasher for RandomState {
 mod tests {
     use super::*;
     use core::hash::{BuildHasher, Hasher};
-
     #[test]
     fn write_integer_and_read_small_pinned() {
         let build = RandomState::with_seeds(1, 2, 3, 4);

@@ -1,5 +1,4 @@
 //! Plain-key SALT state view and Strongly History-Independent (SHI) hash table operations.
-
 use super::{hasher, updates::StateUpdates};
 use crate::{
     constant::{BUCKET_RESIZE_MULTIPLIER, MAX_BUCKET_SIZE},
@@ -9,7 +8,6 @@ use crate::{
 use core::cmp::Ordering;
 use hashbrown::{hash_map::Entry, HashMap, HashSet};
 use std::{collections::BTreeMap, vec::Vec};
-
 /// Non-persistent SALT state view buffering modifications as [`StateUpdates`] over a [`StateReader`].
 #[derive(Clone)]
 pub struct EphemeralSaltState<'a, Store> {
@@ -22,13 +20,11 @@ pub struct EphemeralSaltState<'a, Store> {
     pub rehashed_buckets: HashSet<BucketId>,
     pub cache_read: bool,
 }
-
 impl<'a, Store> EphemeralSaltState<'a, Store> {
     pub(crate) fn into_accessed_keys(self) -> impl Iterator<Item = SaltKey> {
         self.cache.into_keys()
     }
 }
-
 impl<'a, Store> std::fmt::Debug for EphemeralSaltState<'a, Store> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         writeln!(
@@ -48,7 +44,6 @@ impl<'a, Store> std::fmt::Debug for EphemeralSaltState<'a, Store> {
         Ok(())
     }
 }
-
 impl<'a, Store: StateReader> EphemeralSaltState<'a, Store> {
     pub fn new(store: &'a Store) -> Self {
         Self {
@@ -59,14 +54,12 @@ impl<'a, Store: StateReader> EphemeralSaltState<'a, Store> {
             cache_read: false,
         }
     }
-
     pub fn cache_read(self) -> Self {
         Self {
             cache_read: true,
             ..self
         }
     }
-
     pub fn find(&mut self, plain_key: &[u8]) -> Result<Option<(SaltKey, SaltValue)>, Store::Error> {
         if let Ok(Some(kv)) = self.direct_find(plain_key) {
             return Ok(Some(kv));
@@ -77,11 +70,9 @@ impl<'a, Store: StateReader> EphemeralSaltState<'a, Store> {
             .shi_find(bid, meta.nonce, meta.capacity, plain_key)?
             .map(|(s, v)| ((bid, s).into(), v)))
     }
-
     pub fn plain_value(&mut self, plain_key: &[u8]) -> Result<Option<Vec<u8>>, Store::Error> {
         Ok(self.find(plain_key)?.map(|(_, v)| v.value().to_vec()))
     }
-
     pub fn value(&mut self, key: SaltKey) -> Result<Option<SaltValue>, Store::Error> {
         match self.cache.entry(key) {
             Entry::Occupied(e) => Ok(e.into_mut().clone()),
@@ -94,7 +85,6 @@ impl<'a, Store: StateReader> EphemeralSaltState<'a, Store> {
             }
         }
     }
-
     /// Applies plain key-value updates (`None` = delete). Call [`canonicalize`](Self::canonicalize)
     /// afterwards or use [`update_fin`](Self::update_fin) for single batches.
     pub fn update<'b>(
@@ -111,7 +101,6 @@ impl<'a, Store: StateReader> EphemeralSaltState<'a, Store> {
         }
         Ok(updates)
     }
-
     /// Combines [`update`](Self::update) and [`canonicalize`](Self::canonicalize).
     pub fn update_fin<'b>(
         &mut self,
@@ -121,7 +110,6 @@ impl<'a, Store: StateReader> EphemeralSaltState<'a, Store> {
         updates.merge(self.canonicalize()?);
         Ok(updates)
     }
-
     /// Replays rehashed buckets from their base metadata to eliminate premature expansions.
     pub fn canonicalize(&mut self) -> Result<StateUpdates, Store::Error> {
         let mut updates = StateUpdates::default();
@@ -148,7 +136,6 @@ impl<'a, Store: StateReader> EphemeralSaltState<'a, Store> {
         self.rehashed_buckets.clear();
         Ok(updates)
     }
-
     /// Manually rehashes `bucket_id` with `new_nonce`, preserving capacity and entries.
     pub fn set_nonce(
         &mut self,
@@ -160,7 +147,6 @@ impl<'a, Store: StateReader> EphemeralSaltState<'a, Store> {
         self.shi_rehash(bucket_id, new_nonce, meta.capacity, &mut updates)?;
         Ok(updates)
     }
-
     fn usage_count(&self, bucket_id: BucketId) -> Result<u64, Store::Error> {
         let count = self.store.bucket_used_slots(bucket_id)? as i64
             + self.usage_count_delta.get(&bucket_id).unwrap_or(&0);
@@ -168,7 +154,6 @@ impl<'a, Store: StateReader> EphemeralSaltState<'a, Store> {
             .try_into()
             .expect("Bucket usage count became negative"))
     }
-
     fn metadata(
         &mut self,
         bucket_id: BucketId,
@@ -189,7 +174,6 @@ impl<'a, Store: StateReader> EphemeralSaltState<'a, Store> {
         meta.used = need_used.then(|| self.usage_count(bucket_id)).transpose()?;
         Ok(meta)
     }
-
     pub(crate) fn shi_upsert(
         &mut self,
         bucket_id: BucketId,
@@ -233,7 +217,6 @@ impl<'a, Store: StateReader> EphemeralSaltState<'a, Store> {
         self.shi_rehash(bucket_id, meta.nonce, cap, out)?;
         self.shi_upsert(bucket_id, new_val.key(), new_val.value(), out)
     }
-
     fn shi_delete(
         &mut self,
         bucket_id: BucketId,
@@ -260,7 +243,6 @@ impl<'a, Store: StateReader> EphemeralSaltState<'a, Store> {
         }
         Ok(())
     }
-
     /// Rehashes all entries in `bucket_id` with `new_nonce` and `new_capacity`.
     pub fn shi_rehash(
         &mut self,
@@ -321,7 +303,6 @@ impl<'a, Store: StateReader> EphemeralSaltState<'a, Store> {
         self.rehashed_buckets.insert(bucket_id);
         Ok(())
     }
-
     pub(crate) fn shi_find(
         &mut self,
         bucket_id: BucketId,
@@ -331,7 +312,6 @@ impl<'a, Store: StateReader> EphemeralSaltState<'a, Store> {
     ) -> Result<Option<(SlotId, SaltValue)>, Store::Error> {
         shi_search(bucket_id, nonce, capacity, plain_key, |k| self.value(k))
     }
-
     pub(crate) fn direct_find(
         &mut self,
         plain_key: &[u8],
@@ -344,7 +324,6 @@ impl<'a, Store: StateReader> EphemeralSaltState<'a, Store> {
             .filter(|v| v.key() == plain_key)
             .map(|v| (sk, v)))
     }
-
     fn shi_next(
         &mut self,
         bucket_id: BucketId,
@@ -364,7 +343,6 @@ impl<'a, Store: StateReader> EphemeralSaltState<'a, Store> {
         }
         Ok(None)
     }
-
     pub fn update_value(
         &mut self,
         out: &mut StateUpdates,
@@ -382,18 +360,15 @@ impl<'a, Store: StateReader> EphemeralSaltState<'a, Store> {
         }
     }
 }
-
 /// Zero-allocation, read-only plain-key reader over a complete [`StateReader`].
 #[derive(Debug)]
 pub struct PlainStateProvider<'a, S> {
     pub store: &'a S,
 }
-
 impl<'a, S: StateReader> PlainStateProvider<'a, S> {
     pub const fn new(store: &'a S) -> Self {
         Self { store }
     }
-
     pub fn plain_value(
         &self,
         plain_key: &[u8],
@@ -403,7 +378,6 @@ impl<'a, S: StateReader> PlainStateProvider<'a, S> {
             .plain_value_and_slot(plain_key, hint)?
             .map(|(_, v)| v.value().to_vec()))
     }
-
     pub fn plain_value_and_slot(
         &self,
         plain_key: &[u8],
@@ -416,7 +390,6 @@ impl<'a, S: StateReader> PlainStateProvider<'a, S> {
         })
     }
 }
-
 fn shi_search<E>(
     bucket_id: BucketId,
     nonce: u32,
@@ -438,12 +411,10 @@ fn shi_search<E>(
     }
     Ok(None)
 }
-
 #[inline(always)]
 pub(crate) fn probe(hashed_key: u64, i: u64, capacity: u64) -> SlotId {
     ((hashed_key % capacity) + i) % capacity
 }
-
 #[inline(always)]
 fn rank(hashed_key: u64, slot_id: SlotId, capacity: u64) -> SlotId {
     let first = probe(hashed_key, 0, capacity);
@@ -453,7 +424,6 @@ fn rank(hashed_key: u64, slot_id: SlotId, capacity: u64) -> SlotId {
         slot_id + capacity - first
     }
 }
-
 #[inline(always)]
 fn get_bucket_resize_threshold() -> u64 {
     #[cfg(not(feature = "test-bucket-resize"))]
@@ -472,7 +442,6 @@ fn get_bucket_resize_threshold() -> u64 {
         1
     }
 }
-
 fn compute_resize_capacity(mut cap: u64, used: u64) -> u64 {
     while used * 100 > cap * get_bucket_resize_threshold() {
         cap *= BUCKET_RESIZE_MULTIPLIER;

@@ -8,14 +8,12 @@ use crate::{
 };
 use ark_ec::twisted_edwards::TECurveConfig;
 use ark_ed_on_bls12_381_bandersnatch::{BandersnatchConfig, EdwardsAffine, EdwardsProjective};
-use ark_ff::{BigInt, FftField, Field, One, PrimeField};
+use ark_ff::{BigInt, BigInteger, FftField, Field, One, PrimeField};
 use core::arch::x86_64::*;
 use std::sync::OnceLock;
-
 const MASK52: u64 = (1u64 << 52) - 1;
 pub(crate) type L5 = [__m512i; 5];
 const GROUPS: usize = CHUNK / 8;
-
 /// Projective extended point, eight lanes.
 #[derive(Clone, Copy)]
 pub(crate) struct PtL {
@@ -24,7 +22,6 @@ pub(crate) struct PtL {
     pub(crate) t: L5,
     pub(crate) z: L5,
 }
-
 impl PtL {
     #[inline]
     #[target_feature(enable = "avx512f")]
@@ -40,9 +37,10 @@ impl PtL {
     #[inline]
     #[target_feature(enable = "avx512f")]
     pub(crate) fn sel(m: __mmask8, a: &Self, b: &Self) -> Self {
+        let (x, y) = (sel(m, &a.x, &b.x), sel(m, &a.y, &b.y));
         Self {
-            x: sel(m, &a.x, &b.x),
-            y: sel(m, &a.y, &b.y),
+            x,
+            y,
             t: sel(m, &a.t, &b.t),
             z: sel(m, &a.z, &b.z),
         }
@@ -59,11 +57,9 @@ impl PtL {
         }
     }
 }
-
 pub(crate) fn available() -> bool {
     std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512ifma")
 }
-
 pub(crate) fn decoder() -> Option<LaneDecoder> {
     fn checked(xs: &[[[u64; 4]; CHUNK]]) -> Vec<ChunkDecode> {
         // SAFETY: `decoder` only returns this when `available()` is true.
@@ -71,7 +67,6 @@ pub(crate) fn decoder() -> Option<LaneDecoder> {
     }
     available().then_some(checked as LaneDecoder)
 }
-
 pub(crate) fn context() -> &'static Ctx {
     static CTX: OnceLock<Ctx> = OnceLock::new();
     CTX.get_or_init(|| {
@@ -80,7 +75,6 @@ pub(crate) fn context() -> &'static Ctx {
         unsafe { build_ctx() }
     })
 }
-
 pub(crate) struct Ctx {
     pub(crate) p: L5,
     pub(crate) two_p: L5,
@@ -96,14 +90,15 @@ pub(crate) struct Ctx {
     pub(crate) endo_b: L5,
     pub(crate) endo_c1: L5,
     pub(crate) endo_k: L5,
-    pub(crate) modulus_minus_two: [u64; 4],
+    pub(crate) sw_bm: L5,
+    pub(crate) sw_shift: L5,
+    pub(crate) sw_a: L5,
     half_p: L5,
     dlog_mult: __m512i,
     dlog_keys: [u64; 2048],
     dlog_vals: [u64; 2048],
     neg_pow: Vec<u64>,
 }
-
 pub(crate) fn mont_n0(m0: u64) -> u64 {
     let mut inv = m0;
     for _ in 0..7 {
@@ -111,7 +106,6 @@ pub(crate) fn mont_n0(m0: u64) -> u64 {
     }
     0u64.wrapping_sub(inv) & MASK52
 }
-
 fn add_limbs52(a: &[u64; 5], b: &[u64; 5]) -> [u64; 5] {
     let (mut out, mut carry) = ([0u64; 5], 0u64);
     for i in 0..5 {
@@ -121,17 +115,25 @@ fn add_limbs52(a: &[u64; 5], b: &[u64; 5]) -> [u64; 5] {
     debug_assert_eq!(carry, 0);
     out
 }
-
+#[inline]
+pub(crate) fn sw_constants() -> (Fq, Fq, Fq) {
+    let (ca, cd) = (BandersnatchConfig::COEFF_A, BandersnatchConfig::COEFF_D);
+    let inv_ad = (ca - cd).inverse().unwrap();
+    let (a_m, b_m) = (Fq::from(2u64) * (ca + cd) * inv_ad, Fq::from(4u64) * inv_ad);
+    let inv_bm = b_m.inverse().unwrap();
+    (b_m, inv_bm, a_m * (Fq::from(3u64) * b_m).inverse().unwrap())
+}
 #[target_feature(enable = "avx512f,avx512ifma")]
 fn build_ctx() -> Ctx {
     let p_l = to_limbs52(&Fq::MODULUS);
     let two_p_l = add_limbs52(&p_l, &p_l);
     let two = Fq::from(2u64);
     let one_l = to_limbs52(&two.pow([260u64]).into_bigint());
-    let mut pm2 = Fq::MODULUS;
-    pm2.0[0] -= 2;
     let pow2 = |e: u64| bcast(&to_limbs52(&two.pow([e]).into_bigint()));
     let bfq = |x: &Fq| bcast(&bcast_limbs(x));
+    let (b_m, inv_bm, sw_shift) = sw_constants();
+    let a_m = sw_shift * Fq::from(3u64) * b_m;
+    let sw_a = (Fq::from(3u64) - a_m * a_m) * (Fq::from(3u64).inverse().unwrap() * inv_bm * inv_bm);
     let mut c = Ctx {
         p: bcast(&p_l),
         two_p: bcast(&two_p_l),
@@ -147,7 +149,9 @@ fn build_ctx() -> Ctx {
         endo_b: bfq(&ENDO_B),
         endo_c1: bfq(&ENDO_C1),
         endo_k: bfq(&ENDO_K),
-        modulus_minus_two: pm2.0,
+        sw_bm: bfq(&b_m),
+        sw_shift: bfq(&sw_shift),
+        sw_a: bfq(&sw_a),
         half_p: bcast(&to_limbs52(&Fq::MODULUS_MINUS_ONE_DIV_TWO)),
         dlog_mult: _mm512_setzero_si512(),
         dlog_keys: [u64::MAX; 2048],
@@ -192,7 +196,6 @@ fn build_ctx() -> Ctx {
     }
     c
 }
-
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
 pub(crate) fn mont_reduce(mask: __m512i, p: &L5, n0: __m512i, mut s: [__m512i; 10]) -> L5 {
@@ -212,27 +215,39 @@ pub(crate) fn mont_reduce(mask: __m512i, p: &L5, n0: __m512i, mut s: [__m512i; 1
     }
     r
 }
-
-/// 8-lane SOS Montgomery multiplication (highest ILP on Zen 5).
+/// 8-lane CIOS Montgomery multiplication (6-accumulator layout minimizes Zen 5 `zmm` spills).
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
 pub(crate) fn mont_mul_mod(mask: __m512i, p: &L5, n0: __m512i, a: &L5, b: &L5) -> L5 {
-    let mut s = [_mm512_setzero_si512(); 10];
+    let zero = _mm512_setzero_si512();
+    let mut t = [zero; 6];
     for i in 0..5 {
+        let bi = b[i];
         for j in 0..5 {
-            s[i + j] = _mm512_madd52lo_epu64(s[i + j], a[j], b[i]);
-            s[i + j + 1] = _mm512_madd52hi_epu64(s[i + j + 1], a[j], b[i]);
+            t[j] = _mm512_madd52lo_epu64(t[j], a[j], bi);
+            t[j + 1] = _mm512_madd52hi_epu64(t[j + 1], a[j], bi);
         }
+        let m = _mm512_madd52lo_epu64(zero, t[0], n0);
+        let c0 = _mm512_srli_epi64(_mm512_madd52lo_epu64(t[0], m, p[0]), 52);
+        let mut prev = _mm512_add_epi64(_mm512_madd52hi_epu64(t[1], m, p[0]), c0);
+        for j in 1..5 {
+            t[j - 1] = _mm512_madd52lo_epu64(prev, m, p[j]);
+            prev = _mm512_madd52hi_epu64(t[j + 1], m, p[j]);
+        }
+        (t[4], t[5]) = (prev, zero);
     }
-    mont_reduce(mask, p, n0, s)
+    let (mut r, mut carry) = ([zero; 5], zero);
+    for j in 0..5 {
+        let v = _mm512_add_epi64(t[j], carry);
+        (r[j], carry) = (_mm512_and_si512(v, mask), _mm512_srli_epi64(v, 52));
+    }
+    r
 }
-
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
 pub(crate) fn mont_mul(c: &Ctx, a: &L5, b: &L5) -> L5 {
     mont_mul_mod(c.mask, &c.p, c.n0, a, b)
 }
-
 /// 8-lane SOS Montgomery squaring (85 `vpmadd52` vs 105 in `mont_mul`).
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
@@ -253,10 +268,9 @@ pub(crate) fn mont_sqr(c: &Ctx, a: &L5) -> L5 {
     }
     mont_reduce(c.mask, &c.p, c.n0, s)
 }
-
 #[inline]
 #[target_feature(enable = "avx512f")]
-fn sub_borrow(mask: __m512i, a: &L5, b: &L5) -> (L5, __m512i) {
+pub(crate) fn sub_borrow(mask: __m512i, a: &L5, b: &L5) -> (L5, __m512i) {
     let zero = _mm512_setzero_si512();
     let (mut d, mut borrow) = ([zero; 5], zero);
     for j in 0..5 {
@@ -265,30 +279,23 @@ fn sub_borrow(mask: __m512i, a: &L5, b: &L5) -> (L5, __m512i) {
     }
     (d, borrow)
 }
-
 #[inline]
 #[target_feature(enable = "avx512f")]
 pub(crate) fn canon_mod(mask: __m512i, m: &L5, a: &L5) -> L5 {
     let (d, borrow) = sub_borrow(mask, a, m);
-    sel(
-        _mm512_cmpeq_epi64_mask(borrow, _mm512_setzero_si512()),
-        a,
-        &d,
-    )
+    let ge = _mm512_cmpeq_epi64_mask(borrow, _mm512_setzero_si512());
+    sel(ge, a, &d)
 }
-
 #[inline]
 #[target_feature(enable = "avx512f")]
 pub(crate) fn canon(c: &Ctx, a: &L5) -> L5 {
     canon_mod(c.mask, &c.p, a)
 }
-
 #[inline]
 #[target_feature(enable = "avx512f")]
 pub(crate) fn sel(m: __mmask8, a: &L5, b: &L5) -> L5 {
     core::array::from_fn(|j| _mm512_mask_blend_epi64(m, a[j], b[j]))
 }
-
 #[inline]
 #[target_feature(enable = "avx512f")]
 pub(crate) fn add(c: &Ctx, a: &L5, b: &L5) -> L5 {
@@ -299,13 +306,11 @@ pub(crate) fn add(c: &Ctx, a: &L5, b: &L5) -> L5 {
     }
     r
 }
-
 #[inline]
 #[target_feature(enable = "avx512f")]
 pub(crate) fn add_red(c: &Ctx, a: &L5, b: &L5) -> L5 {
     canon_mod(c.mask, &c.two_p, &add(c, a, b))
 }
-
 #[inline]
 #[target_feature(enable = "avx512f")]
 pub(crate) fn sub(c: &Ctx, a: &L5, b: &L5) -> L5 {
@@ -319,30 +324,23 @@ pub(crate) fn sub(c: &Ctx, a: &L5, b: &L5) -> L5 {
     }
     r
 }
-
 #[inline]
 #[target_feature(enable = "avx512f")]
 pub(crate) fn sub_red(c: &Ctx, a: &L5, b: &L5) -> L5 {
     let (d, borrow) = sub_borrow(c.mask, a, b);
-    sel(
-        _mm512_cmpneq_epi64_mask(borrow, _mm512_setzero_si512()),
-        &d,
-        &add(c, &d, &c.two_p),
-    )
+    let neg = _mm512_cmpneq_epi64_mask(borrow, _mm512_setzero_si512());
+    sel(neg, &d, &add(c, &d, &c.two_p))
 }
-
 #[inline]
 #[target_feature(enable = "avx512f")]
 pub(crate) fn is_zero(a: &L5) -> __mmask8 {
     eq_canon(a, &[_mm512_setzero_si512(); 5])
 }
-
 #[inline]
 #[target_feature(enable = "avx512f")]
-fn eq_canon(a: &L5, b: &L5) -> __mmask8 {
+pub(crate) fn eq_canon(a: &L5, b: &L5) -> __mmask8 {
     (0..5).fold(0xffu8, |m, j| m & _mm512_cmpeq_epi64_mask(a[j], b[j]))
 }
-
 #[inline]
 #[target_feature(enable = "avx512f")]
 pub(crate) fn is_positive(c: &Ctx, a: &L5) -> __mmask8 {
@@ -357,32 +355,22 @@ pub(crate) fn is_positive(c: &Ctx, a: &L5) -> __mmask8 {
     }
     gt
 }
-
 #[inline]
 #[target_feature(enable = "avx512f")]
 pub(crate) fn neg_canon(c: &Ctx, a: &L5) -> L5 {
     let (r, _) = sub_borrow(c.mask, &c.p, a);
     sel(is_zero(a), &r, &[_mm512_setzero_si512(); 5])
 }
-
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
 pub(crate) fn to_plain(c: &Ctx, a: &L5) -> L5 {
     let z = _mm512_setzero_si512();
-    canon(
-        c,
-        &mont_reduce(
-            c.mask,
-            &c.p,
-            c.n0,
-            [a[0], a[1], a[2], a[3], a[4], z, z, z, z, z],
-        ),
-    )
+    let s = [a[0], a[1], a[2], a[3], a[4], z, z, z, z, z];
+    canon(c, &mont_reduce(c.mask, &c.p, c.n0, s))
 }
-
 #[inline]
 #[target_feature(enable = "avx512f")]
-fn sub_ab(c: &Ctx, ee: &L5, a: &L5, b: &L5) -> L5 {
+pub(crate) fn sub_ab(c: &Ctx, ee: &L5, a: &L5, b: &L5) -> L5 {
     let (mut e, mut borrow) = ([_mm512_setzero_si512(); 5], _mm512_setzero_si512());
     for j in 0..5 {
         let v = _mm512_add_epi64(
@@ -396,7 +384,6 @@ fn sub_ab(c: &Ctx, ee: &L5, a: &L5, b: &L5) -> L5 {
     }
     e
 }
-
 macro_rules! ed_finish {
     ($c:expr, $a:expr, $b:expr, $cc:expr, $dd:expr, $ee:expr) => {{
         let (c, a, b, cc, dd, ee) = ($c, &$a, &$b, &$cc, &$dd, &$ee);
@@ -418,7 +405,6 @@ macro_rules! ed_finish {
         }
     }};
 }
-
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
 pub(crate) fn madd_8m(c: &Ctx, p: &PtL, x: &L5, y: &L5, xy: &L5, dt: &L5) -> PtL {
@@ -431,46 +417,45 @@ pub(crate) fn madd_8m(c: &Ctx, p: &PtL, x: &L5, y: &L5, xy: &L5, dt: &L5) -> PtL
         mont_mul(c, &add(c, &p.x, &p.y), xy)
     )
 }
-
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
-pub(crate) fn padd_10m(c: &Ctx, p: &PtL, q: &PtL) -> PtL {
+pub(crate) fn padd_9m(c: &Ctx, p: &PtL, q: &PtL, q_dt: &L5) -> PtL {
     ed_finish!(
         c,
         mont_mul(c, &p.x, &q.x),
         mont_mul(c, &p.y, &q.y),
-        mont_mul(c, &mont_mul(c, &p.t, &q.t), &c.d),
+        mont_mul(c, &p.t, q_dt),
         mont_mul(c, &p.z, &q.z),
         mont_mul(c, &add(c, &p.x, &p.y), &add(c, &q.x, &q.y))
     )
 }
-
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+pub(crate) fn padd_10m(c: &Ctx, p: &PtL, q: &PtL) -> PtL {
+    padd_9m(c, p, q, &mont_mul(c, &q.t, &c.d))
+}
 /// 8-lane twisted-Edwards doubling for `a = -5`: 4S + 3M (`NEED_T = false`) or 4S + 4M (`true`).
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
 pub(crate) fn pdbl<const NEED_T: bool>(c: &Ctx, p: &PtL) -> PtL {
     let (a, b, z2) = (mont_sqr(c, &p.x), mont_sqr(c, &p.y), mont_sqr(c, &p.z));
-    let (ee, cc) = (mont_sqr(c, &add(c, &p.x, &p.y)), add_red(c, &z2, &z2));
+    let (ee, cc) = (mont_sqr(c, &add(c, &p.x, &p.y)), add(c, &z2, &z2));
     let a2 = add_red(c, &a, &a);
     let a5 = add_red(c, &add_red(c, &a2, &a2), &a);
     let (e, g, fp, hp) = (
         sub_ab(c, &ee, &a, &b),
         sub(c, &b, &a5),
-        sub(c, &add_red(c, &cc, &a5), &b),
+        sub(c, &add(c, &cc, &a5), &b),
         add(c, &a5, &b),
     );
+    let (z, t) = ([_mm512_setzero_si512(); 5], NEED_T);
     PtL {
         x: mont_mul(c, &e, &fp),
         y: mont_mul(c, &g, &hp),
-        t: if NEED_T {
-            mont_mul(c, &e, &hp)
-        } else {
-            [_mm512_setzero_si512(); 5]
-        },
+        t: if t { mont_mul(c, &e, &hp) } else { z },
         z: mont_mul(c, &fp, &g),
     }
 }
-
 /// 8-lane projective Bandersnatch GLV endomorphism `psi(P)` (2S + 8M, inversion-free).
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
@@ -488,7 +473,6 @@ pub(crate) fn psi_proj(c: &Ctx, p: &PtL) -> PtL {
         z: mont_mul(c, &dx, &dy),
     }
 }
-
 #[inline]
 #[target_feature(enable = "avx512f")]
 pub(crate) fn transpose8(r: &[__m512i; 8]) -> [__m512i; 8] {
@@ -515,7 +499,6 @@ pub(crate) fn transpose8(r: &[__m512i; 8]) -> [__m512i; 8] {
         sh(i < 4, u[k], u[k + 4])
     })
 }
-
 #[inline]
 #[target_feature(enable = "avx512f")]
 pub(crate) fn transpose4(r: &[__m256i; 8]) -> [__m512i; 4] {
@@ -534,7 +517,6 @@ pub(crate) fn transpose4(r: &[__m256i; 8]) -> [__m512i; 4] {
         _mm512_shuffle_i64x2::<0xdd>(t1, t3),
     ]
 }
-
 #[inline]
 #[target_feature(enable = "avx512f")]
 pub(crate) fn load_words(a: &[u64; 8]) -> __m512i {
@@ -547,7 +529,6 @@ pub(crate) fn store_words(a: &mut [u64; 8], v: __m512i) {
     // SAFETY: `a` is 64 bytes valid for writes.
     unsafe { _mm512_storeu_si512(a.as_mut_ptr() as *mut _, v) }
 }
-
 #[inline]
 #[target_feature(enable = "avx512f")]
 pub(crate) fn limbs_to_words(l: &L5) -> [__m512i; 4] {
@@ -558,28 +539,25 @@ pub(crate) fn limbs_to_words(l: &L5) -> [__m512i; 4] {
         _mm512_or_si512(_mm512_srli_epi64(l[3], 36), _mm512_slli_epi64(l[4], 16)),
     ]
 }
-
 #[inline]
 #[target_feature(enable = "avx512f")]
 pub(crate) fn words_to_limbs(c: &Ctx, w: &[__m512i; 4]) -> L5 {
+    macro_rules! join {
+        ($a:expr, $b:expr, $r:literal, $l:literal) => {
+            _mm512_and_si512(
+                _mm512_or_si512(_mm512_srli_epi64::<$r>($a), _mm512_slli_epi64::<$l>($b)),
+                c.mask,
+            )
+        };
+    }
     [
         _mm512_and_si512(w[0], c.mask),
-        _mm512_and_si512(
-            _mm512_or_si512(_mm512_srli_epi64::<52>(w[0]), _mm512_slli_epi64::<12>(w[1])),
-            c.mask,
-        ),
-        _mm512_and_si512(
-            _mm512_or_si512(_mm512_srli_epi64::<40>(w[1]), _mm512_slli_epi64::<24>(w[2])),
-            c.mask,
-        ),
-        _mm512_and_si512(
-            _mm512_or_si512(_mm512_srli_epi64::<28>(w[2]), _mm512_slli_epi64::<36>(w[3])),
-            c.mask,
-        ),
+        join!(w[0], w[1], 52, 12),
+        join!(w[1], w[2], 40, 24),
+        join!(w[2], w[3], 28, 36),
         _mm512_srli_epi64::<16>(w[3]),
     ]
 }
-
 pub(crate) fn to_limbs52(b: &BigInt<4>) -> [u64; 5] {
     let w = b.0;
     core::array::from_fn(|i| {
@@ -608,7 +586,6 @@ pub(crate) fn to_words(v: &L5) -> [[u64; 8]; 5] {
     }
     w
 }
-
 /// Loads 8 projective points (raw ark Montgomery limbs) from `ptrs[0..8]`.
 #[inline]
 #[target_feature(enable = "avx512f")]
@@ -640,7 +617,6 @@ pub(crate) unsafe fn load_proj_ptrs(
         coord(core::mem::offset_of!(EdwardsProjective, z)),
     )
 }
-
 #[inline]
 #[target_feature(enable = "avx512f")]
 pub(crate) fn store_limbs4(v: &L5) -> [[u64; 8]; 4] {
@@ -651,15 +627,11 @@ pub(crate) fn store_limbs4(v: &L5) -> [[u64; 8]; 4] {
     }
     out
 }
-
 #[target_feature(enable = "avx512f,avx512ifma")]
 pub(crate) fn store_fq8_scaled(c: &Ctx, v: &L5, k: &L5) -> [Fq; 8] {
-    let out = store_limbs4(&canon(c, &mont_mul(c, v, k)));
-    core::array::from_fn(|l| {
-        Fq::new_unchecked(BigInt([out[0][l], out[1][l], out[2][l], out[3][l]]))
-    })
+    let [w0, w1, w2, w3] = store_limbs4(&canon(c, &mont_mul(c, v, k)));
+    core::array::from_fn(|l| Fq::new_unchecked(BigInt([w0[l], w1[l], w2[l], w3[l]])))
 }
-
 #[target_feature(enable = "avx512f,avx512ifma")]
 pub(crate) fn unlane_pt(c: &Ctx, p: &PtL) -> [EdwardsProjective; 8] {
     let (xs, ys, ts, zs) = (
@@ -670,10 +642,8 @@ pub(crate) fn unlane_pt(c: &Ctx, p: &PtL) -> [EdwardsProjective; 8] {
     );
     core::array::from_fn(|l| EdwardsProjective::new_unchecked(xs[l], ys[l], ts[l], zs[l]))
 }
-
 const JACOBI_K: u32 = 51;
 const JACOBI_BATCHES: usize = 22;
-
 #[target_feature(enable = "avx512f,avx512ifma")]
 pub(crate) fn jacobi_multi<const G: usize>(
     c: &Ctx,
@@ -691,44 +661,69 @@ pub(crate) fn jacobi_multi<const G: usize>(
         let unit = eq_canon(&g[i], &c.one) | eq_canon(&g[i], &c.neg_one);
         (residue[i], decided[i]) = (unit, is_zero(&g[i]) | unit);
     }
-    let (mut eta, mut jac) = ([ones; G], [zero; G]);
+    let (mut eta, mut jac, mut small) = ([ones; G], [zero; G], false);
+    macro_rules! jac_step {
+        ($f0:expr, $g0:expr, $eta:expr, $jac:expr $(, $u:expr, $v:expr, $q:expr, $r:expr)?) => {{
+            let odd = _mm512_test_epi64_mask($g0, one);
+            let swap = odd & _mm512_cmplt_epi64_mask($eta, zero);
+            let fg = _mm512_srli_epi64(_mm512_and_si512($f0, $g0), 1);
+            $jac = _mm512_mask_xor_epi64($jac, swap, $jac, fg);
+            $g0 = _mm512_mask_add_epi64($g0, odd, $g0, $f0);
+            $($q = _mm512_mask_add_epi64($q, odd, $q, $u);
+              $r = _mm512_mask_add_epi64($r, odd, $r, $v);)?
+            $f0 = _mm512_mask_sub_epi64($f0, swap, $g0, $f0);
+            $($u = _mm512_mask_sub_epi64($u, swap, $q, $u);
+              $v = _mm512_mask_sub_epi64($v, swap, $r, $v);)?
+            $eta = _mm512_mask_xor_epi64(_mm512_sub_epi64($eta, one), swap, $eta, ones);
+            $jac = _mm512_xor_si512(
+                $jac,
+                _mm512_xor_si512(_mm512_srli_epi64($f0, 1), _mm512_srli_epi64($f0, 2)),
+            );
+            $g0 = _mm512_srli_epi64($g0, 1);
+            $(($u, $v) = (_mm512_slli_epi64($u, 1), _mm512_slli_epi64($v, 1));)?
+        }};
+    }
     for _ in 0..batches {
         let mut f0: [__m512i; G] =
             core::array::from_fn(|i| _mm512_or_si512(f[i][0], _mm512_slli_epi64::<52>(f[i][1])));
         let mut g0: [__m512i; G] =
             core::array::from_fn(|i| _mm512_or_si512(g[i][0], _mm512_slli_epi64::<52>(g[i][1])));
         let (mut u, mut v, mut q, mut r) = ([one; G], [zero; G], [zero; G], [one; G]);
-        for _ in 0..JACOBI_K {
-            for i in 0..G {
-                let odd = _mm512_test_epi64_mask(g0[i], one);
-                let swap = odd & _mm512_cmplt_epi64_mask(eta[i], zero);
-                jac[i] = _mm512_mask_xor_epi64(
-                    jac[i],
-                    swap,
-                    jac[i],
-                    _mm512_srli_epi64(_mm512_and_si512(f0[i], g0[i]), 1),
-                );
-                g0[i] = _mm512_mask_add_epi64(g0[i], odd, g0[i], f0[i]);
-                q[i] = _mm512_mask_add_epi64(q[i], odd, q[i], u[i]);
-                r[i] = _mm512_mask_add_epi64(r[i], odd, r[i], v[i]);
-                f0[i] = _mm512_mask_sub_epi64(f0[i], swap, g0[i], f0[i]);
-                u[i] = _mm512_mask_sub_epi64(u[i], swap, q[i], u[i]);
-                v[i] = _mm512_mask_sub_epi64(v[i], swap, r[i], v[i]);
-                eta[i] = _mm512_mask_xor_epi64(_mm512_sub_epi64(eta[i], one), swap, eta[i], ones);
-                jac[i] = _mm512_xor_si512(
-                    jac[i],
-                    _mm512_xor_si512(_mm512_srli_epi64(f0[i], 1), _mm512_srli_epi64(f0[i], 2)),
-                );
-                g0[i] = _mm512_srli_epi64(g0[i], 1);
-                (u[i], v[i]) = (_mm512_slli_epi64(u[i], 1), _mm512_slli_epi64(v[i], 1));
+        if small {
+            for _ in 0..JACOBI_K {
+                for i in 0..G {
+                    jac_step!(f0[i], g0[i], eta[i], jac[i]);
+                }
+            }
+        } else {
+            for _ in 0..JACOBI_K {
+                for i in 0..G {
+                    jac_step!(f0[i], g0[i], eta[i], jac[i], u[i], v[i], q[i], r[i]);
+                }
             }
         }
         let mut all: __mmask8 = 0xff;
+        let mut next_small = true;
         for i in 0..G {
-            (f[i], g[i]) = (
-                combine_shift(c, &f[i], &g[i], u[i], v[i]),
-                combine_shift(c, &f[i], &g[i], q[i], r[i]),
-            );
+            let mut nlimbs = if small { 1 } else { 5usize };
+            while nlimbs > 1
+                && _mm512_test_epi64_mask(_mm512_or_si512(f[i][nlimbs - 1], g[i][nlimbs - 1]), ones)
+                    == 0
+            {
+                nlimbs -= 1;
+            }
+            if nlimbs == 1 {
+                (f[i][0], g[i][0]) = (f0[i], g0[i]);
+            } else {
+                (f[i], g[i]) = (
+                    combine_shift(c, &f[i], &g[i], u[i], v[i], nlimbs),
+                    combine_shift(c, &f[i], &g[i], q[i], r[i], nlimbs),
+                );
+                let hi = (1..nlimbs).fold(zero, |a, j| {
+                    _mm512_or_si512(a, _mm512_or_si512(f[i][j], g[i][j]))
+                });
+                next_small &= _mm512_test_epi64_mask(hi, ones) == 0;
+            }
             let is_one = (1..5).fold(_mm512_cmpeq_epi64_mask(f[i][0], one), |m, j| {
                 m & _mm512_cmpeq_epi64_mask(f[i][j], zero)
             });
@@ -737,102 +732,221 @@ pub(crate) fn jacobi_multi<const G: usize>(
             decided[i] |= newly;
             all &= decided[i];
         }
+        small = next_small;
         if all == 0xff {
             break;
         }
     }
     (residue, decided)
 }
-
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
-fn combine_shift(c: &Ctx, f: &L5, g: &L5, a: __m512i, b: __m512i) -> L5 {
+fn combine_shift(c: &Ctx, f: &L5, g: &L5, a: __m512i, b: __m512i, nlimbs: usize) -> L5 {
     let zero = _mm512_setzero_si512();
     let (mut t, mut hi_prev, mut carry) = ([zero; 6], zero, zero);
-    for j in 0..5 {
+    for j in 0..nlimbs {
         let lo = _mm512_madd52lo_epu64(_mm512_madd52lo_epu64(zero, a, f[j]), b, g[j]);
         let hi = _mm512_madd52hi_epu64(_mm512_madd52hi_epu64(zero, a, f[j]), b, g[j]);
         (t[j], hi_prev) = (_mm512_add_epi64(lo, hi_prev), hi);
     }
-    t[5] = hi_prev;
-    for j in 0..6 {
+    t[nlimbs] = hi_prev;
+    for j in 0..=nlimbs {
         let s = _mm512_add_epi64(t[j], carry);
         (t[j], carry) = (_mm512_and_si512(s, c.mask), _mm512_srli_epi64(s, 52));
     }
-    core::array::from_fn(|j| {
-        _mm512_and_si512(
+    let mut out = [zero; 5];
+    for j in 0..nlimbs {
+        out[j] = _mm512_and_si512(
             _mm512_or_si512(
                 _mm512_srli_epi64(t[j], JACOBI_K),
                 _mm512_slli_epi64(t[j + 1], 52 - JACOBI_K),
             ),
             c.mask,
-        )
-    })
-}
-
-/// `x^e` on `G` lane groups using 4-bit sliding window + SOS `mont_sqr` / `mont_mul`.
-#[target_feature(enable = "avx512f,avx512ifma")]
-pub(crate) fn pow_multi<const G: usize>(c: &Ctx, x: &[L5; G], e: &[u64; 4]) -> [L5; G] {
-    let odd: [[L5; 8]; G] = core::array::from_fn(|g| {
-        let (x2, mut t) = (mont_sqr(c, &x[g]), [x[g]; 8]);
-        for i in 1..8 {
-            t[i] = mont_mul(c, &t[i - 1], &x2);
-        }
-        t
-    });
-    let bit = |k: usize| (e[k / 64] >> (k % 64)) & 1;
-    let mut i = 256usize;
-    while i > 0 && bit(i - 1) == 0 {
-        i -= 1;
+        );
     }
-    let (mut acc, mut first) = ([c.one; G], true);
-    while i > 0 {
-        i -= 1;
-        if bit(i) == 0 {
-            for g in 0..G {
-                acc[g] = mont_sqr(c, &acc[g]);
-            }
-            continue;
+    out
+}
+/// Optimal BLS12-381 `v^((t - 1) / 2)` (`219 S + 30 M`).
+#[target_feature(enable = "avx512f,avx512ifma")]
+fn pow_e_sqrt<const G: usize>(c: &Ctx, v: &[L5; G]) -> [L5; G] {
+    let sq = |mut x: [L5; G], n: usize| {
+        for _ in 0..n {
+            (0..G).for_each(|g| x[g] = mont_sqr(c, &x[g]));
         }
-        let mut lo = i.saturating_sub(3);
-        while bit(lo) == 0 {
-            lo += 1;
-        }
-        let val = (lo..=i)
+        x
+    };
+    let ml = |a: &[L5; G], b: &[L5; G]| core::array::from_fn(|g| mont_mul(c, &a[g], &b[g]));
+    let pow_k = |x: &[L5; G]| {
+        let x13 = ml(&sq(ml(&sq(*x, 1), x), 2), x);
+        ml(&sq(ml(&sq(x13, 3), x), 9), x)
+    };
+    let v3 = ml(&sq(*v, 1), v);
+    let v6 = sq(v3, 1);
+    let (v7, v12) = (ml(&v6, v), sq(v6, 1));
+    let (v13, v15) = (ml(&v12, v), ml(&v12, &v3));
+    let b0 = sq(ml(&sq(ml(&sq(v13, 3), v), 9), v), 32);
+    let h = ml(&sq(pow_k(&b0), 31), &b0);
+    let mut p = ml(&sq(h, 4), &v7);
+    for _ in 0..7 {
+        p = ml(&sq(p, 4), &v15);
+    }
+    let p1 = ml(&sq(pow_k(&p), 32), &p);
+    let p2 = ml(&sq(pow_k(&p1), 32), &p1);
+    ml(&p2, &h)
+}
+/// Exact Pornin binary-GCD modular inverse on `Fq` (~1.27 us on Zen 5, zero lookup tables).
+pub(crate) fn fq_inv_pornin(x: Fq) -> Fq {
+    const P: [u64; 4] = Fq::MODULUS.0;
+    const NEG_P0_INV: u64 = 0xffff_fffe_ffff_ffff;
+    const R2_MOD_P: [u64; 4] = [
+        0xc999_e990_f3f2_9c6d,
+        0x2b6c_edcb_8792_5c23,
+        0x05d3_1496_7254_398f,
+        0x0748_d9d9_9f59_ff11,
+    ];
+    let mut a = x.0 .0;
+    if a == [0; 4] {
+        return Fq::from(0u64);
+    }
+    let (mut b, mut u, mut v) = (P, R2_MOD_P, [0u64; 4]);
+    let bitlen = |x: &[u64; 4]| -> u32 {
+        (0..4)
             .rev()
-            .fold(0usize, |v, k| (v << 1) | bit(k) as usize);
-        if !core::mem::take(&mut first) {
-            for _ in 0..(i - lo + 1) {
-                for g in 0..G {
-                    acc[g] = mont_sqr(c, &acc[g]);
+            .find(|&i| x[i] != 0)
+            .map_or(0, |i| (i as u32 + 1) * 64 - x[i].leading_zeros())
+    };
+    #[inline(always)]
+    fn inner(mut xa: u64, mut xb: u64) -> (i64, i64, i64, i64, u32) {
+        let (mut f0, mut g0, mut f1, mut g1, mut k) = (1i64, 0i64, 0i64, 1i64, 0u32);
+        while k < 31 && xa != 0 {
+            let tz = xa.trailing_zeros().min(31 - k);
+            if tz != 0 {
+                (xa, f1, g1, k) = (xa >> tz, f1 << tz, g1 << tz, k + tz);
+                if k == 31 {
+                    break;
                 }
             }
-            for g in 0..G {
-                acc[g] = mont_mul(c, &acc[g], &odd[g][val >> 1]);
+            if xa < xb {
+                ((xa, xb), (f0, f1), (g0, g1)) = ((xb, xa), (f1, f0), (g1, g0));
             }
-        } else {
-            acc = core::array::from_fn(|g| odd[g][val >> 1]);
+            (xa, f0, g0, f1, g1, k) = ((xa - xb) >> 1, f0 - f1, g0 - g1, f1 << 1, g1 << 1, k + 1);
         }
-        i = lo;
+        (f0, g0, f1, g1, k)
     }
-    acc
+    #[inline(always)]
+    fn lin4(a: &[u64; 4], b: &[u64; 4], f: i64, g: i64) -> ([u64; 4], i128) {
+        let (mut c, mut t) = (0i128, [0u64; 4]);
+        for i in 0..4 {
+            let val = c + (f as i128) * (a[i] as i128) + (g as i128) * (b[i] as i128);
+            (t[i], c) = (val as u64, val >> 64);
+        }
+        (t, c)
+    }
+    #[inline(always)]
+    fn lshr(a: &[u64; 4], b: &[u64; 4], f: i64, g: i64, sh: u32) -> ([u64; 4], bool) {
+        let (t4, c) = lin4(a, b, f, g);
+        let mut t = [t4[0], t4[1], t4[2], t4[3], c as u64];
+        if c < 0 {
+            let mut br = 0u128;
+            for w in &mut t {
+                let val = 0u128.wrapping_sub(*w as u128).wrapping_sub(br);
+                (*w, br) = (val as u64, (val >> 127) & 1);
+            }
+        }
+        (
+            core::array::from_fn(|i| (t[i] >> sh) | (t[i + 1] << (64 - sh))),
+            c < 0,
+        )
+    }
+    #[inline(always)]
+    fn lmod(u: &[u64; 4], v: &[u64; 4], f: i64, g: i64, sh: u32) -> [u64; 4] {
+        let (t, c) = lin4(u, v, f, g);
+        let m = (t[0].wrapping_mul(NEG_P0_INV) & ((1u64 << sh) - 1)) as i128;
+        let (mut c2, mut s) = (0i128, [0u64; 4]);
+        for i in 0..4 {
+            let val = (t[i] as i128) + m * (P[i] as i128) + c2;
+            (s[i], c2) = (val as u64, val >> 64);
+        }
+        let (hi, rsh) = (c + c2, 64 - sh);
+        let mut rb = BigInt(core::array::from_fn(|i| {
+            let nxt = if i < 3 { s[i + 1] } else { hi as u64 };
+            (s[i] >> sh) | (nxt << rsh)
+        }));
+        let top = hi >> sh;
+        if top < 0 {
+            rb.add_with_carry(&Fq::MODULUS);
+        } else if top > 0 || rb >= Fq::MODULUS {
+            rb.sub_with_borrow(&Fq::MODULUS);
+        }
+        rb.0
+    }
+    loop {
+        let m = bitlen(&a).max(bitlen(&b));
+        if m <= 64 {
+            let (mut xa, mut xb) = (a[0], b[0]);
+            while xa != 0 {
+                let (f0, g0, f1, g1, k) = inner(xa, xb);
+                let na = ((f0 as i128 * xa as i128 + g0 as i128 * xb as i128) >> k) as u64;
+                let nb = ((f1 as i128 * xa as i128 + g1 as i128 * xb as i128) >> k) as u64;
+                (xa, xb, u, v) = (na, nb, lmod(&u, &v, f0, g0, k), lmod(&u, &v, f1, g1, k));
+            }
+            return Fq::new_unchecked(BigInt(v));
+        }
+        let (wi, bi) = (((m - 32) >> 6) as usize, (m - 32) & 63);
+        let top = |x: &[u64; 4]| {
+            let hi = if bi == 0 || wi == 3 {
+                x[wi] >> bi
+            } else {
+                (x[wi] >> bi) | (x[wi + 1] << (64 - bi))
+            };
+            ((hi & 0xffff_ffff) << 32) | (x[0] & 0xffff_ffff)
+        };
+        let (mut f0, mut g0, mut f1, mut g1, k) = inner(top(&a), top(&b));
+        let ((na, neg_a), (nb, neg_b)) = (lshr(&a, &b, f0, g0, k), lshr(&a, &b, f1, g1, k));
+        if neg_a {
+            (f0, g0) = (-f0, -g0);
+        }
+        if neg_b {
+            (f1, g1) = (-f1, -g1);
+        }
+        (a, b, u, v) = (na, nb, lmod(&u, &v, f0, g0, k), lmod(&u, &v, f1, g1, k));
+    }
 }
-
+/// Inverts 32 field elements (`4 * 8` lanes in IFMA `R = 2^260`) via one scalar `fq_inv_pornin`.
 #[target_feature(enable = "avx512f,avx512ifma")]
 pub(crate) fn batch_inverse_4(c: &Ctx, d: &mut [L5; 4]) {
     let mut p = [d[0]; 4];
-    for i in 1..4 {
-        p[i] = mont_mul(c, &p[i - 1], &d[i]);
+    (1..4).for_each(|i| p[i] = mont_mul(c, &p[i - 1], &d[i]));
+    let raw = store_limbs4(&canon(c, &p[3]));
+    let (mut f, mut zmask) = ([Fq::one(); 8], 0u8);
+    for l in 0..8 {
+        let w = [raw[0][l], raw[1][l], raw[2][l], raw[3][l]];
+        if w == [0; 4] {
+            zmask |= 1 << l;
+        } else {
+            f[l] = Fq::new_unchecked(BigInt(w));
+        }
     }
-    let mut inv = pow_multi::<1>(c, &[p[3]], &c.modulus_minus_two)[0];
+    let (mut pr, mut out_w) = ([f[0]; 8], [[0u64; 8]; 4]);
+    (1..8).for_each(|l| pr[l] = pr[l - 1] * f[l]);
+    let mut sc_inv = fq_inv_pornin(pr[7]) * Fq::from(256u64);
+    for l in (0..8).rev() {
+        let li = if l == 0 { sc_inv } else { sc_inv * pr[l - 1] };
+        sc_inv *= f[l];
+        let w = if (zmask >> l) & 1 != 0 {
+            [0; 4]
+        } else {
+            li.0 .0
+        };
+        (0..4).for_each(|j| out_w[j][l] = w[j]);
+    }
+    let mut inv = words_to_limbs(c, &core::array::from_fn(|j| load_words(&out_w[j])));
     for i in (1..4).rev() {
         let di = d[i];
-        d[i] = mont_mul(c, &inv, &p[i - 1]);
-        inv = mont_mul(c, &inv, &di);
+        (d[i], inv) = (mont_mul(c, &inv, &p[i - 1]), mont_mul(c, &inv, &di));
     }
     d[0] = inv;
 }
-
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
 fn dlog256(c: &Ctx, b: &L5) -> (__m512i, __mmask8) {
@@ -851,7 +965,6 @@ fn dlog256(c: &Ctx, b: &L5) -> (__m512i, __mmask8) {
     };
     (j, _mm512_cmpeq_epi64_mask(k, key))
 }
-
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
 unsafe fn neg_pow_gather(c: &Ctx, i: usize, j: __m512i) -> L5 {
@@ -862,7 +975,6 @@ unsafe fn neg_pow_gather(c: &Ctx, i: usize, j: __m512i) -> L5 {
         _mm512_i64gather_epi64::<8>(idx, c.neg_pow.as_ptr().add(l) as *const _)
     })
 }
-
 #[target_feature(enable = "avx512f,avx512ifma")]
 fn sqrt_ratio_dlog(
     c: &Ctx,
@@ -870,7 +982,7 @@ fn sqrt_ratio_dlog(
     d: &[L5; GROUPS],
 ) -> ([L5; GROUPS], [__mmask8; GROUPS]) {
     let v: [L5; GROUPS] = core::array::from_fn(|g| mont_mul(c, &n[g], &d[g]));
-    let mut s = pow_multi::<GROUPS>(c, &v, &Fq::TRACE_MINUS_ONE_DIV_TWO.0);
+    let mut s = pow_e_sqrt::<GROUPS>(c, &v);
     let b: [L5; GROUPS] = core::array::from_fn(|g| mont_mul(c, &mont_sqr(c, &s[g]), &v[g]));
     let sq8 = |mut cur: [L5; GROUPS]| {
         for _ in 0..8 {
@@ -889,39 +1001,25 @@ fn sqrt_ratio_dlog(
         let even = _mm512_testn_epi64_mask(j0, _mm512_set1_epi64(1));
         // SAFETY: rows < 6 and `j0..j3 < 256` from `dlog_vals` (`j0 >> 1 < 128`).
         unsafe {
-            let t1 = mont_mul(c, &b16[g], &neg_pow_gather(c, 1, j0));
-            let h0 = neg_pow_gather(c, 2, _mm512_srli_epi64::<1>(j0));
-            let (j1, f1) = dlog256(c, &t1);
-            let t2 = mont_mul(
-                c,
-                &mont_mul(c, &b8[g], &neg_pow_gather(c, 0, j0)),
-                &neg_pow_gather(c, 1, j1),
-            );
-            let (j2, f2) = dlog256(c, &t2);
-            let u = mont_mul(
-                c,
-                &mont_mul(c, &h0, &neg_pow_gather(c, 3, j1)),
-                &neg_pow_gather(c, 4, j2),
-            );
-            let (j3, f3) = dlog256(c, &mont_mul(c, &b[g], &mont_sqr(c, &u)));
-            s[g] = mont_mul(c, &mont_mul(c, &s[g], &u), &neg_pow_gather(c, 5, j3));
-            y[g] = mont_mul(c, &s[g], &n[g]);
-            ok[g] = even
-                & f0
-                & f1
-                & f2
-                & f3
-                & eq_canon(&canon(c, &mont_mul(c, &mont_sqr(c, &s[g]), &v[g])), &c.one);
+            let ml = |a: &L5, b: &L5| mont_mul(c, a, b);
+            let np = |i, j| neg_pow_gather(c, i, j);
+            let (j1, f1) = dlog256(c, &ml(&b16[g], &np(1, j0)));
+            let h0 = np(2, _mm512_srli_epi64::<1>(j0));
+            let (j2, f2) = dlog256(c, &ml(&ml(&b8[g], &np(0, j0)), &np(1, j1)));
+            let u = ml(&ml(&h0, &np(3, j1)), &np(4, j2));
+            let (j3, f3) = dlog256(c, &ml(&b[g], &mont_sqr(c, &u)));
+            s[g] = ml(&ml(&s[g], &u), &np(5, j3));
+            y[g] = ml(&s[g], &n[g]);
+            let check = eq_canon(&canon(c, &ml(&mont_sqr(c, &s[g]), &v[g])), &c.one);
+            ok[g] = even & f0 & f1 & f2 & f3 & check;
         }
     }
     (y, ok)
 }
-
 #[target_feature(enable = "avx512f,avx512ifma")]
 pub(crate) fn decode_chunks(xs: &[[[u64; 4]; CHUNK]]) -> Vec<ChunkDecode> {
     decode_chunks_with(xs, JACOBI_BATCHES)
 }
-
 #[target_feature(enable = "avx512f,avx512ifma")]
 fn decode_chunks_with(xs: &[[[u64; 4]; CHUNK]], jacobi_batches: usize) -> Vec<ChunkDecode> {
     assert!(!xs.is_empty() && xs.len() <= TASK_CHUNKS);
@@ -952,8 +1050,12 @@ fn decode_chunks_with(xs: &[[[u64; 4]; CHUNK]], jacobi_batches: usize) -> Vec<Ch
                     qr_mask[g] = if dec[j] == 0xff {
                         res[j]
                     } else {
-                        let leg = pow_multi::<1>(c, &[nv[g]], &Fq::MODULUS_MINUS_ONE_DIV_TWO.0);
-                        (res[j] & dec[j]) | (eq_canon(&canon(c, &leg[0]), &c.one) & !dec[j])
+                        let [es] = pow_e_sqrt::<1>(c, &[nv[g]]);
+                        let mut leg = mont_mul(c, &mont_sqr(c, &es), &nv[g]);
+                        for _ in 0..31 {
+                            leg = mont_sqr(c, &leg);
+                        }
+                        (res[j] & dec[j]) | (eq_canon(&canon(c, &leg), &c.one) & !dec[j])
                     };
                 }
             }
@@ -987,7 +1089,6 @@ mod tests {
     use ark_ec::CurveGroup;
     use ark_ff::{LegendreSymbol, UniformRand, Zero};
     use rand_chacha::rand_core::SeedableRng;
-
     #[target_feature(enable = "avx512f,avx512ifma")]
     fn load_fq8(c: &Ctx, xs: &[Fq; 8]) -> L5 {
         let halves = core::array::from_fn(|l| {
@@ -996,7 +1097,6 @@ mod tests {
         });
         mont_mul(c, &words_to_limbs(c, &transpose4(&halves)), &c.k264)
     }
-
     #[test]
     fn mont_ops_jacobi_and_decode_match_scalar() {
         if !crate::element::tests::lanes_under_test() {
@@ -1020,6 +1120,9 @@ mod tests {
                 s8(sub_red(c, &la, &lb)),
                 core::array::from_fn(|i| a[i] - b[i])
             );
+            for x in [Fq::zero(), Fq::one(), -Fq::one(), a[0], b[0], a[7] * b[7]] {
+                assert_eq!(fq_inv_pornin(x), x.inverse().unwrap_or_default());
+            }
             let mut u = [Fq::from(3u64); 8];
             (u[0], u[1], u[2]) = (Fq::zero(), Fq::one(), -Fq::one());
             assert_eq!(

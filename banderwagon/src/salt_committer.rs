@@ -1,5 +1,5 @@
 //! Fixed-base precomputed Multi-Scalar Multiplication (`Committer`) for SALT commitments.
-use crate::element::Element;
+use crate::{element::Element, lanes::window_digit};
 use ark_ec::{twisted_edwards::TECurveConfig, AdditiveGroup, CurveGroup};
 use ark_ed_on_bls12_381_bandersnatch::{
     BandersnatchConfig, EdwardsAffine, EdwardsProjective, Fq, Fr,
@@ -7,17 +7,6 @@ use ark_ed_on_bls12_381_bandersnatch::{
 use ark_ff::{PrimeField, Zero};
 use salt_macros::{chunks, iter, prelude::*, thread_chunk_size};
 use std::vec::Vec;
-
-#[inline(always)]
-pub(crate) fn window_digit(words: &[u64; 4], w: usize, i: usize) -> usize {
-    let (word, off) = ((i * w) >> 6, (i * w) & 63);
-    let mut d = words[word] >> off;
-    if off + w > 64 && word < 3 {
-        d |= words[word + 1] << (64 - off);
-    }
-    (d & ((1u64 << w) - 1)) as usize
-}
-
 /// Precomputed fixed-base MSM engine storing signed-window multiples of base points.
 #[derive(Clone, Debug)]
 pub struct Committer {
@@ -26,12 +15,10 @@ pub struct Committer {
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     lane: Option<crate::ifma_committer::LaneTables>,
 }
-
 impl Committer {
     pub fn new(bases: &[Element], window_size: usize) -> Committer {
         Self::build(bases, window_size, true)
     }
-
     fn build(bases: &[Element], window_size: usize, use_lanes: bool) -> Committer {
         let (win_num, half) = (253 / window_size + 1, 1usize << (window_size - 1));
         let tables: Vec<Vec<EdwardsAffine>> = iter!(bases)
@@ -51,7 +38,7 @@ impl Committer {
             .collect();
         #[cfg(all(target_arch = "x86_64", feature = "std"))]
         let lane = use_lanes
-            .then(|| crate::ifma_committer::LaneTables::new(&tables))
+            .then(|| crate::ifma_committer::LaneTables::new(&tables, window_size))
             .flatten();
         #[cfg(not(all(target_arch = "x86_64", feature = "std")))]
         let _ = use_lanes;
@@ -65,15 +52,13 @@ impl Committer {
             lane,
         }
     }
-
     pub fn num_bases(&self) -> usize {
         #[cfg(all(target_arch = "x86_64", feature = "std"))]
         if let Some(l) = &self.lane {
-            return l.entries.len();
+            return l.num_bases;
         }
         self.tables.len()
     }
-
     #[inline(always)]
     fn table_xy(&self, g_i: usize, idx: usize) -> (Fq, Fq) {
         #[cfg(all(target_arch = "x86_64", feature = "std"))]
@@ -85,8 +70,9 @@ impl Committer {
                 0xb006_3a87_8907_ba84,
                 0x6cae_ccdd_f703_a573,
             ]));
-            let e = &l.entries[g_i][idx];
-            return (
+            let (win, d) = (idx / l.half_wnd, idx % l.half_wnd);
+            let e = &l.entries[win * l.win_stride + g_i * l.half_wnd + d];
+            return crate::ifma_committer::sw_to_ed_scalar(
                 Fq::new_unchecked(ark_ff::BigInt(e.x)) * INV16,
                 Fq::new_unchecked(ark_ff::BigInt(e.y)) * INV16,
             );
@@ -94,7 +80,6 @@ impl Committer {
         let p = &self.tables[g_i][idx];
         (p.x, p.y)
     }
-
     pub fn mul_index(&self, scalar: &Fr, g_i: usize) -> Element {
         let (words, w) = (scalar.into_bigint().0, self.window_size);
         let (win_num, half_win, wnd_size) = (253 / w + 1, 1usize << (w - 1), 1usize << w);
@@ -123,7 +108,6 @@ impl Committer {
         }
         Element(r)
     }
-
     pub fn mul_index_batch(&self, scalars: &[Fr], indices: &[usize]) -> Vec<Element> {
         assert_eq!(scalars.len(), indices.len(), "one index per scalar");
         let nb = self.num_bases();
@@ -142,7 +126,6 @@ impl Committer {
             .map(|(s, &g)| self.mul_index(s, g))
             .collect()
     }
-
     /// Fused node commitment update: `new[j] = old[j] + sum_{(p,s) in node j} s * G[p]`,
     /// returning canonical 64-byte commitments and optionally `hash(new[j]) - hash(old[j])`.
     pub fn commit_add_nodes(
@@ -217,7 +200,6 @@ impl Committer {
         };
         (nc, dfr)
     }
-
     pub fn msm(&self, terms: &[(usize, Fr)]) -> Element {
         let nb = self.num_bases();
         assert!(
@@ -231,7 +213,6 @@ impl Committer {
             .map(|t| self.sum_terms(t.iter().copied()))
             .sum()
     }
-
     pub fn msm_dense(&self, scalars: &[Fr]) -> Element {
         assert!(scalars.len() <= self.num_bases(), "base index out of range");
         if scalars.len() <= 32 {
@@ -243,7 +224,6 @@ impl Committer {
             .map(|(t, s)| self.sum_terms((t * ts..).zip(s.iter().copied())))
             .sum()
     }
-
     pub fn msm_pair(&self, left: &[(usize, Fr)], right: &[(usize, Fr)]) -> (Element, Element) {
         let nb = self.num_bases();
         assert!(
@@ -257,20 +237,19 @@ impl Committer {
                 self.sum_terms(right.iter().copied()),
             );
         }
-        let ts = self.msm_task_size(total);
-        let (nl, nr) = (left.len().div_ceil(ts), right.len().div_ceil(ts));
+        let max_tasks = (total / self.msm_task_size(total)).clamp(2, 16);
+        let nl = ((max_tasks * left.len() + total / 2) / total).clamp(1, max_tasks - 1);
+        let nr = (max_tasks - nl).max(1);
         let parts: Vec<_> = salt_macros::into_iter!(0..(nl + nr))
             .map(|ci| {
-                let (sl, i) = if ci < nl {
-                    (left, ci)
+                let (sl, i, cnt) = if ci < nl {
+                    (left, ci, nl)
                 } else {
-                    (right, ci - nl)
+                    (right, ci - nl, nr)
                 };
-                let s = i * ts;
-                (
-                    ci < nl,
-                    self.sum_terms(sl[s..(s + ts).min(sl.len())].iter().copied()),
-                )
+                let s = i * sl.len() / cnt;
+                let e = (i + 1) * sl.len() / cnt;
+                (ci < nl, self.sum_terms(sl[s..e].iter().copied()))
             })
             .collect();
         parts
@@ -283,7 +262,6 @@ impl Committer {
                 }
             })
     }
-
     fn sum_terms(&self, terms: impl Iterator<Item = (usize, Fr)>) -> Element {
         #[cfg(all(target_arch = "x86_64", feature = "std"))]
         if let Some(lane) = &self.lane {
@@ -297,14 +275,16 @@ impl Committer {
             .map(|(idx, s)| self.mul_index(&s, idx))
             .sum()
     }
-
     fn msm_task_size(&self, len: usize) -> usize {
-        let size = thread_chunk_size!(len);
+        // Use >= 64 scalars per task (4 tasks for 256-term IPA MSMs, scaling up to 16 cores for larger inputs)
+        // to amortize SW batch-inversion and avoid 32-vCPU cross-CCD / SMT thrashing.
         #[cfg(all(target_arch = "x86_64", feature = "std"))]
         if self.lane.is_some() {
-            return size.next_multiple_of(crate::lanes::LANES);
+            let max_tasks = (salt_macros::num_threads!() / 2).clamp(1, 16);
+            return ((len / max_tasks).max(64) & !(crate::lanes::LANES - 1))
+                .max(crate::lanes::LANES);
         }
-        size
+        thread_chunk_size!(len)
     }
 }
 
@@ -315,7 +295,6 @@ mod tests {
     use ark_ff::UniformRand;
     use rand_chacha::{rand_core::SeedableRng, ChaCha20Rng};
     use std::{str::FromStr, string::ToString};
-
     #[test]
     fn msm_batch_neg_one_and_windows() {
         let bases: Vec<_> = (1..=256u64)
@@ -373,14 +352,12 @@ mod tests {
             );
         }
     }
-
     #[test]
     #[should_panic(expected = "one index per scalar")]
     fn mul_index_batch_rejects_unequal_lengths() {
         Committer::new(&[Element::prime_subgroup_generator()], 6)
             .mul_index_batch(&[Fr::from(1u64), Fr::from(2u64)], &[0]);
     }
-
     #[test]
     #[should_panic(expected = "base index out of range")]
     fn mul_index_batch_rejects_an_index_past_the_bases() {

@@ -1,5 +1,4 @@
 //! Minimal subtrie construction and IPA prover query generation for SALT proofs.
-
 use crate::{
     constant::{
         BUCKET_SLOT_BITS, BUCKET_SLOT_ID_MASK, DOMAIN_SIZE, MAX_SUBTREE_LEVELS,
@@ -13,6 +12,7 @@ use crate::{
     },
     traits::{StateReader, TrieReader},
     trie::{
+        kv_hash::kv_hash_values_batch,
         node_utils::{get_child_node, subtree_leaf_start_key},
         trie::{kv_hash, shared_committer},
     },
@@ -28,10 +28,8 @@ use ipa_multipoint::{lagrange_basis::LagrangeBasis, multiproof::ProverQuery};
 use rustc_hash::FxBuildHasher;
 use salt_macros::{chunks, iter, join, prelude::*, reduce, thread_chunk_size};
 use std::{format, string::ToString, sync::Arc, vec, vec::Vec};
-
 type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 const SHARDS: usize = 64;
-
 struct CacheSlot {
     node: NodeId,
     commitment: CommitmentBytes,
@@ -44,16 +42,13 @@ struct CacheShard {
     index: FxHashMap<NodeId, usize>,
     hand: usize,
 }
-
 /// Sharded clock-eviction cache of node polynomials keyed by `(NodeId, CommitmentBytes)`.
 pub struct NodePolyCache {
     shards: Vec<RwLock<CacheShard>>,
     max_per_shard: AtomicUsize,
 }
-
 static CACHE: Lazy<NodePolyCache> =
     Lazy::new(|| NodePolyCache::with_capacity(NodePolyCache::DEFAULT_CAPACITY));
-
 impl NodePolyCache {
     pub const DEFAULT_CAPACITY: usize = SHARDS * 512;
     pub fn global() -> &'static Self {
@@ -135,7 +130,6 @@ impl NodePolyCache {
         drop(dropped);
     }
 }
-
 type SubTrieInfo = (Vec<ProverQuery>, PathCommitments, FxHashMap<BucketId, u8>);
 struct ParentNode {
     logical: NodeId,
@@ -144,12 +138,13 @@ struct ParentNode {
     affine: AffineElement,
     commitment: Element,
 }
-
 #[inline(always)]
 pub(crate) fn slot_to_field(entry: &Option<SaltValue>) -> Fr {
     kv_hash(entry)
 }
-
+fn read_err(reason: std::string::String) -> ProofError {
+    ProofError::StateReadError { reason }
+}
 fn internal_polynomials<Store: TrieReader>(
     store: &Store,
     nodes: &[NodeId],
@@ -160,9 +155,7 @@ fn internal_polynomials<Store: TrieReader>(
         let c0 = get_child_node(&logic_parent_id(nid), 0);
         let es = store
             .node_entries(c0..c0 + DOMAIN_SIZE as NodeId)
-            .map_err(|e| ProofError::StateReadError {
-                reason: format!("children {nid}: {e:?}"),
-            })?;
+            .map_err(|e| read_err(format!("children {nid}: {e:?}")))?;
         let mut sc = vec![default_commitment_scalar(if c0 == 1 { 2 } else { c0 }); DOMAIN_SIZE];
         if c0 == 1 {
             sc[0] = default_commitment_scalar(1);
@@ -180,15 +173,12 @@ fn internal_polynomials<Store: TrieReader>(
     }
     Ok(polys.into_iter().map(LagrangeBasis::new).collect())
 }
-
 pub(crate) fn create_sub_trie<Store: StateReader + TrieReader>(
     store: &Store,
     salt_keys: &[SaltKey],
 ) -> ProofResult<SubTrieInfo> {
     if salt_keys.is_empty() {
-        return Err(ProofError::StateReadError {
-            reason: "empty key set".to_string(),
-        });
+        return Err(read_err("empty key set".to_string()));
     }
     let mut levels = FxHashMap::default();
     for bks in salt_keys.chunk_by(|a, b| a.bucket_id() == b.bucket_id()) {
@@ -198,9 +188,7 @@ pub(crate) fn create_sub_trie<Store: StateReader + TrieReader>(
         } else {
             let m = store
                 .metadata(bid)
-                .map_err(|e| ProofError::StateReadError {
-                    reason: format!("metadata {bid}: {e:?}"),
-                })?;
+                .map_err(|e| read_err(format!("metadata {bid}: {e:?}")))?;
             (
                 m.capacity,
                 (MAX_SUBTREE_LEVELS - subtree_root_level(m.capacity)) as u8,
@@ -211,18 +199,14 @@ pub(crate) fn create_sub_trie<Store: StateReader + TrieReader>(
             return Err(ProofError::InvalidSaltKey { key, capacity: cap });
         }
     }
-
     let (int_pairs, leaf_triples) = sorted_parents_and_points(salt_keys, &levels);
     let int_runs: Vec<_> = int_pairs.chunk_by(|a, b| a.0 == b.0).collect();
     let leaf_runs: Vec<_> = leaf_triples.chunk_by(|a, b| a.0 == b.0).collect();
-
     let read = |logical: NodeId| -> ProofResult<ParentNode> {
         let physical = connect_parent_id(logical);
         let bytes = store
             .commitment(physical)
-            .map_err(|e| ProofError::StateReadError {
-                reason: format!("node {physical}: {e:?}"),
-            })?;
+            .map_err(|e| read_err(format!("node {physical}: {e:?}")))?;
         let commitment = Element::from_bytes_unchecked_uncompressed(bytes);
         Ok(ParentNode {
             logical,
@@ -250,25 +234,32 @@ pub(crate) fn create_sub_trie<Store: StateReader + TrieReader>(
         .collect();
     let (int_p, leaf_p) = parents.split_at(int_runs.len());
     let cache = NodePolyCache::global();
-    let int_polys = resolve_polys(cache, int_p, |m| {
-        if m.len() < 16 {
-            return internal_polynomials(store, m);
-        }
-        Ok(chunks!(m, thread_chunk_size!(m.len()))
-            .map(|ns| internal_polynomials(store, ns))
-            .collect::<ProofResult<Vec<_>>>()?
-            .into_iter()
-            .flatten()
-            .collect())
-    })?;
-    let leaf_polys = resolve_polys(cache, leaf_p, |m| {
-        if m.len() < 16 {
-            m.iter().map(|&n| leaf_polynomial(store, n)).collect()
-        } else {
-            iter!(m).map(|&n| leaf_polynomial(store, n)).collect()
-        }
-    })?;
-
+    let run_int = || {
+        resolve_polys(cache, int_p, |m| {
+            if m.len() < 16 {
+                return internal_polynomials(store, m);
+            }
+            let ps = chunks!(m, thread_chunk_size!(m.len()))
+                .map(|ns| internal_polynomials(store, ns))
+                .collect::<ProofResult<Vec<_>>>()?;
+            Ok(ps.into_iter().flatten().collect())
+        })
+    };
+    let run_leaf = || {
+        resolve_polys(cache, leaf_p, |m| {
+            if m.len() < 16 {
+                m.iter().map(|&n| leaf_polynomial(store, n)).collect()
+            } else {
+                iter!(m).map(|&n| leaf_polynomial(store, n)).collect()
+            }
+        })
+    };
+    let (ip, lp) = if parents.len() >= 64 {
+        join!(run_int, run_leaf)
+    } else {
+        (run_int(), run_leaf())
+    };
+    let (int_polys, leaf_polys) = (ip?, lp?);
     let mut queries = Vec::with_capacity(int_pairs.len() + leaf_triples.len());
     let mut push = |p: &ParentNode, poly: Arc<LagrangeBasis>, pts: &mut dyn Iterator<Item = u8>| {
         queries.extend(pts.map(|pt| ProverQuery {
@@ -294,7 +285,6 @@ pub(crate) fn create_sub_trie<Store: StateReader + TrieReader>(
         });
     Ok((queries, path_comms, levels))
 }
-
 fn resolve_polys(
     cache: &NodePolyCache,
     parents: &[ParentNode],
@@ -330,7 +320,6 @@ fn resolve_polys(
         .map(|h| h.unwrap_or_else(|| it.next().unwrap()))
         .collect())
 }
-
 fn batch_opens(misses: &[&ParentNode], rebuilt: &[Arc<LagrangeBasis>]) -> bool {
     let ch = batch_challenges(misses, rebuilt);
     let accum = |ps: &[Arc<LagrangeBasis>], cs: &[Fr]| {
@@ -366,7 +355,6 @@ fn batch_opens(misses: &[&ParentNode], rebuilt: &[Arc<LagrangeBasis>]) -> bool {
     });
     lhs == rhs
 }
-
 fn batch_challenges(misses: &[&ParentNode], rebuilt: &[Arc<LagrangeBasis>]) -> Vec<Fr> {
     let hash_one = |(p, poly): (&&ParentNode, &Arc<LagrangeBasis>)| {
         let mut ev = [0u8; DOMAIN_SIZE * 32];
@@ -396,7 +384,6 @@ fn batch_challenges(misses: &[&ParentNode], rebuilt: &[Arc<LagrangeBasis>]) -> V
         })
         .collect()
 }
-
 fn leaf_polynomial<Store: StateReader>(
     store: &Store,
     parent: NodeId,
@@ -410,23 +397,23 @@ fn leaf_polynomial<Store: StateReader>(
             (parent >> BUCKET_SLOT_BITS) as BucketId,
         )
     };
+    let rng = SaltKey::from((bid, start))..=SaltKey::from((bid, start + DOMAIN_SIZE as SlotId - 1));
     let entries = store
-        .entries(
-            SaltKey::from((bid, start))..=SaltKey::from((bid, start + DOMAIN_SIZE as SlotId - 1)),
-        )
-        .map_err(|e| ProofError::StateReadError {
-            reason: format!("entries {bid}:{start}: {e:?}"),
-        })?;
-    let mut coeffs = vec![
-        if bid < NUM_META_BUCKETS as BucketId {
-            *DEF_META
-        } else {
-            slot_to_field(&None)
-        };
-        DOMAIN_SIZE
-    ];
-    for (k, v) in entries {
-        coeffs[slot_position(&k)] = slot_to_field(&Some(v));
+        .entries(rng)
+        .map_err(|e| read_err(format!("entries {bid}:{start}: {e:?}")))?;
+    let def = if bid < NUM_META_BUCKETS as BucketId {
+        *DEF_META
+    } else {
+        slot_to_field(&None)
+    };
+    let mut coeffs = vec![def; DOMAIN_SIZE];
+    if !entries.is_empty() {
+        let refs: Vec<&SaltValue> = entries.iter().map(|(_, v)| v).collect();
+        let mut frs = vec![Fr::zero(); refs.len()];
+        kv_hash_values_batch(&refs, &mut frs);
+        for ((k, _), h) in entries.iter().zip(frs) {
+            coeffs[slot_position(k)] = h;
+        }
     }
     Ok(LagrangeBasis::new(coeffs))
 }
@@ -444,7 +431,6 @@ mod tests {
     use banderwagon::PrimeField;
     use ipa_multipoint::{crs::CRS, multiproof::MultiPoint, transcript::Transcript};
     use rand::{rngs::StdRng, SeedableRng};
-
     fn verify_queries(qs: Vec<ProverQuery>) -> bool {
         let crs = CRS::default();
         let p = MultiPoint::open(
@@ -461,37 +447,38 @@ mod tests {
             &mut Transcript::new(b"st"),
         )
     }
-
     #[test]
     fn subtrie_polynomials_and_errors() {
         let mut rng = StdRng::seed_from_u64(42);
         let kvs = [(mock_data(&mut rng, 52), Some(mock_data(&mut rng, 32)))];
         let store = MemStore::new();
-        let (u, _) = commit_kvs(&store, kvs.iter().map(|(k, v)| (k, v)));
-        let sk = *u.data.keys().next().unwrap();
-
+        let sk = *commit_kvs(&store, kvs.iter().map(|(k, v)| (k, v)))
+            .0
+            .data
+            .keys()
+            .next()
+            .unwrap();
         let (q1, _, _) = create_sub_trie(&store, &[sk]).unwrap();
         assert!(verify_queries(q1.clone()));
         assert_eq!(
             q1.len(),
             create_sub_trie(&store, &[sk, sk]).unwrap().0.len()
         );
-        assert!(verify_queries(
-            create_sub_trie(&store, &[sk, (sk.bucket_id(), sk.slot_id() + 1).into()])
-                .unwrap()
-                .0
-        ));
+        let q2 = create_sub_trie(&store, &[sk, (sk.bucket_id(), sk.slot_id() + 1).into()])
+            .unwrap()
+            .0;
+        assert!(verify_queries(q2));
         let (q4, _, b4) = create_sub_trie(&store, &[(0u32, 0u64).into()]).unwrap();
         assert!(verify_queries(q4) && b4[&0] == 1 && create_sub_trie(&store, &[]).is_err());
-        assert!(matches!(
-            create_sub_trie(&store, &[(0u32, META_BUCKET_SIZE as u64).into()]),
-            Err(ProofError::InvalidSaltKey { .. })
-        ));
-        assert!(matches!(
-            create_sub_trie(&store, &[(NUM_META_BUCKETS as u32, 1000).into()]),
-            Err(ProofError::InvalidSaltKey { .. })
-        ));
-
+        for bad in [
+            (0u32, META_BUCKET_SIZE as u64),
+            (NUM_META_BUCKETS as u32, 1000),
+        ] {
+            assert!(matches!(
+                create_sub_trie(&store, &[bad.into()]),
+                Err(ProofError::InvalidSaltKey { .. })
+            ));
+        }
         let empty = MemStore::new();
         let mp = leaf_polynomial(&empty, STARTING_NODE_ID[3]).unwrap();
         let def_m = slot_to_field(&Some(BucketMeta::default().into()));
@@ -499,12 +486,8 @@ mod tests {
             (mp.evaluate_in_domain(0), mp.evaluate_in_domain(255)),
             (def_m, def_m)
         );
-        assert_eq!(
-            leaf_polynomial(&empty, STARTING_NODE_ID[3] + NUM_META_BUCKETS as NodeId)
-                .unwrap()
-                .evaluate_in_domain(0),
-            slot_to_field(&None)
-        );
+        let d0 = leaf_polynomial(&empty, STARTING_NODE_ID[3] + NUM_META_BUCKETS as NodeId).unwrap();
+        assert_eq!(d0.evaluate_in_domain(0), slot_to_field(&None));
         assert!(internal_polynomials(&empty, &[]).unwrap().is_empty());
         assert_eq!(
             internal_polynomials(&empty, &[STARTING_NODE_ID[2]])
@@ -513,9 +496,9 @@ mod tests {
             1
         );
         let rp = &internal_polynomials(&empty, &[ROOT_NODE_ID]).unwrap()[0];
-        let exp = Element::batch_map_to_scalar_field(&[
-            Element::from_bytes_unchecked_uncompressed(default_commitment(STARTING_NODE_ID[1])),
-            Element::from_bytes_unchecked_uncompressed(default_commitment(STARTING_NODE_ID[1] + 1)),
+        let exp = Element::hash_commitments(&[
+            default_commitment(STARTING_NODE_ID[1]),
+            default_commitment(STARTING_NODE_ID[1] + 1),
         ]);
         assert!(
             rp.evaluate_in_domain(0) == exp[0]
@@ -523,7 +506,6 @@ mod tests {
                 && exp[0] != exp[1]
         );
     }
-
     fn cache_nodes(cache: &NodePolyCache) -> Vec<NodeId> {
         let mut v: Vec<_> = cache
             .shards
@@ -533,7 +515,6 @@ mod tests {
         v.sort_unstable();
         v
     }
-
     #[test]
     fn node_poly_cache_and_batch_verification() {
         let (cache, node, poly) = (
@@ -561,10 +542,11 @@ mod tests {
             exp.sort_unstable();
             assert_eq!(cache_nodes(&cache), exp);
         }
-
         let c2 = NodePolyCache::with_capacity(4 * SHARDS);
-        assert_eq!(c2.capacity(), 4 * SHARDS);
-        assert_eq!(NodePolyCache::global().capacity(), 32768);
+        assert_eq!(
+            (c2.capacity(), NodePolyCache::global().capacity()),
+            (4 * SHARDS, 32768)
+        );
         (0..3).for_each(|i| c2.insert(node(i), [1; 64], poly.clone()));
         c2.insert(8, [1; 64], poly.clone());
         c2.set_capacity(2 * SHARDS + 1);
@@ -575,20 +557,20 @@ mod tests {
         c2.insert(node(0), [1; 64], poly.clone());
         assert_eq!((c2.capacity(), cache_nodes(&c2).len()), (0, 0));
         c2.set_capacity(1);
-        for n in [node(0), 8, node(1)] {
-            c2.insert(n, [1; 64], poly.clone());
-        }
+        [node(0), 8, node(1)]
+            .into_iter()
+            .for_each(|n| c2.insert(n, [1; 64], poly.clone()));
         assert_eq!(cache_nodes(&c2), [8, node(1)]);
         c2.clear();
         assert!(cache_nodes(&c2).is_empty());
-
         let mut rng = StdRng::seed_from_u64(0xBA7C);
         let (nodes, polys): (Vec<_>, Vec<_>) = (0..5 as NodeId)
             .map(|l| {
-                let vals = (0..DOMAIN_SIZE)
-                    .map(|_| Fr::from_le_bytes_mod_order(&mock_data(&mut rng, 32)))
-                    .collect();
-                let p = LagrangeBasis::new(vals);
+                let p = LagrangeBasis::new(
+                    (0..DOMAIN_SIZE)
+                        .map(|_| Fr::from_le_bytes_mod_order(&mock_data(&mut rng, 32)))
+                        .collect(),
+                );
                 let bytes = DEFAULT_CRS.commit_lagrange_poly(&p).to_bytes_uncompressed();
                 let commitment = Element::from_bytes_unchecked_uncompressed(bytes);
                 (
@@ -609,9 +591,8 @@ mod tests {
             LagrangeBasis::new(v)
         };
         let misses: Vec<_> = nodes.iter().collect();
-        let mut off = polys.clone();
+        let (mut off, mut swapped) = (polys.clone(), polys.clone());
         off[3] = Arc::new(zeroed(&polys[3], DOMAIN_SIZE - 1));
-        let mut swapped = polys.clone();
         swapped.swap(1, 2);
         assert!(
             batch_opens(&misses, &polys)
@@ -619,19 +600,19 @@ mod tests {
                 && batch_opens(&[], &[])
         );
         assert!(!batch_opens(&misses, &off) && !batch_opens(&misses, &swapped));
-
         let ch = batch_challenges(&misses[..3], &polys[..3]);
-        assert_eq!(ch, batch_challenges(&misses[..3], &polys[..3]));
-        assert!(ch
-            .iter()
-            .all(|c| !c.is_zero() && c.into_bigint().0[2..] == [0, 0]));
+        assert!(
+            ch == batch_challenges(&misses[..3], &polys[..3])
+                && ch
+                    .iter()
+                    .all(|c| !c.is_zero() && c.into_bigint().0[2..] == [0, 0])
+        );
         let mut p2 = polys[..3].to_vec();
         p2[0] = Arc::new(zeroed(&polys[0], 0));
         assert!(batch_challenges(&misses[..3], &p2)
             .iter()
             .zip(&ch)
             .all(|(a, b)| a != b));
-
         let (c3, stale) = (
             NodePolyCache::with_capacity(NodePolyCache::DEFAULT_CAPACITY),
             zeroed(&polys[2], 0),
@@ -642,25 +623,28 @@ mod tests {
             *resolve_polys(&c3, &nodes[..4], |_| Ok(batch)).unwrap()[2],
             stale
         );
-        for (i, nd) in nodes[..4].iter().enumerate() {
-            assert_eq!(c3.get(nd.physical, &nd.bytes).is_some(), i != 2);
-        }
-        let r2 = resolve_polys(&c3, &nodes[..4], |m| {
-            assert_eq!(m, [nodes[2].logical]);
-            Ok(vec![(*polys[2]).clone()])
-        });
-        assert_eq!(r2.unwrap(), polys[..4]);
+        assert!(nodes[..4]
+            .iter()
+            .enumerate()
+            .all(|(i, nd)| c3.get(nd.physical, &nd.bytes).is_some() == (i != 2)));
+        assert_eq!(
+            resolve_polys(&c3, &nodes[..4], |m| {
+                assert_eq!(m, [nodes[2].logical]);
+                Ok(vec![(*polys[2]).clone()])
+            })
+            .unwrap(),
+            polys[..4]
+        );
         assert_eq!(
             resolve_polys(&c3, &nodes[..4], |_| panic!("hit")).unwrap(),
             polys[..4]
         );
-
-        let (k, v1, v2) = (
+        let (k, v1, v2, ok) = (
             mock_data(&mut rng, 52),
             mock_data(&mut rng, 32),
             mock_data(&mut rng, 32),
+            MemStore::new(),
         );
-        let ok = MemStore::new();
         let sk = *commit_kvs(&ok, [(&k, &Some(v1))])
             .0
             .data

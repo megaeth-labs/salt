@@ -1,5 +1,4 @@
 //! Proof commitment types and their wire serialization.
-
 use crate::{
     proof::{ProofError, ProofResult},
     types::{CommitmentBytes, NodeId},
@@ -12,12 +11,10 @@ use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
 };
 use std::{format, vec::Vec};
-
 /// Validated banderwagon commitment stored in affine form (64B), serialized compressed (32B).
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(transparent)]
 pub struct SerdeCommitment(pub(crate) AffineElement);
-
 impl SerdeCommitment {
     pub fn as_bytes(&self) -> CommitmentBytes {
         self.0.to_bytes_uncompressed()
@@ -26,7 +23,6 @@ impl SerdeCommitment {
         self.0.to_element()
     }
 }
-
 impl From<Element> for SerdeCommitment {
     fn from(e: Element) -> Self {
         Self(AffineElement::from(e))
@@ -44,14 +40,12 @@ impl<'de> Deserialize<'de> for SerdeCommitment {
             .map_err(|_| serde::de::Error::custom("invalid element bytes"))
     }
 }
-
 /// Ascending `(NodeId, SerdeCommitment)` parallel vectors; wire-compatible with a sorted map.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PathCommitments {
     ids: Vec<NodeId>,
     commitments: Vec<AffineElement>,
 }
-
 impl PathCommitments {
     pub fn new() -> Self {
         Self::default()
@@ -99,6 +93,39 @@ impl PathCommitments {
     pub fn points(&self) -> &[AffineElement] {
         &self.commitments
     }
+    pub(crate) fn to_bytes_batch(&self) -> Vec<[u8; 32]> {
+        AffineElement::batch_to_bytes(&self.commitments)
+    }
+    pub(crate) fn hash_children(
+        &self,
+        ids: impl Iterator<Item = NodeId>,
+    ) -> ProofResult<Vec<banderwagon::Fr>> {
+        let comms = ids
+            .map(|id| self.index_of(id).map(|i| self.commitments[i as usize]))
+            .collect::<ProofResult<Vec<_>>>()?;
+        Ok(AffineElement::batch_map_to_scalar_field(&comms))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_indexed(
+        &self,
+        proof: &ipa_multipoint::multiproof::MultiPointProof,
+        crs: &ipa_multipoint::crs::CRS,
+        committer: &banderwagon::salt_committer::Committer,
+        precomp: &ipa_multipoint::lagrange_basis::PrecomputedWeights,
+        comm_bytes: &[[u8; 32]],
+        queries: &[ipa_multipoint::multiproof::IndexedQuery],
+        tr: &mut ipa_multipoint::transcript::Transcript,
+    ) -> bool {
+        proof.check_indexed_with_committer_and_bytes(
+            crs,
+            committer,
+            precomp,
+            &self.commitments,
+            comm_bytes,
+            queries,
+            tr,
+        )
+    }
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&NodeId, &SerdeCommitment)> + '_ {
         self.ids.iter().zip(self.serde_slice().iter())
     }
@@ -121,7 +148,6 @@ impl PathCommitments {
         Some(SerdeCommitment(self.commitments.remove(i)))
     }
 }
-
 fn sorted_last_wins<T>(mut entries: Vec<(NodeId, T)>) -> (Vec<NodeId>, Vec<T>) {
     entries.sort_by_key(|(id, _)| *id);
     let (mut ids, mut vals) = (
@@ -138,7 +164,6 @@ fn sorted_last_wins<T>(mut entries: Vec<(NodeId, T)>) -> (Vec<NodeId>, Vec<T>) {
     }
     (ids, vals)
 }
-
 impl FromIterator<(NodeId, SerdeCommitment)> for PathCommitments {
     fn from_iter<I: IntoIterator<Item = (NodeId, SerdeCommitment)>>(it: I) -> Self {
         let (ids, commitments) =
@@ -171,33 +196,80 @@ impl<'de> Deserialize<'de> for PathCommitments {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct V;
         impl<'de> Visitor<'de> for V {
-            type Value = (Vec<NodeId>, Vec<[u8; 32]>);
+            type Value = PathCommitments;
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("a map of node id to 32-byte commitment")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let n = map.size_hint().unwrap_or(0).min(65_536);
-                let (mut ids, mut bytes, mut sorted) =
-                    (Vec::with_capacity(n), Vec::with_capacity(n), true);
-                while let Some((id, b)) = map.next_entry::<NodeId, [u8; 32]>()? {
-                    sorted &= ids.last().is_none_or(|last| *last < id);
-                    ids.push(id);
-                    bytes.push(b);
-                }
-                Ok(if sorted {
-                    (ids, bytes)
+                let hint = map.size_hint().unwrap_or(0).min(65_536);
+                let (mut ids, mut sorted) = (Vec::with_capacity(hint), true);
+                let bad = |_| serde::de::Error::custom("invalid element bytes");
+                let commitments = {
+                    #[cfg(feature = "parallel")]
+                    {
+                        type Part = (usize, Result<Vec<AffineElement>, ()>);
+                        const PIPE_CHUNK: usize = 256;
+                        let (mut cur, mut n_ch, mut tail) =
+                            (Vec::with_capacity(PIPE_CHUNK), 0, None);
+                        let dec = std::sync::Mutex::new(Vec::<Part>::new());
+                        rayon::in_place_scope(|s| -> Result<(), A::Error> {
+                            while let Some((id, b)) = map.next_entry::<NodeId, [u8; 32]>()? {
+                                sorted &= ids.last().is_none_or(|last| *last < id);
+                                ids.push(id);
+                                cur.push(b);
+                                if cur.len() == PIPE_CHUNK {
+                                    let (idx, d) = (n_ch, &dec);
+                                    n_ch += 1;
+                                    let ch = core::mem::replace(
+                                        &mut cur,
+                                        Vec::with_capacity(PIPE_CHUNK),
+                                    );
+                                    s.spawn(move |_| {
+                                        let r = AffineElement::from_bytes_batch_serial(&ch)
+                                            .map_err(|_| ());
+                                        d.lock().unwrap().push((idx, r));
+                                    });
+                                }
+                            }
+                            if !cur.is_empty() {
+                                tail = Some(if n_ch == 0 {
+                                    AffineElement::from_bytes_batch(&cur).map_err(|_| ())
+                                } else {
+                                    AffineElement::from_bytes_batch_serial(&cur).map_err(|_| ())
+                                });
+                            }
+                            Ok(())
+                        })?;
+                        let mut parts = dec.into_inner().unwrap();
+                        parts.sort_unstable_by_key(|(i, _)| *i);
+                        let mut out = Vec::with_capacity(ids.len());
+                        for r in parts.into_iter().map(|(_, r)| r).chain(tail) {
+                            out.extend(r.map_err(bad)?);
+                        }
+                        out
+                    }
+                    #[cfg(not(feature = "parallel"))]
+                    {
+                        let mut bytes = Vec::with_capacity(hint);
+                        while let Some((id, b)) = map.next_entry::<NodeId, [u8; 32]>()? {
+                            sorted &= ids.last().is_none_or(|last| *last < id);
+                            ids.push(id);
+                            bytes.push(b);
+                        }
+                        AffineElement::from_bytes_batch(&bytes).map_err(bad)?
+                    }
+                };
+                let (ids, commitments) = if sorted {
+                    (ids, commitments)
                 } else {
-                    sorted_last_wins(ids.into_iter().zip(bytes).collect())
-                })
+                    sorted_last_wins(ids.into_iter().zip(commitments).collect())
+                };
+                Ok(PathCommitments { ids, commitments })
             }
         }
-        let (ids, bytes) = d.deserialize_map(V)?;
-        let commitments = AffineElement::from_bytes_batch(&bytes)
-            .map_err(|_| serde::de::Error::custom("invalid element bytes"))?;
-        Ok(Self { ids, commitments })
+        d.deserialize_map(V)
     }
 }
-
 /// Compatibility serde module delegating to [`PathCommitments::deserialize`].
 pub mod parents_commitments_serde {
     use super::PathCommitments;
@@ -213,7 +285,6 @@ mod tests {
     use crate::proof::test_utils::{dec_legacy, enc_legacy};
     use banderwagon::Fr;
     use std::{collections::BTreeMap, string::ToString};
-
     #[test]
     fn serde_map_wire_order_and_rejection() {
         let g = Element::prime_subgroup_generator();
@@ -228,7 +299,6 @@ mod tests {
             c(42)
         );
         assert!(dec_legacy::<SerdeCommitment>(&[0xffu8; 32]).is_err());
-
         let map = PathCommitments::from([(5, c(1)), (2, c(2)), (5, c(3))]);
         assert!(PathCommitments::new().ids_eq(&[]) && map.ids_eq(&[2, 5]) && !map.ids_eq(&[2]));
         assert!(map.keys().eq(&[2, 5]) && map.values().copied().eq([c(2), c(3)]));
@@ -242,11 +312,10 @@ mod tests {
             (pc.insert(7, c(3)), pc.remove(3), pc.remove(3), pc.ids()),
             (Some(c(2)), Some(c(3)), None, &[7][..])
         );
-        assert!(serde_json::from_str::<PathCommitments>("7")
+        let err = serde_json::from_str::<PathCommitments>("7")
             .unwrap_err()
-            .to_string()
-            .contains("a map of node id to 32-byte commitment"));
-
+            .to_string();
+        assert!(err.contains("a map of node id to 32-byte commitment"));
         for case in [
             &[][..],
             &[(1u64, 10u64), (3, 30), (5, 50)],
@@ -263,7 +332,6 @@ mod tests {
             let ref_m: BTreeMap<NodeId, SerdeCommitment> = dec_legacy(&wire).unwrap();
             assert!(n == wire.len() && dec.len() == ref_m.len() && dec.iter().eq(ref_m.iter()));
         }
-
         #[derive(Deserialize)]
         struct Parents(
             #[serde(deserialize_with = "parents_commitments_serde::deserialize")] PathCommitments,
@@ -272,8 +340,10 @@ mod tests {
             |m: &BTreeMap<NodeId, [u8; 32]>| dec_legacy::<Parents>(&enc_legacy(m)).map(|p| p.0);
         let comms: PathCommitments = (0..300u64).map(|i| (i, c(i + 1))).collect();
         let pts: BTreeMap<_, _> = comms.iter().map(|(&id, c)| (id, c.0.to_bytes())).collect();
-        assert_eq!(enc_legacy(&pts), enc_legacy(&comms));
-        assert_eq!(dec_m(&pts).unwrap(), comms);
+        assert_eq!(
+            (enc_legacy(&pts), dec_m(&pts).unwrap()),
+            (enc_legacy(&comms), comms)
+        );
         let off = (2..u8::MAX)
             .map(|x| {
                 let mut b = [0u8; 32];

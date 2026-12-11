@@ -1,5 +1,5 @@
 use super::*;
-
+type R<T> = Result<T, SaltError>;
 #[derive(Debug)]
 struct FastLookupStore {
     inner: MemStore,
@@ -7,32 +7,27 @@ struct FastLookupStore {
 }
 impl StateReader for FastLookupStore {
     type Error = SaltError;
-    fn value(&self, k: SaltKey) -> Result<Option<SaltValue>, Self::Error> {
+    fn value(&self, k: SaltKey) -> R<Option<SaltValue>> {
         self.inner.value(k)
     }
-    fn entries(
-        &self,
-        r: core::ops::RangeInclusive<SaltKey>,
-    ) -> Result<Vec<(SaltKey, SaltValue)>, Self::Error> {
+    fn entries(&self, r: core::ops::RangeInclusive<SaltKey>) -> R<Vec<(SaltKey, SaltValue)>> {
         self.inner.entries(r)
     }
-    fn metadata(&self, b: BucketId) -> Result<BucketMeta, Self::Error> {
+    fn metadata(&self, b: BucketId) -> R<BucketMeta> {
         self.inner.metadata(b)
     }
-    fn bucket_used_slots(&self, b: BucketId) -> Result<u64, Self::Error> {
+    fn bucket_used_slots(&self, b: BucketId) -> R<u64> {
         self.inner.bucket_used_slots(b)
     }
-    fn plain_value_fast(&self, _: &[u8]) -> Result<SaltKey, Self::Error> {
+    fn plain_value_fast(&self, _: &[u8]) -> R<SaltKey> {
         Ok(self.fast_key)
     }
 }
-
 #[test]
 fn plain_value_direct_find_cache_and_provider() {
     let store = MemStore::new();
     let mut state = EphemeralSaltState::new(&store);
     assert_eq!(state.plain_value(b"missing").unwrap(), None);
-
     let kvs = create_same_bucket_test_data(3);
     store.update_state(state.update_fin(kvs.iter().map(|(k, v)| (k, v))).unwrap());
     assert!(kvs
@@ -41,44 +36,21 @@ fn plain_value_direct_find_cache_and_provider() {
     let mut no_cache = EphemeralSaltState::new(&store);
     no_cache.plain_value(&kvs[0].0).unwrap();
     assert!(no_cache.cache.is_empty());
-
     let mut cached = EphemeralSaltState::new(&store).cache_read();
     cached.plain_value(&kvs[0].0).unwrap();
     cached.plain_value(&kvs[1].0).unwrap();
     assert_eq!((cached.cache.len(), cached.usage_count_delta.len()), (3, 0));
-
-    let (provider, (k0, v0)) = (PlainStateProvider::new(&store), &kvs[0]);
+    let (p, (k0, v0)) = (PlainStateProvider::new(&store), &kvs[0]);
     let bid = hasher::bucket_id(k0);
-    assert_eq!(
-        (
-            provider.plain_value(k0, None).unwrap(),
-            provider.plain_value(k0, Some(bid)).unwrap()
-        ),
-        (v0.clone(), v0.clone())
-    );
-    assert_eq!(
-        (
-            provider.plain_value(k0, Some(bid + 1)).unwrap(),
-            provider.plain_value(b"missing", None).unwrap()
-        ),
-        (None, None)
-    );
-    let (slot, sv) = provider.plain_value_and_slot(k0, None).unwrap().unwrap();
-    assert_eq!(
-        (
-            sv.value(),
-            store.value((bid, slot).into()).unwrap().unwrap()
-        ),
-        (v0.as_deref().unwrap(), sv.clone())
-    );
-    assert_eq!(
-        (
-            provider.plain_value_and_slot(k0, Some(bid + 1)).unwrap(),
-            provider.plain_value_and_slot(b"missing", None).unwrap()
-        ),
-        (None, None)
-    );
-
+    assert_eq!(p.plain_value(k0, None).unwrap(), *v0);
+    assert_eq!(p.plain_value(k0, Some(bid)).unwrap(), *v0);
+    assert_eq!(p.plain_value(k0, Some(bid + 1)).unwrap(), None);
+    assert_eq!(p.plain_value(b"missing", None).unwrap(), None);
+    let (slot, sv) = p.plain_value_and_slot(k0, None).unwrap().unwrap();
+    assert_eq!(sv.value(), v0.as_deref().unwrap());
+    assert_eq!(store.value((bid, slot).into()).unwrap().unwrap(), sv);
+    assert_eq!(p.plain_value_and_slot(k0, Some(bid + 1)).unwrap(), None);
+    assert_eq!(p.plain_value_and_slot(b"missing", None).unwrap(), None);
     let (s2, tk, tv, wk) = (
         MemStore::new(),
         b"target-key".to_vec(),
@@ -110,7 +82,6 @@ fn plain_value_direct_find_cache_and_provider() {
         .update(BTreeMap::from([(tk.clone(), None)]).iter())
         .unwrap();
     assert_eq!(del_st.plain_value(&tk).unwrap(), None);
-
     let (s3, tv3) = (MemStore::new(), SaltValue::new(&[1u8; 32], &[2u8; 32]));
     s3.update_state(StateUpdates {
         data: [(SaltKey(42), (None, Some(tv3.clone())))].into(),
@@ -124,7 +95,6 @@ fn plain_value_direct_find_cache_and_provider() {
     st_nc.cache.insert(SaltKey(43), Some(tv3.clone()));
     assert_eq!(st_nc.value(SaltKey(43)).unwrap(), Some(tv3));
 }
-
 #[cfg(not(feature = "test-bucket-resize"))]
 #[test]
 fn default_bucket_metadata_caches_as_absent() {
@@ -143,7 +113,6 @@ fn default_bucket_metadata_caches_as_absent() {
     state.update(more.iter().map(|(k, v)| (k, v))).unwrap();
     assert_eq!(state.value(bucket_metadata_key(bid)).unwrap(), None);
 }
-
 #[test]
 fn update_operations_update_value_and_set_nonce() {
     let store = MemStore::new();
@@ -198,7 +167,6 @@ fn update_operations_update_value_and_set_nonce() {
         &mut state,
         [(td[11].0.clone(), Some(b"second_value".to_vec()))].into(),
     );
-
     let (mut st, mut u, k) = (
         EphemeralSaltState::new(&EmptySalt),
         StateUpdates::default(),
@@ -221,7 +189,6 @@ fn update_operations_update_value_and_set_nonce() {
     st.update_value(&mut u, k, None, None);
     st.update_value(&mut u, k, v1.clone(), v1);
     assert!(u.data.is_empty());
-
     let (s2, kvs5) = (MemStore::new(), create_same_bucket_test_data(5));
     let (mut st2, bid) = (EphemeralSaltState::new(&s2), hasher::bucket_id(&kvs5[0].0));
     s2.update_state(st2.update_fin(kvs5.iter().map(|(k, v)| (k, v))).unwrap());
@@ -254,7 +221,6 @@ fn update_operations_update_value_and_set_nonce() {
         .data
         .contains_key(&bucket_metadata_key(bid)));
 }
-
 #[test]
 fn canonicalize_usage_count_metadata_and_debug() {
     for shrink in [false, true] {
@@ -288,7 +254,6 @@ fn canonicalize_usage_count_metadata_and_debug() {
             verify_all_keys_present(&mut st, TEST_BUCKET, m.nonce, m.capacity, &keys, &vals);
         }
     }
-
     let sm = MemStore::new();
     let mut stm = EphemeralSaltState::new(&sm);
     assert_eq!(stm.usage_count(TEST_BUCKET).unwrap(), 0);
@@ -320,7 +285,6 @@ fn canonicalize_usage_count_metadata_and_debug() {
     stm.usage_count_delta.insert(TEST_BUCKET, -1);
     assert_eq!(stm.usage_count(TEST_BUCKET).unwrap(), 0);
     assert!(stm.metadata(TEST_BUCKET, false).unwrap().used.is_none());
-
     let mut sd = EphemeralSaltState::new(&EmptySalt);
     let mut bad = SaltValue::new(b"x", b"y");
     (bad.data[0], bad.data[1]) = (200, 200);
@@ -337,7 +301,6 @@ fn canonicalize_usage_count_metadata_and_debug() {
     assert!(out.contains("[METADATA]") && out.contains("Plain Key: \"k\""));
     assert!(out.contains("-> DELETED") && out.contains("[MALFORMED] key_len: 200, value_len: 200"));
 }
-
 #[test]
 #[should_panic(expected = "Bucket usage count became negative")]
 fn test_usage_count_negative_panic() {

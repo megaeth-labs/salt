@@ -5,13 +5,11 @@ use ark_ed_on_bls12_381_bandersnatch::{EdwardsProjective, Fr};
 use ark_ff::Zero;
 use salt_macros::{iter, prelude::*};
 use std::vec::Vec;
-
 #[derive(Clone, Debug)]
 pub struct MSMPrecompWnaf {
     window_size: usize,
     tables: Vec<Vec<EdwardsProjective>>,
 }
-
 impl MSMPrecompWnaf {
     pub fn new(bases: &[Element], window_size: usize) -> Self {
         let ctx = WnafContext::new(window_size);
@@ -21,12 +19,10 @@ impl MSMPrecompWnaf {
             tables,
         }
     }
-
     pub fn mul_index(&self, scalar: Fr, index: usize) -> Element {
         let ctx = WnafContext::new(self.window_size);
         Element(ctx.mul_with_table(&self.tables[index], &scalar).unwrap())
     }
-
     pub fn mul(&self, scalars: &[Fr]) -> Element {
         let ctx = WnafContext::new(self.window_size);
         Element(
@@ -38,7 +34,6 @@ impl MSMPrecompWnaf {
                 .sum(),
         )
     }
-
     pub fn mul_par(&self, scalars: &[Fr]) -> Element {
         let ctx = WnafContext::new(self.window_size);
         Element(
@@ -55,7 +50,6 @@ impl MSMPrecompWnaf {
 mod tests {
     use super::*;
     use crate::multi_scalar_mul;
-
     #[test]
     fn correctness_smoke_test() {
         let crs: Vec<_> = (1..=256u64)

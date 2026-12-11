@@ -5,12 +5,9 @@ use crate::{
     mem_store::*,
 };
 use std::{format, vec};
-
 mod reads_and_updates;
 mod shi_and_rehashing;
-
 const TEST_BUCKET: BucketId = NUM_META_BUCKETS as BucketId + 1;
-
 fn verify_all_keys_present<S: StateReader>(
     state: &mut EphemeralSaltState<S>,
     bucket_id: BucketId,
@@ -31,7 +28,6 @@ fn verify_all_keys_present<S: StateReader>(
         );
     }
 }
-
 fn create_same_bucket_test_data(count: usize) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
     let keys = hasher::tests::get_same_bucket_test_keys();
     assert!(

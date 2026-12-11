@@ -1,15 +1,11 @@
 use super::*;
-
 fn add_deltas(c: &Committer, old_c: [u8; 64], deltas: &[(usize, Fr, Fr)]) -> CommitmentBytes {
+    let init = Element::from_bytes_unchecked_uncompressed(old_c);
     deltas
         .iter()
-        .fold(
-            Element::from_bytes_unchecked_uncompressed(old_c),
-            |a, &(i, o, n)| a + c.mul_index(&(n - o), i),
-        )
+        .fold(init, |a, &(i, o, n)| a + c.mul_index(&(n - o), i))
         .to_bytes_uncompressed()
 }
-
 fn hash_deltas(cs: &[CommitmentBytes]) -> Vec<(usize, Fr, Fr)> {
     Element::hash_commitments(cs)
         .into_iter()
@@ -17,16 +13,15 @@ fn hash_deltas(cs: &[CommitmentBytes]) -> Vec<(usize, Fr, Fr)> {
         .map(|(k, e)| (k, Fr::zero(), e))
         .collect()
 }
-
 fn rebuild_subtrie_without_expanded_buckets<S: StateReader>(
-    node_id: NodeId,
+    id: NodeId,
     store: &S,
 ) -> CommitmentBytes {
-    let (lvl, cm) = (get_bfs_level(node_id), SHARED_COMMITTER.as_ref());
+    let (lvl, cm) = (get_bfs_level(id), SHARED_COMMITTER.as_ref());
     if lvl == MAIN_TRIE_LEVELS - 1 {
-        let bid = (node_id - STARTING_NODE_ID[lvl]) as BucketId;
+        let bid = (id - STARTING_NODE_ID[lvl]) as BucketId;
         let base = if bid < NUM_META_BUCKETS as BucketId {
-            kv_hash(&Some(BucketMeta::default().into()))
+            *DEFAULT_META_FR
         } else {
             kv_hash(&None)
         };
@@ -42,15 +37,14 @@ fn rebuild_subtrie_without_expanded_buckets<S: StateReader>(
                 )
             })
             .collect();
-        return add_deltas(cm, default_commitment(node_id), &ds);
+        return add_deltas(cm, default_commitment(id), &ds);
     }
-    let c0 = get_child_node(&node_id, 0);
+    let c0 = get_child_node(&id, 0);
     let cs: Vec<_> = into_iter!(0..MIN_BUCKET_SIZE as NodeId)
         .map(|i| rebuild_subtrie_without_expanded_buckets(c0 + i, store))
         .collect();
     add_deltas(cm, Element::zero_commitment(), &hash_deltas(&cs))
 }
-
 #[test]
 fn rebuild_small_and_large() {
     let bid = KV_BUCKET_OFFSET as BucketId;
@@ -97,7 +91,6 @@ fn rebuild_small_and_large() {
     db.update_state(su);
     assert_eq!(r0, StateRoot::rebuild(&db).unwrap().0);
 }
-
 #[test]
 fn commitment_deltas_leaf_internal_and_inner_calculation() {
     let (trie, mem, bl, kv_none) = (
@@ -135,7 +128,6 @@ fn commitment_deltas_leaf_internal_and_inner_calculation() {
         trie_m.update_bucket_subtrees(&su).unwrap(),
         vec![(4 + bl, (mc, c1)), (bl + KV_BUCKET_OFFSET + 1, (dc, c2))]
     );
-
     let cs: Vec<_> = (1..=3u8)
         .map(|i| cm.mul_index(&Fr::from(i), 0).to_bytes_uncompressed())
         .collect();
@@ -169,7 +161,6 @@ fn commitment_deltas_leaf_internal_and_inner_calculation() {
         assert_eq!(u, exp);
         assert!(u.iter().map(|&(id, _)| id).eq(exp_ids.iter().copied()));
     }
-
     let (mut trie_e, mut su) = (StateRoot::new(&EmptySalt), StateUpdates::default());
     let (b0, b1) = (
         KV_BUCKET_OFFSET as BucketId + 257,
@@ -186,7 +177,6 @@ fn commitment_deltas_leaf_internal_and_inner_calculation() {
     );
     assert!(kv_none != Fr::zero() && kv_none != kv_hash(&Some(SaltValue::new(&[1; 20], &[2; 32]))));
 }
-
 #[test]
 fn trie_level_default_committment() {
     let (zero, store) = (Element::zero_commitment(), MemStore::new());

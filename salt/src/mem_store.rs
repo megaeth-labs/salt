@@ -3,20 +3,17 @@ use crate::{constant::*, traits::*, types::*, StateUpdates, TrieUpdates};
 use core::ops::{Range, RangeInclusive};
 use spin::RwLock;
 use std::{collections::BTreeMap, vec::Vec};
-
 #[derive(Debug, Default, Clone)]
 struct StateStore {
     kvs: BTreeMap<SaltKey, SaltValue>,
     used_slots: BTreeMap<BucketId, u64>,
 }
-
 /// Thread-safe in-memory storage backend for SALT state and trie commitments.
 #[derive(Default)]
 pub struct MemStore {
     state: RwLock<StateStore>,
     trie: RwLock<BTreeMap<NodeId, CommitmentBytes>>,
 }
-
 impl Clone for MemStore {
     fn clone(&self) -> Self {
         Self {
@@ -25,7 +22,6 @@ impl Clone for MemStore {
         }
     }
 }
-
 impl core::fmt::Debug for MemStore {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let (s, t) = (self.state.read(), self.trie.read());
@@ -36,12 +32,10 @@ impl core::fmt::Debug for MemStore {
             .finish()
     }
 }
-
 impl MemStore {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn update_state(&self, updates: StateUpdates) {
         let mut s = self.state.write();
         for (key, (old_v, new_v)) in updates.data {
@@ -67,7 +61,6 @@ impl MemStore {
             }
         }
     }
-
     pub fn update_trie(&self, updates: TrieUpdates) {
         let mut trie = self.trie.write();
         for (id, (_, new_v)) in updates {
@@ -75,7 +68,6 @@ impl MemStore {
         }
     }
 }
-
 impl StateReader for MemStore {
     type Error = SaltError;
     fn value(&self, key: SaltKey) -> Result<Option<SaltValue>, Self::Error> {
@@ -115,7 +107,6 @@ impl StateReader for MemStore {
         })
     }
 }
-
 impl TrieReader for MemStore {
     type Error = SaltError;
     fn commitment(&self, node_id: NodeId) -> Result<CommitmentBytes, Self::Error> {
@@ -143,7 +134,6 @@ impl TrieReader for MemStore {
 mod tests {
     use super::*;
     use std::vec;
-
     #[test]
     fn mem_store_state_trie_and_clone_snapshot() {
         let (store, b) = (MemStore::new(), NUM_META_BUCKETS as BucketId + 256);
@@ -201,7 +191,6 @@ mod tests {
                 && store.value(k3).unwrap().is_some()
                 && store.bucket_used_slots(b).unwrap() == 2
         );
-
         assert_eq!(store.commitment(42).unwrap(), default_commitment(42));
         store.update_trie(vec![(42, ([0; 64], [1; 64])), (42, ([1; 64], [3; 64]))]);
         assert_eq!(

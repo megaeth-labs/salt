@@ -1,9 +1,11 @@
 //! Banderwagon quotient-group elements (`Element`, `AffineElement`) and batch operations.
 use crate::decoder_arithmetic::{
-    decode_uncompressed_unchecked, denominator, numerator, sqrt_ratio, subgroup_check,
+    decode_uncompressed_unchecked, denominator, fr_from_le_bytes, numerator, sqrt_ratio,
+    subgroup_check,
 };
-use crate::lanes::{ChunkDecode, LaneDecoder, LaneMsm, CHUNK, TASK_CHUNKS};
+use crate::lanes::{ChunkDecode, LaneDecoder, LaneMsm, CHUNK, TASK_CHUNKS, ZERO_COMMITMENT};
 use ark_ec::{CurveGroup, PrimeGroup, VariableBaseMSM};
+pub use ark_ed_on_bls12_381_bandersnatch::Fr;
 use ark_ed_on_bls12_381_bandersnatch::{EdwardsAffine, EdwardsProjective, Fq};
 use ark_ff::{serial_batch_inversion_and_mul, BigInt, Field, PrimeField, Zero};
 use ark_serialize::{CanonicalSerialize, SerializationError};
@@ -14,20 +16,14 @@ use core::{
 };
 use salt_macros::{chunks, chunks_mut, num_threads, prelude::*};
 use std::vec::Vec;
-
-pub use ark_ed_on_bls12_381_bandersnatch::Fr;
-
 const MIN_PADDED_CHUNK: usize = 5;
 const TASKS_PER_THREAD: usize = 4;
-
 #[derive(Debug, Clone, Copy)]
 #[repr(transparent)]
 pub struct Element(pub(crate) EdwardsProjective);
-
 #[derive(Debug, Clone, Copy)]
 #[repr(transparent)]
 pub struct AffineElement(pub(crate) EdwardsAffine);
-
 fn qeq((x1, y1): (Fq, Fq), (x2, y2): (Fq, Fq)) -> bool {
     !(x1.is_zero() & y1.is_zero()) && !(x2.is_zero() & y2.is_zero()) && x1 * y2 == x2 * y1
 }
@@ -51,7 +47,6 @@ impl From<AffineElement> for Element {
         a.to_element()
     }
 }
-
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 mod x86 {
     use super::*;
@@ -90,7 +85,6 @@ mod x86 {
         None
     }
 }
-
 macro_rules! lanes_or {
     ($in:expr, $fill:expr, $l:expr, $s:expr) => {{
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
@@ -100,7 +94,6 @@ macro_rules! lanes_or {
         $s($in)
     }};
 }
-
 impl Element {
     pub fn to_bytes(&self) -> [u8; 32] {
         AffineElement::from(*self).to_bytes()
@@ -126,15 +119,9 @@ impl Element {
     pub fn is_zero(&self) -> bool {
         *self == Self::zero()
     }
-
     pub const fn zero_commitment() -> [u8; 64] {
-        [
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 254, 91, 254, 255, 2, 164, 189, 83, 5, 216,
-            161, 9, 8, 216, 57, 51, 72, 125, 157, 41, 83, 167, 237, 115,
-        ]
+        ZERO_COMMITMENT
     }
-
     fn decode(bytes: [u8; 32]) -> Result<EdwardsAffine, SerializationError> {
         let x = Fq::from_bigint(BigInt(x_words(bytes)?)).ok_or(SerializationError::InvalidData)?;
         let x2 = x.square();
@@ -148,7 +135,6 @@ impl Element {
             if is_positive(y) { y } else { -y },
         ))
     }
-
     pub fn from_bytes_batch(
         b: &[[u8; 32]],
     ) -> Result<impl Iterator<Item = Self>, SerializationError> {
@@ -157,13 +143,11 @@ impl Element {
             .map(|a| a.to_element()))
     }
     pub fn from_bytes_batch_serial(b: &[[u8; 32]]) -> Result<Vec<Self>, SerializationError> {
-        let mut aff = Vec::<AffineElement>::with_capacity(b.len());
-        Self::decode_task_into(b, &mut aff.spare_capacity_mut()[..b.len()])?;
-        // SAFETY: `decode_task_into` initialized all `b.len()` slots before returning `Ok`.
-        unsafe { aff.set_len(b.len()) };
-        Ok(aff.into_iter().map(|a| a.to_element()).collect())
+        Ok(AffineElement::from_bytes_batch_serial(b)?
+            .into_iter()
+            .map(|a| a.to_element())
+            .collect())
     }
-
     fn decode_task_into(
         bytes: &[[u8; 32]],
         out: &mut [core::mem::MaybeUninit<AffineElement>],
@@ -201,7 +185,6 @@ impl Element {
         }
         Ok(())
     }
-
     pub fn batch_map_to_scalar_field(e: &[Self]) -> Vec<Fr> {
         lanes_or!(
             e,
@@ -232,7 +215,6 @@ impl Element {
             Self::batch_to_commitments_scalar
         )
     }
-
     pub(crate) fn batch_map_to_scalar_field_scalar(e: &[Self]) -> Vec<Fr> {
         ratios_to_scalars(e.iter().map(|p| (p.0.x, p.0.y)))
     }
@@ -249,7 +231,6 @@ impl Element {
             .collect()
     }
 }
-
 impl AffineElement {
     pub fn to_element(&self) -> Element {
         Element(self.0.into())
@@ -269,7 +250,6 @@ impl AffineElement {
     pub fn map_to_scalar_field(&self) -> Fr {
         base_to_scalar(self.0.x / self.0.y)
     }
-
     pub fn to_bytes(&self) -> [u8; 32] {
         let x = if is_positive(self.0.y) {
             self.0.x
@@ -281,7 +261,15 @@ impl AffineElement {
         b.reverse();
         b
     }
-
+    /// Decodes compressed points on the calling thread using IFMA lanes without spawning Rayon tasks.
+    pub fn from_bytes_batch_serial(bytes: &[[u8; 32]]) -> Result<Vec<Self>, SerializationError> {
+        let mut pts = Vec::<Self>::with_capacity(bytes.len());
+        let spare = &mut pts.spare_capacity_mut()[..bytes.len()];
+        Element::decode_task_into(bytes, spare)?;
+        // SAFETY: `decode_task_into` returned `Ok`, so every element of `spare` was written.
+        unsafe { pts.set_len(bytes.len()) };
+        Ok(pts)
+    }
     pub fn from_bytes_batch(bytes: &[[u8; 32]]) -> Result<Vec<Self>, SerializationError> {
         let t = num_threads!();
         let raw = bytes
@@ -302,7 +290,6 @@ impl AffineElement {
         unsafe { pts.set_len(bytes.len()) };
         Ok(pts)
     }
-
     pub fn batch_map_to_scalar_field(e: &[Self]) -> Vec<Fr> {
         lanes_or!(
             e,
@@ -345,11 +332,9 @@ impl AffineElement {
         ratios_to_scalars(e.iter().map(|p| (p.0.x, p.0.y)))
     }
 }
-
 pub(crate) fn is_positive(c: Fq) -> bool {
     c.into_bigint() > Fq::MODULUS_MINUS_ONE_DIV_TWO
 }
-
 fn ratios_to_scalars(xys: impl Iterator<Item = (Fq, Fq)>) -> Vec<Fr> {
     let (xs, mut ys): (Vec<_>, Vec<_>) = xys.unzip();
     serial_batch_inversion_and_mul(&mut ys, &Fq::ONE);
@@ -358,7 +343,6 @@ fn ratios_to_scalars(xys: impl Iterator<Item = (Fq, Fq)>) -> Vec<Fr> {
         .map(|(x, yi)| base_to_scalar(x * yi))
         .collect()
 }
-
 fn proj(e: &[Element]) -> &[EdwardsProjective] {
     // SAFETY: `Element` is `#[repr(transparent)]` over `EdwardsProjective`.
     unsafe { core::slice::from_raw_parts(e.as_ptr().cast(), e.len()) }
@@ -367,7 +351,6 @@ fn aff(e: &[AffineElement]) -> &[EdwardsAffine] {
     // SAFETY: `AffineElement` is `#[repr(transparent)]` over `EdwardsAffine`.
     unsafe { core::slice::from_raw_parts(e.as_ptr().cast(), e.len()) }
 }
-
 /// Normalizes projective elements to affine, skipping `z == 1` and using 8-lane IFMA for large batches.
 pub fn batch_normalize(bases: &[Element]) -> Vec<AffineElement> {
     let (mut non_one, mut out) = (Vec::new(), Vec::with_capacity(bases.len()));
@@ -384,7 +367,7 @@ pub fn batch_normalize(bases: &[Element]) -> Vec<AffineElement> {
     }
     if non_one.len() <= 24 {
         let mut zs: Vec<Fq> = non_one.iter().map(|&i| bases[i].0.z).collect();
-        serial_batch_inversion_and_mul(&mut zs, &Fq::ONE);
+        batch_inv_fq(&mut zs);
         for (&i, zi) in non_one.iter().zip(zs) {
             if !zi.is_zero() {
                 out[i] = AffineElement(EdwardsAffine::new_unchecked(
@@ -409,7 +392,6 @@ pub fn batch_normalize(bases: &[Element]) -> Vec<AffineElement> {
         .map(AffineElement)
         .collect()
 }
-
 /// Folds `out[i] = (g_l[i] + scalar * g_r[i]).into_affine()`, accelerated via 8-lane IFMA.
 pub fn fold_bases_affine(
     g_l: &[AffineElement],
@@ -430,7 +412,6 @@ pub fn fold_bases_affine(
         .collect();
     batch_normalize(&folded)
 }
-
 pub fn multi_scalar_mul_affine(bases: &[AffineElement], scalars: &[Fr]) -> Element {
     Element(msm(aff(bases), scalars))
 }
@@ -446,7 +427,6 @@ pub fn multi_scalar_mul(bases: &[Element], scalars: &[Fr]) -> Element {
         _ => multi_scalar_mul_affine(&batch_normalize(bases), scalars),
     }
 }
-
 /// Computes `acc[j] += sum_k terms[k].0 * terms[k].1[j]` across all `j`.
 pub fn fr_lincomb_into(acc: &mut [Fr], terms: &[(Fr, &[Fr])]) {
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
@@ -464,7 +444,34 @@ pub fn fr_lincomb_into(acc: &mut [Fr], terms: &[(Fr, &[Fr])]) {
         }
     }
 }
-
+/// Batch reduction of 32-byte little-endian unsigned integers to `Fr`, 8-lane IFMA accelerated.
+pub fn fr_from_le_bytes_batch(bytes: &[[u8; 32]], out: &mut [Fr]) {
+    assert_eq!(bytes.len(), out.len());
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    if bytes.len() >= 8 && crate::ifma::available() {
+        // SAFETY: `available()` verified above.
+        unsafe { crate::ifma_normalize::fr_from_le_bytes_batch(bytes, out) };
+        return;
+    }
+    bytes
+        .iter()
+        .zip(out)
+        .for_each(|(b, d)| *d = fr_from_le_bytes(b));
+}
+/// Batch serialization of `Fr` elements to 32-byte little-endian canonical bytes, 8-lane IFMA accelerated.
+pub fn fr_to_le_bytes_batch(scalars: &[Fr], out: &mut [[u8; 32]]) {
+    assert_eq!(scalars.len(), out.len());
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    if scalars.len() >= 8 && crate::ifma::available() {
+        // SAFETY: `available()` verified above.
+        unsafe { crate::ifma_normalize::fr_to_le_bytes_batch(scalars, out) };
+        return;
+    }
+    for (s, dst) in scalars.iter().zip(out) {
+        let w = s.into_bigint().0;
+        (0..4).for_each(|i| dst[i * 8..i * 8 + 8].copy_from_slice(&w[i].to_le_bytes()));
+    }
+}
 fn affine_to_canonical_bytes(a: EdwardsAffine) -> [u8; 64] {
     let c = if is_positive(a.y) {
         a
@@ -476,10 +483,32 @@ fn affine_to_canonical_bytes(a: EdwardsAffine) -> [u8; 64] {
         .expect("serialize affine");
     b
 }
+fn batch_inv_fq(v: &mut [Fq]) {
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        let (mut prod, mut pr) = (Fq::ONE, Vec::with_capacity(v.len()));
+        for &x in v.iter() {
+            pr.push(prod);
+            if !x.is_zero() {
+                prod *= x;
+            }
+        }
+        let mut inv = crate::ifma::fq_inv_pornin(prod);
+        for (x, p) in v.iter_mut().rev().zip(pr.into_iter().rev()) {
+            if !x.is_zero() {
+                let old = *x;
+                *x = inv * p;
+                inv *= old;
+            }
+        }
+    }
+    #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
+    serial_batch_inversion_and_mul(v, &Fq::ONE);
+}
 fn base_to_scalar(fq: Fq) -> Fr {
     let mut b = [0u8; 32];
     fq.serialize_compressed(&mut b[..]).expect("serialize Fq");
-    Fr::from_le_bytes_mod_order(&b)
+    fr_from_le_bytes(&b)
 }
 #[inline]
 fn x_words(b: [u8; 32]) -> Result<[u64; 4], SerializationError> {
@@ -505,7 +534,6 @@ fn msm(bases: &[EdwardsAffine], scalars: &[Fr]) -> EdwardsProjective {
         ),
     }
 }
-
 macro_rules! impl_el_op {
     ($tr:ident::$f:ident, $lhs:ty, $rhs:ty, |$a:ident, $b:ident| $e:expr) => {
         impl $tr<$rhs> for $lhs {
@@ -552,7 +580,6 @@ pub(crate) mod tests {
     use ark_ff::{AdditiveGroup, BigInteger, One, UniformRand};
     use rand_chacha::{rand_core::SeedableRng, ChaCha20Rng};
     use std::vec;
-
     pub(crate) fn lanes_under_test() -> bool {
         let ok = x86::decoder().is_some();
         assert!(
@@ -561,14 +588,12 @@ pub(crate) mod tests {
         );
         ok
     }
-
     fn x_to_bytes(x: Fq) -> [u8; 32] {
         let mut b = [0u8; 32];
         x.serialize_compressed(&mut b[..]).unwrap();
         b.reverse();
         b
     }
-
     fn outcome<P: Into<Element>>(
         r: Result<Vec<P>, SerializationError>,
     ) -> Result<Vec<(Fq, Fq)>, std::string::String> {
@@ -582,13 +607,14 @@ pub(crate) mod tests {
         })
         .map_err(|e| std::format!("{e:?}"))
     }
-
     #[test]
     fn from_bytes_batch_and_group_invariants() {
         lanes_under_test();
-        let mut rng = ChaCha20Rng::seed_from_u64(41);
-        let mut xs = vec![Fq::zero(), Fq::one(), -Fq::one()];
-        let mut p = Fq::one();
+        let (mut rng, mut xs, mut p) = (
+            ChaCha20Rng::seed_from_u64(41),
+            vec![Fq::zero(), Fq::one(), -Fq::one()],
+            Fq::one(),
+        );
         for k in 2..=255u64 {
             p.double_in_place();
             xs.extend([p - Fq::one(), p, p + Fq::one()]);
@@ -597,25 +623,19 @@ pub(crate) mod tests {
             }
         }
         xs.extend((0..512).map(|_| Fq::rand(&mut rng)));
+        let g = Element::prime_subgroup_generator();
         for _ in 0..64 {
-            let x = (Element::prime_subgroup_generator() * Fr::rand(&mut rng))
-                .0
-                .into_affine()
-                .x;
+            let x = (g * Fr::rand(&mut rng)).0.into_affine().x;
             xs.extend([x, -x]);
         }
         let mut acc_n = 0;
         for &x in &xs {
             let x2 = x.square();
-            let want = ((BandersnatchConfig::COEFF_A * x2 - Fq::one())
-                / (BandersnatchConfig::COEFF_D * x2 - Fq::one()))
-            .sqrt()
-            .filter(|_| {
-                (Fq::one() - BandersnatchConfig::COEFF_A * x2)
-                    .legendre()
-                    .is_qr()
-            })
-            .map(|y| (x, if is_positive(y) { y } else { -y }));
+            let (ca, cd) = (BandersnatchConfig::COEFF_A, BandersnatchConfig::COEFF_D);
+            let want = ((ca * x2 - Fq::one()) / (cd * x2 - Fq::one()))
+                .sqrt()
+                .filter(|_| (Fq::one() - ca * x2).legendre().is_qr())
+                .map(|y| (x, if is_positive(y) { y } else { -y }));
             let got = Element::from_bytes(x_to_bytes(x)).ok().map(|e| {
                 let a = e.0.into_affine();
                 (a.x, a.y)
@@ -624,7 +644,6 @@ pub(crate) mod tests {
             acc_n += usize::from(want.is_some());
         }
         assert!(acc_n > 200 && xs.len() - acc_n > 200);
-
         let mod_b: [u8; 32] = Fq::MODULUS.to_bytes_be().try_into().unwrap();
         let inputs: Vec<[u8; 32]> = (0..600)
             .map(|i| match i % 12 {
@@ -632,7 +651,7 @@ pub(crate) mod tests {
                 7 => mod_b,
                 k if k % 3 == 1 => x_to_bytes(xs[i % xs.len()]),
                 k if k % 3 == 2 => x_to_bytes(Fq::rand(&mut rng)),
-                _ => (Element::prime_subgroup_generator() * Fr::rand(&mut rng)).to_bytes(),
+                _ => (g * Fr::rand(&mut rng)).to_bytes(),
             })
             .collect();
         let (acc, rej): (Vec<_>, Vec<_>) = inputs
@@ -659,11 +678,7 @@ pub(crate) mod tests {
                 assert!(Element::from_bytes_batch(&bad).is_err());
             }
         }
-
-        let (valid, modulus) = (
-            Element::prime_subgroup_generator().to_bytes_uncompressed(),
-            Fq::MODULUS.to_bytes_le(),
-        );
+        let (valid, modulus) = (g.to_bytes_uncompressed(), Fq::MODULUS.to_bytes_le());
         for n in [1, 7, 8, 9] {
             for off in [0, 32] {
                 for bad in [modulus.as_slice(), &[0xff; 32]] {
@@ -675,8 +690,7 @@ pub(crate) mod tests {
                 }
             }
         }
-
-        let (g, mut b) = (Element::prime_subgroup_generator(), [0u8; 32]);
+        let mut b = [0u8; 32];
         g.map_to_scalar_field()
             .serialize_compressed(&mut b[..])
             .unwrap();
@@ -698,18 +712,13 @@ pub(crate) mod tests {
         assert!(
             e1.to_bytes() == e2.to_bytes() && Element::from_bytes(e1.to_bytes()).unwrap() == e1
         );
-        let inf = EdwardsProjective::new_unchecked(
-            (BandersnatchConfig::COEFF_D / BandersnatchConfig::COEFF_A)
-                .sqrt()
-                .unwrap(),
-            Fq::zero(),
-            Fq::one(),
-            Fq::zero(),
-        );
+        let sq = (BandersnatchConfig::COEFF_D / BandersnatchConfig::COEFF_A)
+            .sqrt()
+            .unwrap();
+        let inf = EdwardsProjective::new_unchecked(sq, Fq::zero(), Fq::one(), Fq::zero());
         assert!(
             Element::from_bytes(Element(inf + e1.0 + e1.0.double().double()).to_bytes()).is_err()
         );
-
         let pts: Vec<_> = (0..35).map(|_| g * Fr::rand(&mut rng) + g).collect();
         let aff: Vec<AffineElement> = pts.iter().map(|&p| p.into()).collect();
         let recs: Vec<_> = pts.iter().map(|p| p.to_bytes_uncompressed()).collect();
@@ -732,8 +741,26 @@ pub(crate) mod tests {
             AffineElement::batch_to_bytes(&aff),
             aff.iter().map(AffineElement::to_bytes).collect::<Vec<_>>()
         );
+        let mut raw_fr: Vec<[u8; 32]> = (0..19)
+            .map(|i| core::array::from_fn(|j| (i * 37 + j * 13) as u8))
+            .collect();
+        (raw_fr[0], raw_fr[1], raw_fr[2]) = (
+            [0; 32],
+            [0xff; 32],
+            Fr::MODULUS.to_bytes_le().try_into().unwrap(),
+        );
+        let (mut fr_out, mut back) = (
+            vec![Fr::zero(); raw_fr.len()],
+            vec![[0u8; 32]; raw_fr.len()],
+        );
+        fr_from_le_bytes_batch(&raw_fr, &mut fr_out);
+        fr_to_le_bytes_batch(&fr_out, &mut back);
+        for ((b, &got), bk) in raw_fr.iter().zip(&fr_out).zip(&back) {
+            let (exp, mut eb) = (Fr::from_le_bytes_mod_order(b), [0u8; 32]);
+            exp.serialize_compressed(&mut eb[..]).unwrap();
+            assert_eq!((got, fr_from_le_bytes(b), *bk), (exp, exp, eb));
+        }
     }
-
     #[cfg(feature = "parallel")]
     #[test]
     fn msm_pool_crossover_preserves_group_result() {
@@ -754,13 +781,8 @@ pub(crate) mod tests {
             let p: Vec<_> = bases[..n].iter().map(|b| Element((*b).into())).collect();
             for pool in &pools {
                 pool.install(|| {
-                    assert_eq!(
-                        (
-                            msm(&bases[..n], &scalars[..n]),
-                            multi_scalar_mul(&p, &scalars[..n])
-                        ),
-                        (want, Element(want))
-                    );
+                    assert_eq!(msm(&bases[..n], &scalars[..n]), want);
+                    assert_eq!(multi_scalar_mul(&p, &scalars[..n]), Element(want));
                 });
             }
         }

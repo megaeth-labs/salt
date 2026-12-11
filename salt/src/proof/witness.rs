@@ -1,5 +1,4 @@
 //! High-level plain-key witness generation and verification over [`SaltWitness`].
-
 use crate::{
     constant::MIN_BUCKET_SIZE,
     proof::{salt_witness::SaltWitness, ProofError},
@@ -10,7 +9,6 @@ use crate::{
 use core::ops::{Range, RangeInclusive};
 use hashbrown::HashMap;
 use std::{collections::BTreeMap, format, string::String, vec::Vec};
-
 /// Cryptographic witness for stateless execution and post-state root computation.
 #[derive(Clone, Debug)]
 pub struct Witness {
@@ -18,13 +16,11 @@ pub struct Witness {
     pub salt_witness: SaltWitness,
     used_slots: HashMap<BucketId, u64>,
 }
-
 impl PartialEq for Witness {
     fn eq(&self, other: &Self) -> bool {
         self.direct_lookup_tbl == other.direct_lookup_tbl && self.salt_witness == other.salt_witness
     }
 }
-
 impl From<SaltWitness> for Witness {
     fn from(salt_witness: SaltWitness) -> Self {
         let (mut tbl, mut used_slots) = (HashMap::new(), HashMap::new());
@@ -63,7 +59,6 @@ impl From<SaltWitness> for Witness {
         }
     }
 }
-
 impl Witness {
     pub fn create<'b, Store: StateReader + TrieReader>(
         bucket_ids: impl IntoIterator<Item = BucketId>,
@@ -126,18 +121,15 @@ impl Witness {
         .map_err(|e| ProofError::StateReadError {
             reason: format!("{e:?}"),
         })?;
-
         Ok(Witness {
             direct_lookup_tbl: tbl,
             salt_witness: SaltWitness::create(&keys, store)?,
             used_slots: HashMap::new(),
         })
     }
-
     pub fn state_root(&self) -> Result<ScalarBytes, ProofError> {
         self.salt_witness.state_root()
     }
-
     /// Verifies the cryptographic proof and checks every `direct_lookup_tbl` entry matches its slot.
     pub fn verify(&self) -> Result<(), ProofError> {
         self.salt_witness.verify_proof()?;
@@ -157,7 +149,6 @@ impl Witness {
         Ok(())
     }
 }
-
 impl StateReader for Witness {
     type Error = SaltError;
     fn value(&self, key: SaltKey) -> Result<Option<SaltValue>, Self::Error> {
@@ -189,7 +180,6 @@ impl StateReader for Witness {
             .ok_or(SaltError::NotInWitness { what: "Plain key" })
     }
 }
-
 impl TrieReader for Witness {
     type Error = SaltError;
     fn commitment(&self, node_id: NodeId) -> Result<CommitmentBytes, Self::Error> {
@@ -216,7 +206,6 @@ mod tests {
     };
     use hashbrown::HashSet;
     use rand::{rngs::StdRng, SeedableRng};
-
     const MIN: u64 = MIN_BUCKET_SIZE as u64;
     const KNOWN_KEYS: [&str; 10] = [
         "30013e20749dbf308bb0adfbc9c05292d4d4483e2a46e66299fe05e1366077850dd79609ef4edb39522f723eecd4395181205e1c",
@@ -233,7 +222,6 @@ mod tests {
     fn known(i: usize) -> Vec<u8> {
         hex::decode(KNOWN_KEYS[i]).unwrap()
     }
-
     fn setup_keys(ids: &[usize], store: &MemStore) -> [u8; 32] {
         let kvs: Vec<_> = ids
             .iter()
@@ -244,7 +232,18 @@ mod tests {
             .collect();
         commit_kvs(store, kvs.iter().map(|(k, v)| (k, v))).1
     }
-
+    fn bm(capacity: u64) -> BucketMeta {
+        BucketMeta {
+            capacity,
+            ..Default::default()
+        }
+    }
+    fn wit_of(kvs: BTreeMap<SaltKey, Option<SaltValue>>) -> Witness {
+        Witness::from(SaltWitness {
+            kvs,
+            proof: create_mock_proof(),
+        })
+    }
     fn wit_bucket(
         kvs: &mut BTreeMap<SaltKey, Option<SaltValue>>,
         bid: BucketId,
@@ -252,56 +251,38 @@ mod tests {
         slots: impl IntoIterator<Item = u64>,
         used: u64,
     ) {
-        kvs.insert(
-            bucket_metadata_key(bid),
-            Some(
-                BucketMeta {
-                    capacity: cap,
-                    ..Default::default()
-                }
-                .into(),
-            ),
-        );
+        kvs.insert(bucket_metadata_key(bid), Some(bm(cap).into()));
         for s in slots {
-            kvs.insert(
-                (bid, s).into(),
-                (s < used).then(|| SaltValue::new(&s.to_le_bytes(), &[2u8; 32])),
-            );
+            let v = (s < used).then(|| SaltValue::new(&s.to_le_bytes(), &[2u8; 32]));
+            kvs.insert((bid, s).into(), v);
         }
     }
-
     #[test]
     fn witness_serde_tamper_used_slots_and_updates() {
         let mut rng = StdRng::seed_from_u64(42);
         let kvs: HashMap<_, _> = (0..64)
             .map(|i| {
-                (
-                    mock_data(&mut rng, if i < 32 { 20 } else { 52 }),
-                    Some(mock_data(&mut rng, if i < 32 { 40 } else { 32 })),
-                )
+                let (kl, vl) = if i < 32 { (20, 40) } else { (52, 32) };
+                (mock_data(&mut rng, kl), Some(mock_data(&mut rng, vl)))
             })
             .collect();
         let store = MemStore::new();
         let (_, root) = commit_kvs(&store, &kvs);
-        let w = Witness::create([], kvs.keys(), &BTreeMap::new(), &store).unwrap();
+        let no_upd = BTreeMap::new();
+        let w = Witness::create([], kvs.keys(), &no_upd, &store).unwrap();
         let enc = enc_legacy(&w.salt_witness);
-        assert_eq!(
-            enc,
-            enc_legacy(
-                &Witness::create([], kvs.keys(), &BTreeMap::new(), &store)
-                    .unwrap()
-                    .salt_witness
-            )
-        );
+        let w_dup = Witness::create([], kvs.keys(), &no_upd, &store).unwrap();
+        assert_eq!(enc, enc_legacy(&w_dup.salt_witness));
         let rec = Witness::from(dec_legacy::<SaltWitness>(&enc).unwrap());
         assert_eq!((&w, root), (&rec, rec.state_root().unwrap()));
         rec.verify().unwrap();
-
         let (s2, keys) = (MemStore::new(), [7, 8, 9].map(known));
         let r2 = setup_keys(&[7, 8, 9], &s2);
-        let mut w2 = Witness::create([], &keys, &BTreeMap::new(), &s2).unwrap();
-        assert_eq!(w2.state_root().unwrap(), r2);
-        assert_eq!(w2.direct_lookup_tbl.len(), 3);
+        let mut w2 = Witness::create([], &keys, &no_upd, &s2).unwrap();
+        assert_eq!(
+            (w2.state_root().unwrap(), w2.direct_lookup_tbl.len()),
+            (r2, 3)
+        );
         assert_eq!(
             w2.salt_witness.kvs.keys().collect::<HashSet<_>>(),
             w2.direct_lookup_tbl.values().collect::<HashSet<_>>()
@@ -314,25 +295,15 @@ mod tests {
             w2.verify(),
             Err(ProofError::InvalidLookupTable { .. })
         ));
-        let empty_w = Witness::from(SaltWitness {
-            kvs: BTreeMap::new(),
-            proof: create_mock_proof(),
-        });
-        assert_eq!(
-            empty_w.plain_value_fast(b"x"),
-            Err(SaltError::NotInWitness { what: "Plain key" })
-        );
-
+        let not_pk = Err(SaltError::NotInWitness { what: "Plain key" });
+        assert_eq!(wit_of(BTreeMap::new()).plain_value_fast(b"x"), not_pk);
         let mut bkvs = BTreeMap::new();
         wit_bucket(&mut bkvs, 100_000, MIN, 0..MIN, 3);
         wit_bucket(&mut bkvs, 100_001, 2 * MIN, 0..2 * MIN, 300);
         wit_bucket(&mut bkvs, 100_002, MIN, 0..MIN - 1, 3);
         wit_bucket(&mut bkvs, 200_000, MIN, (0..MIN - 1).chain([300]), 3);
         wit_bucket(&mut bkvs, 300_000, MIN, 0..MIN, 0);
-        let mut w = Witness::from(SaltWitness {
-            kvs: bkvs,
-            proof: create_mock_proof(),
-        });
+        let mut w = wit_of(bkvs);
         assert_eq!(
             w.used_slots,
             HashMap::from([(100_000, 3), (100_001, 300), (300_000, 0)])
@@ -353,7 +324,6 @@ mod tests {
         assert_eq!(no_cnt, w);
         w.used_slots.insert(100_000, 7);
         assert_eq!(w.bucket_used_slots(100_000), Ok(7));
-
         let mut bad = BTreeMap::new();
         for b in [100_000, 200_000, 300_000] {
             wit_bucket(&mut bad, b, MIN, 0..MIN, 3);
@@ -364,16 +334,10 @@ mod tests {
             bucket_metadata_key(300_000),
             Some(SaltValue::new(&[9; 3], &[])),
         );
-        let wb = Witness::from(SaltWitness {
-            kvs: bad,
-            proof: create_mock_proof(),
-        });
+        let wb = wit_of(bad);
         assert!(wb.used_slots.is_empty() && wb.bucket_used_slots(300_000).is_err());
-        assert_eq!(
-            wb.bucket_used_slots(100_000),
-            Err(SaltError::NotInWitness { what: "Metadata" })
-        );
-
+        let not_m = Err(SaltError::NotInWitness { what: "Metadata" });
+        assert_eq!(wb.bucket_used_slots(100_000), not_m);
         let updates: BTreeMap<_, _> = (0..230)
             .map(|_| (mock_data(&mut rng, 32), Some(mock_data(&mut rng, 32))))
             .collect();
@@ -382,41 +346,29 @@ mod tests {
         let su = EphemeralSaltState::new(&s3).update_fin(&updates).unwrap();
         s3.update_state(su.clone());
         let wu = EphemeralSaltState::new(&w3).update_fin(&updates).unwrap();
-        assert_eq!(
-            StateRoot::new(&s3).update_fin(&su).unwrap().0,
-            StateRoot::new(&w3).update_fin(&wu).unwrap().0
-        );
+        let r3s = StateRoot::new(&s3).update_fin(&su).unwrap().0;
+        let r3w = StateRoot::new(&w3).update_fin(&wu).unwrap().0;
+        assert_eq!(r3s, r3w);
         let dels: BTreeMap<_, _> = updates.keys().map(|k| (k.clone(), None)).collect();
         let wd = Witness::create([], core::iter::empty(), &dels, &EmptySalt).unwrap();
         let mut ws = EphemeralSaltState::new(&wd);
         assert!(updates.keys().all(|k| ws.plain_value(k).unwrap().is_none()));
-
-        let (bids, nm, s4) = (
-            [65536, 100_000, 16_777_215],
-            BucketMeta {
-                capacity: 8 * MIN,
-                ..Default::default()
+        let (bids, nm, s4) = ([65536, 100_000, 16_777_215], bm(8 * MIN), MemStore::new());
+        let def_v = Some(BucketMeta::default().into());
+        let data = bids
+            .iter()
+            .map(|&id| (bucket_metadata_key(id), (def_v.clone(), Some(nm.into()))));
+        let r4 = apply_block(
+            &s4,
+            StateUpdates {
+                data: data.collect(),
             },
-            MemStore::new(),
         );
-        let mu = StateUpdates {
-            data: bids
-                .iter()
-                .map(|&id| {
-                    (
-                        bucket_metadata_key(id),
-                        (Some(BucketMeta::default().into()), Some(nm.into())),
-                    )
-                })
-                .collect(),
-        };
-        let r4 = apply_block(&s4, mu);
-        let w4 = Witness::create(bids, [], &BTreeMap::new(), &s4).unwrap();
+        let w4 = Witness::create(bids, [], &no_upd, &s4).unwrap();
         w4.verify().unwrap();
         assert_eq!(w4.state_root().unwrap(), r4);
         assert!(bids.iter().all(|&id| w4.metadata(id).unwrap() == nm));
     }
-
     #[test]
     #[cfg(not(feature = "test-bucket-resize"))]
     fn witness_probing_and_expansion_replay() {
@@ -439,11 +391,9 @@ mod tests {
             let w = Witness::create([], &[qk.clone()], &BTreeMap::new(), &store).unwrap();
             assert_eq!(w.state_root().unwrap(), root);
             w.verify().unwrap();
-            let got = EphemeralSaltState::new(&w).plain_value(&qk).unwrap();
-            assert_eq!(
-                got,
-                EphemeralSaltState::new(&store).plain_value(&qk).unwrap()
-            );
+            let g1 = EphemeralSaltState::new(&w).plain_value(&qk).unwrap();
+            let g2 = EphemeralSaltState::new(&store).plain_value(&qk).unwrap();
+            assert_eq!(g1, g2);
             if let Some(es) = exp {
                 let m = w.metadata(bid).unwrap();
                 let mut ws = EphemeralSaltState::new(&w).cache_read();
@@ -463,18 +413,15 @@ mod tests {
                     .eq(es.iter().map(|&s| SaltKey::from((bid, s)))));
             }
         }
-        let (keys, store) = (
-            crate::state::hasher::tests::get_same_bucket_test_keys(),
-            MemStore::new(),
-        );
-        let to_map = |ks: &[Vec<u8>]| {
-            ks.iter()
-                .map(|k| (k.clone(), Some(k.clone())))
-                .collect::<BTreeMap<_, _>>()
+        let keys = crate::state::hasher::tests::get_same_bucket_test_keys();
+        let store = MemStore::new();
+        let to_map = |ks: &[Vec<u8>]| -> BTreeMap<_, _> {
+            ks.iter().map(|k| (k.clone(), Some(k.clone()))).collect()
         };
         commit_kvs(&store, &to_map(&keys[..200]));
         let blk = to_map(&keys[200..]);
-        let w = Witness::create([], &[keys[0].clone(), b"missing".to_vec()], &blk, &store).unwrap();
+        let lks = [keys[0].clone(), b"missing".to_vec()];
+        let w = Witness::create([], &lks, &blk, &store).unwrap();
         w.verify().unwrap();
         let fu = EphemeralSaltState::new(&store)
             .cache_read()
@@ -485,12 +432,10 @@ mod tests {
             .update_fin(blk.iter())
             .unwrap();
         assert_eq!(wu, fu);
-        assert_eq!(
-            StateRoot::new(&w).update_fin(&wu).unwrap().0,
-            StateRoot::new(&store).update_fin(&fu).unwrap().0
-        );
+        let rw = StateRoot::new(&w).update_fin(&wu).unwrap().0;
+        let rs = StateRoot::new(&store).update_fin(&fu).unwrap().0;
+        assert_eq!(rw, rs);
     }
-
     #[cfg(feature = "test-bucket-resize")]
     #[test]
     fn resize_block_replayed_on_the_witness_matches_the_store() {

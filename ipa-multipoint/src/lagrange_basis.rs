@@ -1,13 +1,11 @@
 use banderwagon::{multi_scalar_mul, salt_committer::Committer, trait_defs::*, Element, Fr};
 use core::ops::{Add, Mul, Neg, Sub};
 use std::{vec, vec::Vec};
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LagrangeBasis {
     domain: usize,
     values: Vec<Fr>,
 }
-
 fn combine(mut a: LagrangeBasis, b: &LagrangeBasis, sub: bool) -> LagrangeBasis {
     if a.domain == 0 {
         return if sub { -b } else { b.clone() };
@@ -29,54 +27,25 @@ fn combine(mut a: LagrangeBasis, b: &LagrangeBasis, sub: bool) -> LagrangeBasis 
     }
     a
 }
-
 macro_rules! impl_op {
-    ($tr:ident::$f:ident, $lhs:ty, $rhs:ty, |$a:ident, $b:ident| $body:expr) => {
+    ($($tr:ident::$f:ident($lhs:ty, $rhs:ty) |$a:ident, $b:ident| $body:expr;)*) => {$(
         impl $tr<$rhs> for $lhs {
             type Output = LagrangeBasis;
-            fn $f(self, $b: $rhs) -> LagrangeBasis {
-                let $a = self;
-                $body
-            }
+            fn $f(self, $b: $rhs) -> LagrangeBasis { let $a = self; $body }
         }
-    };
+    )*};
 }
-
-impl_op!(Add::add, LagrangeBasis, &LagrangeBasis, |a, b| combine(
-    a, b, false
-));
-impl_op!(
-    Add::add,
-    LagrangeBasis,
-    LagrangeBasis,
-    |a, b| if a.domain == 0 { b } else { a + &b }
-);
-impl_op!(Sub::sub, LagrangeBasis, &LagrangeBasis, |a, b| combine(
-    a, b, true
-));
-impl_op!(
-    Sub::sub,
-    LagrangeBasis,
-    LagrangeBasis,
-    |a, b| if a.domain == 0 { -b } else { a - &b }
-);
-impl_op!(Sub::sub, &LagrangeBasis, &LagrangeBasis, |a, b| a.clone()
-    - b);
-impl_op!(Mul::mul, LagrangeBasis, &Fr, |a, s| {
-    let mut a = a;
-    a.values.iter_mut().for_each(|v| *v *= s);
-    a
-});
-impl_op!(Mul::mul, LagrangeBasis, Fr, |a, s| Mul::mul(a, &s));
-impl_op!(Sub::sub, LagrangeBasis, &Fr, |a, s| {
-    let mut a = a;
-    a.values.iter_mut().for_each(|v| *v -= s);
-    a
-});
-impl_op!(Sub::sub, &LagrangeBasis, &Fr, |a, s| LagrangeBasis::new(
-    a.values.iter().map(|v| *v - s).collect()
-));
-
+impl_op! {
+    Add::add(LagrangeBasis, &LagrangeBasis) |a, b| combine(a, b, false);
+    Add::add(LagrangeBasis, LagrangeBasis) |a, b| if a.domain == 0 { b } else { a + &b };
+    Sub::sub(LagrangeBasis, &LagrangeBasis) |a, b| combine(a, b, true);
+    Sub::sub(LagrangeBasis, LagrangeBasis) |a, b| if a.domain == 0 { -b } else { a - &b };
+    Sub::sub(&LagrangeBasis, &LagrangeBasis) |a, b| a.clone() - b;
+    Mul::mul(LagrangeBasis, &Fr) |a, s| { let mut a = a; a.values.iter_mut().for_each(|v| *v *= s); a };
+    Mul::mul(LagrangeBasis, Fr) |a, s| Mul::mul(a, &s);
+    Sub::sub(LagrangeBasis, &Fr) |a, s| { let mut a = a; a.values.iter_mut().for_each(|v| *v -= s); a };
+    Sub::sub(&LagrangeBasis, &Fr) |a, s| LagrangeBasis::new(a.values.iter().map(|v| *v - s).collect());
+}
 impl Neg for LagrangeBasis {
     type Output = LagrangeBasis;
     fn neg(mut self) -> LagrangeBasis {
@@ -90,12 +59,10 @@ impl Neg for &LagrangeBasis {
         LagrangeBasis::new(self.values.iter().map(|v| -*v).collect())
     }
 }
-
 pub struct PrecomputedWeights {
     barycentric_weights: Vec<Fr>,
     inverted_domain: Vec<Fr>,
 }
-
 impl PrecomputedWeights {
     pub fn new(domain_size: usize) -> PrecomputedWeights {
         let mut bw = vec![Fr::zero(); domain_size * 2];
@@ -104,7 +71,6 @@ impl PrecomputedWeights {
             (bw[i], bw[i + domain_size]) = (w, w);
         }
         serial_batch_inversion_and_mul(&mut bw[domain_size..], &Fr::one());
-
         let mid = domain_size - 1;
         let mut inv = vec![Fr::zero(); mid * 2];
         for i in 1..domain_size {
@@ -119,24 +85,19 @@ impl PrecomputedWeights {
             inverted_domain: inv,
         }
     }
-
     pub fn get_inverted_element(&self, domain_element: usize, is_negative: bool) -> Fr {
         self.inverted_domain
             [domain_element - 1 + usize::from(is_negative) * (self.inverted_domain.len() / 2)]
     }
-
     pub fn get_ratio_of_barycentric_weights(&self, m: usize, i: usize) -> Fr {
         self.barycentric_weights[m] * self.get_inverse_barycentric_weight(i)
     }
-
     pub fn get_barycentric_weight(&self, i: usize) -> Fr {
         self.barycentric_weights[i]
     }
-
     pub fn get_inverse_barycentric_weight(&self, i: usize) -> Fr {
         self.barycentric_weights[i + self.barycentric_weights.len() / 2]
     }
-
     pub fn compute_barycentric_weight_for(domain_element: usize, domain_size: usize) -> Fr {
         let x = Fr::from(domain_element as u128);
         (0..domain_size)
@@ -145,7 +106,6 @@ impl PrecomputedWeights {
             .product()
     }
 }
-
 impl LagrangeBasis {
     pub fn new(values: Vec<Fr>) -> LagrangeBasis {
         LagrangeBasis {
@@ -161,7 +121,6 @@ impl LagrangeBasis {
             values: vec![],
         }
     }
-
     /// Accumulates `(f(X) - f(index)) / (X - index)` into `acc` in place.
     pub(crate) fn divide_by_linear_vanishing_into(
         &self,
@@ -188,7 +147,6 @@ impl LagrangeBasis {
         }
         acc[index] -= precomp.barycentric_weights[index] * sum_inv;
     }
-
     pub fn evaluate_in_domain(&self, index: usize) -> Fr {
         self.values[index]
     }
@@ -210,7 +168,6 @@ impl LagrangeBasis {
     pub fn commit_with(&self, committer: &Committer) -> Element {
         committer.msm_dense(&self.values)
     }
-
     pub fn add_scaled_into(&self, scalar: Fr, acc: &mut [Fr]) {
         assert_eq!(
             self.values.len(),
@@ -221,21 +178,16 @@ impl LagrangeBasis {
             *dst += scalar * c;
         }
     }
-
     pub fn write_le_bytes(&self, out: &mut [u8]) {
         assert_eq!(
             out.len(),
             self.values.len() * 32,
             "output buffer length must equal 32 * polynomial length"
         );
-        for (bytes, limb) in out
-            .chunks_exact_mut(8)
-            .zip(self.values.iter().flat_map(|v| v.into_bigint().0))
-        {
-            bytes.copy_from_slice(&limb.to_le_bytes());
-        }
+        let (chunks, rem) = out.as_chunks_mut::<32>();
+        debug_assert!(rem.is_empty());
+        banderwagon::fr_to_le_bytes_batch(&self.values, chunks);
     }
-
     pub(crate) fn evaluate_lagrange_coefficients(
         precomp: &PrecomputedWeights,
         domain_size: usize,
@@ -256,7 +208,6 @@ impl LagrangeBasis {
 mod tests {
     use super::*;
     use ark_poly::{univariate::DensePolynomial, DenseUVPolynomial, Polynomial};
-
     #[test]
     fn interp_div_ops_and_bytes() {
         let f = |n: u64| Fr::from(n);
@@ -278,7 +229,6 @@ mod tests {
         for (i, &qv) in q.iter().enumerate() {
             assert_eq!(qv, quot_c.evaluate(&f(i as u64)));
         }
-
         let (a, b) = (
             LagrangeBasis::new(vec![f(10), f(20)]),
             LagrangeBasis::new(vec![f(3), f(5)]),
@@ -296,7 +246,6 @@ mod tests {
                 && a.len() == 2
                 && a.clone().into_values() == [f(10), f(20)]
         );
-
         let p = LagrangeBasis::new(vec![f(2), -f(5)]);
         let mut acc = [f(1), f(10)];
         p.add_scaled_into(f(3), &mut acc);

@@ -1,5 +1,4 @@
 //! Node IDs of the trie levels and default empty-trie commitments (re-exported via [`crate::constant`]).
-
 use crate::{
     constant::{
         BUCKET_SLOT_ID_MASK, MAIN_TRIE_LEVELS, MAX_BUCKET_SIZE, MAX_SUBTREE_LEVELS,
@@ -9,7 +8,6 @@ use crate::{
     Lazy,
 };
 use banderwagon::{Element, Fr};
-
 pub const ROOT_NODE_ID: NodeId = 0;
 pub const STARTING_NODE_ID: [NodeId; MAX_SUBTREE_LEVELS] = [
     leftmost_node(0).unwrap(),
@@ -18,7 +16,6 @@ pub const STARTING_NODE_ID: [NodeId; MAX_SUBTREE_LEVELS] = [
     leftmost_node(3).unwrap(),
     leftmost_node(4).unwrap(),
 ];
-
 const _: () = {
     const MAX_ID: u64 =
         STARTING_NODE_ID[MAX_SUBTREE_LEVELS - 1] + MAX_BUCKET_SIZE / MIN_BUCKET_SIZE as u64 - 1;
@@ -28,7 +25,6 @@ const _: () = {
             && MAX_ID < 1 << 33
     );
 };
-
 const fn b512(s: &str) -> CommitmentBytes {
     const fn nib(c: u8) -> u8 {
         match c {
@@ -46,7 +42,6 @@ const fn b512(s: &str) -> CommitmentBytes {
     }
     out
 }
-
 /// 0..=6: main-trie defaults `[L0, L1_M, L1_D, L2_M, L2_D, L3_M, L3_D]`, 7..=8: subtree `[ST0, ST1]`.
 static DEFAULTS: [CommitmentBytes; 9] = [
     b512("a2f11cbb573b3beba869c4417fd616e550f66feea3edcf6b8979bee66dd18767d744099c52a92477cb2e005ca3665892ce7860ccaf476aa224528837e5732270"),
@@ -66,7 +61,6 @@ const META_BOUND: [NodeId; MAIN_TRIE_LEVELS] = [
     STARTING_NODE_ID[3] + NUM_META_BUCKETS as NodeId,
 ];
 const SUBTREE_IDX: [usize; MAX_SUBTREE_LEVELS] = [7, 8, 2, 4, 6];
-
 #[inline]
 fn default_idx(node_id: NodeId) -> usize {
     let lvl = get_bfs_level(node_id & BUCKET_SLOT_ID_MASK);
@@ -78,12 +72,10 @@ fn default_idx(node_id: NodeId) -> usize {
         2 * lvl - usize::from(node_id < META_BOUND[lvl])
     }
 }
-
 /// Returns the default commitment for an empty node at `node_id`.
 pub fn default_commitment(node_id: NodeId) -> CommitmentBytes {
     DEFAULTS[default_idx(node_id)]
 }
-
 /// Scalar field image of [`default_commitment`], precomputed once per process.
 pub(crate) fn default_commitment_scalar(node_id: NodeId) -> Fr {
     static SCALARS: Lazy<[Fr; 9]> =
