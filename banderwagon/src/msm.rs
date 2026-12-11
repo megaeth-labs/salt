@@ -1,9 +1,9 @@
+//! Precomputed wNAF multi-scalar multiplication.
 use crate::Element;
 use ark_ec::scalar_mul::wnaf::WnafContext;
 use ark_ed_on_bls12_381_bandersnatch::{EdwardsProjective, Fr};
 use ark_ff::Zero;
-use salt_macros::iter;
-use salt_macros::prelude::*;
+use salt_macros::{iter, prelude::*};
 use std::vec::Vec;
 
 #[derive(Clone, Debug)]
@@ -13,79 +13,57 @@ pub struct MSMPrecompWnaf {
 }
 
 impl MSMPrecompWnaf {
-    pub fn new(bases: &[Element], window_size: usize) -> MSMPrecompWnaf {
-        let wnaf_context = WnafContext::new(window_size);
-        let mut tables = Vec::with_capacity(bases.len());
-
-        for base in bases {
-            tables.push(wnaf_context.table(base.0));
-        }
-
-        MSMPrecompWnaf {
-            tables,
+    pub fn new(bases: &[Element], window_size: usize) -> Self {
+        let ctx = WnafContext::new(window_size);
+        let tables = bases.iter().map(|b| ctx.table(b.0)).collect();
+        Self {
             window_size,
+            tables,
         }
     }
 
     pub fn mul_index(&self, scalar: Fr, index: usize) -> Element {
-        let wnaf_context = WnafContext::new(self.window_size);
-        Element(
-            wnaf_context
-                .mul_with_table(&self.tables[index], &scalar)
-                .unwrap(),
-        )
+        let ctx = WnafContext::new(self.window_size);
+        Element(ctx.mul_with_table(&self.tables[index], &scalar).unwrap())
     }
 
     pub fn mul(&self, scalars: &[Fr]) -> Element {
-        let wnaf_context = WnafContext::new(self.window_size);
-        let result: EdwardsProjective = scalars
-            .iter()
-            .zip(self.tables.iter())
-            .filter(|(scalar, _)| !scalar.is_zero())
-            .map(|(scalar, table)| wnaf_context.mul_with_table(table, scalar).unwrap())
-            .sum();
-
-        Element(result)
+        let ctx = WnafContext::new(self.window_size);
+        Element(
+            scalars
+                .iter()
+                .zip(&self.tables)
+                .filter(|(s, _)| !s.is_zero())
+                .map(|(s, t)| ctx.mul_with_table(t, s).unwrap())
+                .sum(),
+        )
     }
-    // TODO: This requires more benchmarking and feedback to see if we should
-    // TODO put this behind a config flag
-    pub fn mul_par(&self, scalars: &[Fr]) -> Element {
-        let wnaf_context = WnafContext::new(self.window_size);
-        let result: EdwardsProjective = iter!(scalars)
-            .zip(iter!(&self.tables))
-            .filter(|(scalar, _)| !scalar.is_zero())
-            .map(|(scalar, table)| wnaf_context.mul_with_table(table, scalar).unwrap())
-            .sum();
 
-        Element(result)
+    pub fn mul_par(&self, scalars: &[Fr]) -> Element {
+        let ctx = WnafContext::new(self.window_size);
+        Element(
+            iter!(scalars)
+                .zip(iter!(&self.tables))
+                .filter(|(s, _)| !s.is_zero())
+                .map(|(s, t)| ctx.mul_with_table(t, s).unwrap())
+                .sum(),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{multi_scalar_mul, Element};
-    use std::vec;
+    use crate::multi_scalar_mul;
 
     #[test]
     fn correctness_smoke_test() {
-        let mut crs = Vec::with_capacity(256);
-        for i in 0..256 {
-            crs.push(Element::prime_subgroup_generator() * Fr::from((i + 1) as u64));
-        }
-
-        let mut scalars = vec![];
-        for i in 0..256 {
-            scalars.push(-Fr::from(i + 1));
-        }
-
-        let result = multi_scalar_mul(&crs, &scalars);
-
-        let precomp = MSMPrecompWnaf::new(&crs, 12);
-        let got_result = precomp.mul(&scalars);
-        let got_par_result = precomp.mul_par(&scalars);
-
-        assert_eq!(result, got_result);
-        assert_eq!(result, got_par_result);
+        let crs: Vec<_> = (1..=256u64)
+            .map(|i| Element::prime_subgroup_generator() * Fr::from(i))
+            .collect();
+        let scalars: Vec<_> = (1..=256u64).map(|i| -Fr::from(i)).collect();
+        let want = multi_scalar_mul(&crs, &scalars);
+        let pre = MSMPrecompWnaf::new(&crs, 12);
+        assert_eq!((want, want), (pre.mul(&scalars), pre.mul_par(&scalars)));
     }
 }

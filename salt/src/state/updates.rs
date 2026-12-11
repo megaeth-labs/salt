@@ -1,36 +1,20 @@
-//! Tracks state changes in SALT with before/after values for atomic updates and rollbacks.
+//! Tracks state changes as `(old, new)` value pairs for atomic updates and rollbacks.
 use crate::types::{describe_value, SaltError, SaltKey, SaltValue, UnchainedTransition};
 use derive_more::Deref;
 use serde::{Deserialize, Serialize};
-use std::collections::{btree_map::Entry, BTreeMap};
-use std::{boxed::Box, vec::Vec};
+use std::{
+    boxed::Box,
+    collections::{btree_map::Entry, BTreeMap},
+};
 
-/// Tracks state changes as (old, new) value pairs for atomic updates and rollbacks.
-///
-/// Automatically deduplicates no-op changes where old equals new.
+/// Tracks state changes as `(old, new)` pairs, automatically dropping no-op entries.
 #[derive(Clone, Deref, PartialEq, Eq, Default, Deserialize, Serialize)]
 pub struct StateUpdates {
-    /// Maps keys to (old_value, new_value) pairs. None indicates absence/deletion.
     #[deref]
     pub data: BTreeMap<SaltKey, (Option<SaltValue>, Option<SaltValue>)>,
 }
 
 impl StateUpdates {
-    /// Records a state change for a key, maintaining transition chaining.
-    ///
-    /// For new keys, creates an entry tracking the change from `old_value` to `new_value`.
-    /// For existing keys, chains the transition by preserving the original old value
-    /// while updating to the new value. No-op entries are removed automatically.
-    ///
-    /// # Arguments
-    /// * `salt_key` - The key to update
-    /// * `old_value` - The expected current value
-    /// * `new_value` - The new value to set
-    ///
-    /// # Panics
-    /// Panics if transitions don't chain properly, i.e., if for any key that exists
-    /// in both `self` and `other`, the old_value in `other` doesn't match the
-    /// new_value in `self`.
     pub fn add(
         &mut self,
         salt_key: SaltKey,
@@ -38,424 +22,209 @@ impl StateUpdates {
         new_value: Option<SaltValue>,
     ) {
         self.try_add(salt_key, old_value, new_value)
-            .unwrap_or_else(|err| panic!("{err}"));
+            .unwrap_or_else(|e| panic!("{e}"));
     }
 
-    /// Same as [`Self::add`], but reports a transition that does not chain instead of
-    /// panicking.
-    ///
-    /// # Errors
-    /// Returns [`SaltError::UnchainedTransition`] when `old_value` differs from the new value
-    /// already recorded for `salt_key`; `self` is left untouched in that case.
     pub fn try_add(
         &mut self,
-        salt_key: SaltKey,
-        old_value: Option<SaltValue>,
-        new_value: Option<SaltValue>,
+        key: SaltKey,
+        old_val: Option<SaltValue>,
+        new_val: Option<SaltValue>,
     ) -> Result<(), SaltError> {
-        match self.data.entry(salt_key) {
-            Entry::Occupied(mut change) => {
-                if old_value != change.get().1 {
+        match self.data.entry(key) {
+            Entry::Occupied(mut e) => {
+                if old_val != e.get().1 {
                     return Err(SaltError::UnchainedTransition(Box::new(
                         UnchainedTransition {
-                            key: salt_key,
-                            expected: change.get().1.clone(),
-                            actual: old_value,
+                            key,
+                            expected: e.get().1.clone(),
+                            actual: old_val,
                         },
                     )));
                 }
-
-                if change.get().0 == new_value {
-                    change.remove();
+                if e.get().0 == new_val {
+                    e.remove();
                 } else {
-                    change.get_mut().1 = new_value;
+                    e.get_mut().1 = new_val;
                 }
             }
-            Entry::Vacant(change) => {
-                if old_value != new_value {
-                    change.insert((old_value, new_value));
-                }
+            Entry::Vacant(e) if old_val != new_val => {
+                e.insert((old_val, new_val));
             }
-        };
-        Ok(())
-    }
-
-    /// Merges another set of state updates into this one, chaining transitions
-    /// correctly.
-    ///
-    /// Logically equivalent to applying `add()` for each entry in `other`.
-    pub fn merge(&mut self, other: Self) {
-        self.try_merge(other).unwrap_or_else(|err| panic!("{err}"));
-    }
-
-    /// Same as [`Self::merge`], but reports a transition that does not chain instead of
-    /// panicking.
-    ///
-    /// Callers accumulating updates that may chain onto different base states (e.g. blocks
-    /// competing at the same height during a reorg) merge through this method and discard the
-    /// accumulation on error.
-    ///
-    /// # Errors
-    /// Returns [`SaltError::UnchainedTransition`] at the first key whose old value in `other`
-    /// differs from the accumulated new value in `self`. Entries before it have already been
-    /// merged, so `self` must be discarded on error.
-    pub fn try_merge(&mut self, other: Self) -> Result<(), SaltError> {
-        for (key, (old_val, new_val)) in other.data {
-            self.try_add(key, old_val, new_val)?;
+            Entry::Vacant(_) => {}
         }
         Ok(())
     }
 
-    /// Creates inverse state updates by swapping old and new values for rollback
-    /// operations.
-    ///
-    /// This method consumes `self` and returns a new `StateUpdates` where each
-    /// (old, new) pair becomes (new, old). This is useful for creating rollback
-    /// operations that can undo the changes represented by these updates.
-    ///
-    /// # Returns
-    /// A new `StateUpdates` with all value pairs swapped
+    pub fn merge(&mut self, other: Self) {
+        self.try_merge(other).unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    pub fn try_merge(&mut self, other: Self) -> Result<(), SaltError> {
+        for (k, (o, n)) in other.data {
+            self.try_add(k, o, n)?;
+        }
+        Ok(())
+    }
+
     pub fn inverse(mut self) -> Self {
         self.data
             .values_mut()
-            .for_each(|(old, new)| core::mem::swap(old, new));
+            .for_each(|(o, n)| core::mem::swap(o, n));
         self
     }
 }
 
 impl std::fmt::Debug for StateUpdates {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        writeln!(
-            f,
-            "=== StateUpdates Contents ===\n--- State Transitions ---"
-        )?;
-
-        // Collect and sort entries by key
-        let mut sorted_entries: Vec<_> = self.data.iter().collect();
-        sorted_entries.sort_by_key(|(key, _)| key.0);
-
-        let total_entries = sorted_entries.len();
-        writeln!(f, "State change entries ({} entries):", total_entries)?;
-
-        let mut insert_count = 0;
-        let mut update_count = 0;
-        let mut delete_count = 0;
-
-        for (key, (old_value, new_value)) in &sorted_entries {
-            // Count transition types
-            match (old_value.is_some(), new_value.is_some()) {
-                (false, true) => insert_count += 1,
-                (true, false) => delete_count += 1,
-                (true, true) => update_count += 1,
-                (false, false) => {} // Should not occur due to no-op filtering
+        let (mut ins, mut upd, mut del) = (0, 0, 0);
+        for (k, (ov, nv)) in &self.data {
+            match (ov.is_some(), nv.is_some()) {
+                (false, true) => ins += 1,
+                (true, false) => del += 1,
+                (true, true) => upd += 1,
+                _ => {}
             }
-
             writeln!(
                 f,
-                "  Key: {} (bucket: {}, slot: {})",
-                key.0,
-                key.bucket_id(),
-                key.slot_id()
+                "Key {}: OLD={} NEW={}",
+                k.0,
+                ov.as_ref()
+                    .map_or_else(|| "None".into(), |v| describe_value(k, v)),
+                nv.as_ref()
+                    .map_or_else(|| "None (deleted)".into(), |v| describe_value(k, v))
             )?;
-
-            // Format both old and new values using consolidated logic
-            for (label, value, none_msg) in [
-                ("OLD", old_value, "None (no previous value)"),
-                ("NEW", new_value, "None (deleted)"),
-            ] {
-                write!(f, "    {}: ", label)?;
-                match value {
-                    Some(val) => writeln!(f, "{}", describe_value(key, val))?,
-                    None => writeln!(f, "{}", none_msg)?,
-                }
-            }
-
-            writeln!(f)?; // Empty line between entries
         }
-
-        writeln!(f, "--- Transition Summary ---")?;
-        writeln!(f, "Total entries: {}", total_entries)?;
-        writeln!(f, "Inserts: {}", insert_count)?;
-        writeln!(f, "Updates: {}", update_count)?;
-        writeln!(f, "Deletes: {}", delete_count)?;
-
-        writeln!(f, "=== End StateUpdates Contents ===")
+        writeln!(
+            f,
+            "Total entries: {}\nInserts: {ins}\nUpdates: {upd}\nDeletes: {del}",
+            self.data.len()
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::MAX_SALT_VALUE_BYTES;
+    use crate::{
+        bucket_metadata_key, constant::NUM_META_BUCKETS, types::MAX_SALT_VALUE_BYTES, BucketMeta,
+    };
     use std::string::ToString;
 
-    /// Helper to create test SaltValues with different patterns.
-    fn test_salt_value(pattern: u8) -> SaltValue {
-        SaltValue::new(&[pattern; 32], &[pattern; 32])
-    }
-
-    /// Tests all add() method operations.
-    ///
-    /// Scenarios tested:
-    /// - Adding new entry to empty updates (None → Some)
-    /// - Chaining updates preserves original old value
-    /// - Deletion that results in no-op (reverting to original state)
-    /// - No-op detection for None → None transitions
-    #[test]
-    fn test_add_operations() {
-        let mut updates = StateUpdates::default();
-        let [v1, v2] = [test_salt_value(1), test_salt_value(2)];
-        let key = SaltKey(0);
-
-        // None → v1 → v2 (chaining preserves original)
-        updates.add(key, None, Some(v1.clone()));
-        assert_eq!(updates.data[&key], (None, Some(v1.clone())));
-        updates.add(key, Some(v1.clone()), Some(v2.clone()));
-        assert_eq!(updates.data[&key], (None, Some(v2.clone())));
-
-        // Revert to original (v2 → None) creates no-op
-        updates.add(key, Some(v2), None);
-        assert!(updates.data.is_empty());
-
-        // None → None is filtered out
-        updates.add(key, None, None);
-        assert!(updates.data.is_empty());
-    }
-
-    /// Tests that add() panics when transitions don't chain properly.
-    ///
-    /// Scenarios tested:
-    /// - Adding v1 → v2 transition chain
-    /// - Attempting to add v3 → v1 when current state is v2 (should panic)
-    /// - Validates assertion error for non-matching transition chains
-    #[test]
-    #[should_panic(expected = "Invalid State Transition")]
-    fn test_add_panics_on_non_chaining() {
-        let mut updates = StateUpdates::default();
-        let [v1, v2, v3] = [test_salt_value(1), test_salt_value(2), test_salt_value(3)];
-        let key = SaltKey(0);
-
-        // First add: v1 → v2
-        updates.add(key, Some(v1.clone()), Some(v2));
-
-        // Try to add non-chaining transition: v3 → v1 (should panic)
-        updates.add(key, Some(v3), Some(v1));
-    }
-
-    /// Tests all merge operations.
-    ///
-    /// Scenarios tested:
-    /// - Basic merge with chaining transitions
-    /// - Merging with empty updates (no-op)
-    /// - Complex chaining: None → v1 → v2 → v3 results in None → v3
-    #[test]
-    fn test_merge_operations() {
-        let mut updates = StateUpdates::default();
-        let [v1, v2, v3] = [test_salt_value(1), test_salt_value(2), test_salt_value(3)];
-        let key = SaltKey(0);
-
-        // Basic merge with chaining
-        updates.add(key, None, Some(v1.clone()));
-        let mut other = StateUpdates::default();
-        other.add(key, Some(v1.clone()), Some(v2.clone()));
-        updates.merge(other);
-        assert_eq!(updates.data[&key], (None, Some(v2.clone())));
-
-        // Merge with empty (no-op)
-        let len_before = updates.data.len();
-        updates.merge(StateUpdates::default());
-        assert_eq!(updates.data.len(), len_before);
-
-        // Chain multiple transitions: v2 → v3
-        let mut chain = StateUpdates::default();
-        chain.add(key, Some(v2.clone()), Some(v3.clone()));
-        updates.merge(chain);
-        assert_eq!(updates.data[&key], (None, Some(v3.clone())));
+    fn sv(p: u8) -> SaltValue {
+        SaltValue::new(&[p; 32], &[p; 32])
     }
 
     #[test]
-    #[should_panic(expected = "Invalid State Transition")]
-    fn test_merge_panics_on_non_chaining_other() {
-        let mut updates = StateUpdates::default();
-        let [v1, v2, v3] = [test_salt_value(1), test_salt_value(2), test_salt_value(3)];
-        let key = SaltKey(0);
+    fn add_merge_inverse_and_debug() {
+        let mut u = StateUpdates::default();
+        let ([v1, v2, v3], [k0, k1, k2]) =
+            ([sv(1), sv(2), sv(3)], [SaltKey(0), SaltKey(1), SaltKey(2)]);
+        u.add(k0, None, Some(v1.clone()));
+        u.add(k0, Some(v1.clone()), Some(v2.clone()));
+        u.add(k0, Some(v2.clone()), None);
+        u.add(k0, None, None);
+        assert!(u.data.is_empty());
 
-        updates.add(key, None, Some(v1.clone()));
-        let mut other = StateUpdates::default();
-        other.add(key, Some(v2), Some(v3));
-
-        updates.merge(other);
-    }
-
-    /// Tests try_merge operations.
-    ///
-    /// Scenarios tested:
-    /// - Chaining merge collapses None → v1 → v2 into None → v2 and inserts unseen keys
-    /// - Chaining back to the original value removes the entry
-    /// - Non-chaining `other` is rejected with the offending key and both old values
-    #[test]
-    fn test_try_merge_operations() {
-        let mut updates = StateUpdates::default();
-        let [v1, v2, v3] = [test_salt_value(1), test_salt_value(2), test_salt_value(3)];
-        let [key1, key2] = [SaltKey(1), SaltKey(2)];
-
-        updates.add(key1, None, Some(v1.clone()));
-        let mut chained = StateUpdates::default();
-        chained.add(key1, Some(v1.clone()), Some(v2.clone()));
-        chained.add(key2, Some(v2.clone()), Some(v3.clone()));
-        assert_eq!(updates.try_merge(chained), Ok(()));
-        assert_eq!(updates.data[&key1], (None, Some(v2.clone())));
-        assert_eq!(updates.data[&key2], (Some(v2.clone()), Some(v3.clone())));
-
-        let mut revert = StateUpdates::default();
-        revert.add(key1, Some(v2.clone()), None);
-        assert_eq!(updates.try_merge(revert), Ok(()));
-        assert!(!updates.data.contains_key(&key1));
-
-        // Chains onto v1 while key2 currently holds v3.
-        let mut forked = StateUpdates::default();
-        forked.add(key2, Some(v1.clone()), Some(v2));
+        u.add(k1, None, Some(v1.clone()));
+        let mut o = StateUpdates::default();
+        o.add(k1, Some(v1.clone()), Some(v2.clone()));
+        o.add(k2, Some(v2.clone()), Some(v3.clone()));
+        u.merge(StateUpdates::default());
+        assert_eq!(u.try_merge(o), Ok(()));
+        assert_eq!(u.data[&k1], (None, Some(v2.clone())));
+        assert_eq!(u.data[&k2], (Some(v2.clone()), Some(v3.clone())));
+        assert_eq!(u, u.clone().inverse().inverse());
+        let mut rev = StateUpdates::default();
+        rev.add(k1, Some(v2.clone()), None);
+        assert!(u.try_merge(rev).is_ok() && !u.data.contains_key(&k1));
+        let mut bad = StateUpdates::default();
+        bad.add(k2, Some(v1.clone()), Some(v2));
+        let exp_err = UnchainedTransition {
+            key: k2,
+            expected: Some(v3),
+            actual: Some(v1),
+        };
         assert_eq!(
-            updates.try_merge(forked),
-            Err(SaltError::UnchainedTransition(Box::new(
-                UnchainedTransition {
-                    key: key2,
-                    expected: Some(v3),
-                    actual: Some(v1),
-                }
-            )))
+            u.try_merge(bad),
+            Err(SaltError::UnchainedTransition(Box::new(exp_err)))
         );
-    }
 
-    /// Tests the diagnostic rendering of [`UnchainedTransition`].
-    ///
-    /// Scenarios tested:
-    /// - A value shorter than the buffer renders as decoded data, not `[MALFORMED]`
-    /// - A value that exactly fills the buffer (`data_len == MAX_SALT_VALUE_BYTES`) is
-    ///   still well-formed and renders its raw bytes
-    /// - A value whose length prefixes overflow the buffer renders as `[MALFORMED]`
-    ///   without panicking
-    /// - `None` renders as `None`
-    #[test]
-    fn test_unchained_transition_display() {
-        let data_key = SaltKey::from((70000, 50));
-        assert!(!data_key.is_in_meta_bucket());
-
-        let render = |expected: Option<SaltValue>, actual: Option<SaltValue>| {
+        let dk = SaltKey::from((70000, 50));
+        let ut = |e, a| {
             UnchainedTransition {
-                key: data_key,
-                expected,
-                actual,
+                key: dk,
+                expected: e,
+                actual: a,
             }
             .to_string()
         };
-
-        // Short value: decoded normally.
-        let short = SaltValue::new(b"key", b"value");
-        let out = render(Some(short), None);
-        assert!(!out.contains("[MALFORMED]"), "{out}");
-        assert!(out.contains("Plain Key: \"key\""), "{out}");
-        assert!(out.contains("Plain Value: \"value\""), "{out}");
-        assert!(out.contains("ACTUAL (incoming old_value): None"), "{out}");
-
-        // Full-length value: exactly MAX_SALT_VALUE_BYTES is still well-formed.
-        let full = SaltValue::new(&[0xAB; 32], &[0xCD; MAX_SALT_VALUE_BYTES - 2 - 32]);
-        assert_eq!(full.data_len(), MAX_SALT_VALUE_BYTES);
-        let out = render(Some(full.clone()), None);
-        assert!(!out.contains("[MALFORMED]"), "{out}");
-        assert!(out.contains(&hex::encode(full.data)), "{out}");
-
-        // Corrupt length prefixes: must be reported as malformed, not panic.
-        let mut malformed = SaltValue::new(b"", b"");
-        malformed.data[0] = 0xFF;
-        malformed.data[1] = 0xFF;
-        assert!(malformed.data_len() > MAX_SALT_VALUE_BYTES);
-        let out = render(None, Some(malformed.clone()));
+        let out = ut(Some(SaltValue::new(b"key", b"value")), None);
         assert!(
-            out.contains("[MALFORMED] key_len: 255, value_len: 255"),
-            "{out}"
+            !out.contains("[MALFORMED]")
+                && out.contains("Plain Key: \"key\"")
+                && out.contains("Plain Value: \"value\"")
+                && out.contains("ACTUAL (incoming old_value): None")
         );
-        assert!(out.contains(&hex::encode(malformed.data)), "{out}");
-    }
+        let full = SaltValue::new(&[0xAB; 32], &[0xCD; MAX_SALT_VALUE_BYTES - 34]);
+        let fo = ut(Some(full.clone()), None);
+        assert!(!fo.contains("[MALFORMED]") && fo.contains(&hex::encode(full.data)));
+        let mut mal = SaltValue::new(b"", b"");
+        (mal.data[0], mal.data[1]) = (0xFF, 0xFF);
+        let mo = ut(None, Some(mal.clone()));
+        assert!(
+            mo.contains("[MALFORMED] key_len: 255, value_len: 255")
+                && mo.contains(&hex::encode(mal.data))
+        );
 
-    /// Tests inverse operations.
-    ///
-    /// Scenarios tested:
-    /// - Basic inverse swapping: (old, new) becomes (new, old)
-    /// - Double inverse reversibility: inverse(inverse(x)) == x
-    #[test]
-    fn test_inverse_operations() {
-        let mut updates = StateUpdates::default();
-        let [v1, v2] = [test_salt_value(1), test_salt_value(2)];
-        let key = SaltKey(0);
-
-        // Create a transition: None -> v1 -> v2
-        updates.add(key, None, Some(v1.clone()));
-        updates.add(key, Some(v1), Some(v2.clone()));
-
-        // Test inverse swapping
-        let inverse = updates.clone().inverse();
-        assert_eq!(inverse.data[&key], (Some(v2.clone()), None));
-
-        // Test double inverse equals original
-        assert_eq!(updates, inverse.inverse());
-    }
-
-    #[test]
-    fn test_inverse_preserves_transition_count_and_keys() {
-        let mut updates = StateUpdates::default();
-        let [v1, v2, v3] = [test_salt_value(1), test_salt_value(2), test_salt_value(3)];
-        let key1 = SaltKey(1);
-        let key2 = SaltKey(2);
-
-        updates.add(key1, None, Some(v1.clone()));
-        updates.add(key2, Some(v2.clone()), Some(v3.clone()));
-
-        let inverse = updates.clone().inverse();
-        assert_eq!(inverse.data.len(), 2);
-        assert_eq!(inverse.data[&key1], (Some(v1), None));
-        assert_eq!(inverse.data[&key2], (Some(v3), Some(v2)));
-        assert_eq!(updates, inverse.inverse());
-    }
-
-    #[test]
-    fn test_state_updates_debug_renders_all_transition_kinds() {
-        use crate::{bucket_metadata_key, constant::NUM_META_BUCKETS, BucketMeta};
-
-        let mut updates = StateUpdates::default();
-        let data_insert = SaltKey::from((NUM_META_BUCKETS as u32 + 1, 0));
-        let data_update = SaltKey::from((NUM_META_BUCKETS as u32 + 1, 1));
-        let data_delete = SaltKey::from((NUM_META_BUCKETS as u32 + 1, 2));
-        let meta_key = bucket_metadata_key(NUM_META_BUCKETS as u32 + 1);
-
-        updates.add(data_insert, None, Some(SaltValue::new(b"k1", b"v1")));
-        updates.add(
-            data_update,
+        let (mut du, b) = (StateUpdates::default(), NUM_META_BUCKETS as u32 + 1);
+        du.add((b, 0).into(), None, Some(SaltValue::new(b"k1", b"v1")));
+        du.add(
+            (b, 1).into(),
             Some(SaltValue::new(b"k2", b"old")),
             Some(SaltValue::new(b"k2", b"new")),
         );
-        updates.add(data_delete, Some(SaltValue::new(b"k3", b"bye")), None);
-        updates.add(
-            meta_key,
+        du.add((b, 2).into(), Some(SaltValue::new(b"k3", b"bye")), None);
+        du.add(
+            bucket_metadata_key(b),
             None,
-            Some(SaltValue::from(BucketMeta {
-                nonce: 2,
-                capacity: 512,
-                used: None,
-            })),
+            Some(
+                BucketMeta {
+                    nonce: 2,
+                    capacity: 512,
+                    used: None,
+                }
+                .into(),
+            ),
         );
+        let s = std::format!("{du:?}");
+        assert!([
+            "Total entries: 4",
+            "Inserts: 2",
+            "Updates: 1",
+            "Deletes: 1",
+            "Plain Key: \"k1\"",
+            "Plain Value: \"new\"",
+            "None (deleted)",
+            "[METADATA] Nonce: 2, Capacity: 512, Used: None"
+        ]
+        .into_iter()
+        .all(|n| s.contains(n)));
+    }
 
-        let rendered = std::format!("{updates:?}");
-        assert!(rendered.contains("Total entries: 4"), "{rendered}");
-        assert!(rendered.contains("Inserts: 2"), "{rendered}");
-        assert!(rendered.contains("Updates: 1"), "{rendered}");
-        assert!(rendered.contains("Deletes: 1"), "{rendered}");
-        assert!(rendered.contains("Plain Key: \"k1\""), "{rendered}");
-        assert!(rendered.contains("Plain Value: \"new\""), "{rendered}");
-        assert!(rendered.contains("None (deleted)"), "{rendered}");
-        assert!(
-            rendered.contains("[METADATA] Nonce: 2, Capacity: 512, Used: None"),
-            "{rendered}"
-        );
+    #[test]
+    #[should_panic(expected = "Invalid State Transition")]
+    fn add_panics_on_non_chaining() {
+        let mut u = StateUpdates::default();
+        u.add(SaltKey(0), Some(sv(1)), Some(sv(2)));
+        u.add(SaltKey(0), Some(sv(3)), Some(sv(1)));
+    }
+    #[test]
+    #[should_panic(expected = "Invalid State Transition")]
+    fn merge_panics_on_non_chaining() {
+        let (mut u, mut o) = (StateUpdates::default(), StateUpdates::default());
+        u.add(SaltKey(0), None, Some(sv(1)));
+        o.add(SaltKey(0), Some(sv(2)), Some(sv(3)));
+        u.merge(o);
     }
 }

@@ -1,42 +1,21 @@
-//! Microbenchmarks over real mainnet `SaltProof` fixtures, committed under
-//! `benches/fixtures/*.proof` (legacy bincode, one proof per file).
-//!
-//! Two groups:
-//! - `parents_commitments_deser` — sequential vs parallel deserialization of just the
-//!   `parents_commitments` map, the witness-decode hot path this crate parallelizes. Each
-//!   commitment costs a modular sqrt (point decompression) plus a subgroup check in
-//!   `Element::from_bytes`, and a proof carries one per path node, so this map dominates decode.
-//!   `sequential` is the per-element path (a `BTreeMap` of `SerdeCommitment`, each through its own
-//!   deserializer); `parallel` is [`PathCommitments`]' deserializer (which
-//!   [`parents_commitments_serde::deserialize`] forwards to; the wire map read straight into its
-//!   two vectors).
-//! - `salt_proof_codec` — full-`SaltProof` bincode `serialize` vs `deserialize` (deserialize uses
-//!   the parallel override), showing the encode/decode asymmetry: encoding already-normalized
-//!   commitments is cheap, decoding pays the per-point elliptic-curve work.
-//!
-//! ```bash
-//! cargo bench --package salt --bench parents_commitments_deser
-//! ```
-
-use std::collections::BTreeMap;
-use std::hint::black_box;
+//! Microbenchmarks over real mainnet `SaltProof` fixtures (`benches/fixtures/*.proof`).
 
 use bincode::config::legacy;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use salt::proof::{PathCommitments, SerdeCommitment};
-use salt::{types::NodeId, SaltProof};
+use salt::{
+    proof::{PathCommitments, SerdeCommitment},
+    types::NodeId,
+    SaltProof,
+};
+use std::{collections::BTreeMap, hint::black_box};
 
-/// Directory of committed `SaltProof` fixtures, resolved relative to this crate at compile time.
 const FIXTURES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/benches/fixtures");
 
-/// One-field wrapper that routes deserialization through the optimized parallel path. A
-/// single-field bincode struct adds no framing, so it decodes the same bytes as a bare map.
 #[derive(serde::Deserialize)]
 struct ParallelMap {
     inner: PathCommitments,
 }
 
-/// A loaded fixture: the parsed proof, its on-wire bytes, and its `parents_commitments` map bytes.
 struct Case {
     label: String,
     count: u64,
@@ -45,16 +24,14 @@ struct Case {
     map_wire: Vec<u8>,
 }
 
-/// Loads every `*.proof` fixture, sorted by name for deterministic benchmark ids.
 fn corpus() -> Vec<Case> {
     let mut paths: Vec<_> = std::fs::read_dir(FIXTURES_DIR)
         .unwrap_or_else(|e| panic!("read fixtures dir {FIXTURES_DIR}: {e}"))
-        .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|path| path.extension().and_then(|s| s.to_str()) == Some("proof"))
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("proof"))
         .collect();
     assert!(!paths.is_empty(), "no .proof fixtures in {FIXTURES_DIR}");
     paths.sort();
-
     paths
         .into_iter()
         .map(|path| {
@@ -83,70 +60,79 @@ fn corpus() -> Vec<Case> {
 fn bench(c: &mut Criterion) {
     let corpus = corpus();
 
-    // Sequential vs parallel deserialization of just the `parents_commitments` map.
-    let mut group = c.benchmark_group("parents_commitments_deser");
-    // Each `sequential` iteration is ~1s on a real fixture; cap samples so a full run stays short.
-    group.sample_size(10);
+    let mut g = c.benchmark_group("parents_commitments_deser");
+    g.sample_size(10);
     for case in &corpus {
-        group.throughput(Throughput::Elements(case.count));
-        group.bench_with_input(
+        g.throughput(Throughput::Elements(case.count));
+        g.bench_with_input(
             BenchmarkId::new("sequential", &case.label),
             &case.map_wire,
             |b, bytes| {
                 b.iter(|| {
-                    let (map, _): (BTreeMap<NodeId, SerdeCommitment>, usize) =
-                        bincode::serde::decode_from_slice(black_box(bytes), legacy())
-                            .expect("decode");
-                    black_box(map)
+                    black_box(
+                        bincode::serde::decode_from_slice::<BTreeMap<NodeId, SerdeCommitment>, _>(
+                            black_box(bytes),
+                            legacy(),
+                        )
+                        .expect("decode")
+                        .0,
+                    )
                 });
             },
         );
-        group.bench_with_input(
+        g.bench_with_input(
             BenchmarkId::new("parallel", &case.label),
             &case.map_wire,
             |b, bytes| {
                 b.iter(|| {
-                    let (wrapped, _): (ParallelMap, usize) =
-                        bincode::serde::decode_from_slice(black_box(bytes), legacy())
-                            .expect("decode");
-                    black_box(wrapped.inner)
+                    black_box(
+                        bincode::serde::decode_from_slice::<ParallelMap, _>(
+                            black_box(bytes),
+                            legacy(),
+                        )
+                        .expect("decode")
+                        .0
+                        .inner,
+                    )
                 });
             },
         );
     }
-    group.finish();
+    g.finish();
 
-    // Full-`SaltProof` bincode serialize vs deserialize (deserialize uses the parallel override).
-    let mut group = c.benchmark_group("salt_proof_codec");
-    // `deserialize` is ~1s/iter on a real fixture; cap samples to keep the run short.
-    group.sample_size(10);
+    let mut g = c.benchmark_group("salt_proof_codec");
+    g.sample_size(10);
     for case in &corpus {
-        group.throughput(Throughput::Elements(case.count));
-        group.bench_with_input(
+        g.throughput(Throughput::Elements(case.count));
+        g.bench_with_input(
             BenchmarkId::new("serialize", &case.label),
             &case.proof,
             |b, proof| {
                 b.iter(|| {
-                    let bytes =
-                        bincode::serde::encode_to_vec(black_box(proof), legacy()).expect("encode");
-                    black_box(bytes)
+                    black_box(
+                        bincode::serde::encode_to_vec(black_box(proof), legacy()).expect("encode"),
+                    )
                 });
             },
         );
-        group.bench_with_input(
+        g.bench_with_input(
             BenchmarkId::new("deserialize", &case.label),
             &case.proof_bytes,
             |b, bytes| {
                 b.iter(|| {
-                    let (proof, _): (SaltProof, usize) =
-                        bincode::serde::decode_from_slice(black_box(bytes), legacy())
-                            .expect("decode");
-                    black_box(proof)
+                    black_box(
+                        bincode::serde::decode_from_slice::<SaltProof, _>(
+                            black_box(bytes),
+                            legacy(),
+                        )
+                        .expect("decode")
+                        .0,
+                    )
                 });
             },
         );
     }
-    group.finish();
+    g.finish();
 }
 
 criterion_group!(benches, bench);

@@ -1,30 +1,18 @@
-//! What the scalar code and the vector lanes agree on: how many items the lanes take at a time
-//! and the signatures of the lane routines the scalar side dispatches to. The lane modules exist
-//! only on `x86_64` with `std`; this one is compiled everywhere.
-
-use ark_ed_on_bls12_381_bandersnatch::{EdwardsAffine, EdwardsProjective, Fq, Fr};
+//! Shared constants and dispatch signatures between scalar and AVX-512 IFMA lane code.
+use ark_ed_on_bls12_381_bandersnatch::{EdwardsAffine, EdwardsProjective, Fr};
 use std::vec::Vec;
 
-/// Multiplications per vector register in the lane path of
-/// [`Committer::mul_index_batch`](crate::salt_committer::Committer::mul_index_batch). The lane
-/// kernels and the committer's split into parallel tasks both go by it.
+/// Elements per vector register in AVX-512 IFMA kernels.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
 pub(crate) const LANES: usize = 8;
-
-/// Points per vector-lane chunk of the batch decode: four interleaved groups of eight lanes, enough
-/// independent multiplication chains to cover the IFMA latency.
+/// Points per vector-lane decode chunk (4 interleaved groups of 8 lanes).
 pub(crate) const CHUNK: usize = 32;
-
-/// Lane chunks one vector decode call takes (up to 128 points); its chunks share one inversion
-/// exponentiation.
+/// Lane chunks per decode call (128 points).
 pub(crate) const TASK_CHUNKS: usize = 4;
 
-/// The vector decode of one chunk: per point, a `y` of either sign where the lanes found a root
-/// of `y² = n/d` and `1 − a·x²` to be a nonzero residue, `None` otherwise.
-pub(crate) type ChunkDecode = [Option<Fq>; CHUNK];
-
-/// The vector lanes' decode of one to [`TASK_CHUNKS`] chunks.
-pub(crate) type LaneDecoder = fn(&[[Fq; CHUNK]]) -> Vec<ChunkDecode>;
-
-/// The signature of the vector multi-scalar multiplication (`ifma_msm`), which is
-/// [`msm_windowed`](crate::windowed::msm_windowed)'s.
+/// Decoded chunk: affine point `(x, y)` (positive `y`) where lanes accepted, `None` otherwise.
+pub(crate) type ChunkDecode = [Option<EdwardsAffine>; CHUNK];
+/// Vector batch decoder taking canonical little-endian `x` words.
+pub(crate) type LaneDecoder = fn(&[[[u64; 4]; CHUNK]]) -> Vec<ChunkDecode>;
+/// Vector multi-scalar multiplication over affine bases.
 pub(crate) type LaneMsm = fn(&[EdwardsAffine], &[Fr]) -> EdwardsProjective;

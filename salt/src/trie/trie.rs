@@ -1,23 +1,4 @@
 //! State root computation and incremental trie updates.
-//!
-//! This module provides [`StateRoot`], the core engine for computing and maintaining
-//! cryptographic commitments in SALT's authenticated trie. It implements an efficient
-//! incremental update mechanism that minimizes redundant computation when processing
-//! multiple state updates.
-//!
-//! # Incremental Updates
-//!
-//! - **Update phase**: Accumulates changes at the bucket level without propagating upward
-//! - **Finalize phase**: Propagates all changes through the trie hierarchy to compute root
-//!
-//! This design allows batching multiple updates before expensive trie recomputation.
-//!
-//! # Key Operations
-//!
-//! - [`StateRoot::update`]: Accumulate state changes (can call multiple times)
-//! - [`StateRoot::finalize`]: Complete computation and return root hash
-//! - [`StateRoot::update_fin`]: Single-shot update and finalize
-//! - [`StateRoot::rebuild`]: Reconstruct entire trie from storage
 
 use crate::{
     constant::{
@@ -30,64 +11,48 @@ use crate::{
     traits::*,
     trie::node_utils::*,
     types::*,
+    Lazy,
 };
 use banderwagon::{platform, salt_committer::Committer, Element, Fr, PrimeField};
-use ipa_multipoint::crs::CRS;
-use salt_macros::prelude::*;
-use salt_macros::{chunks, into_iter, iter, num_threads, sort_unstable_by, sort_unstable_by_key};
-
-use crate::Lazy;
+use core::ops::Range;
 use hashbrown::{HashMap, HashSet};
-use std::{collections::BTreeMap, vec::Vec};
-use std::{sync::Arc, vec};
+use ipa_multipoint::crs::CRS;
+use rustc_hash::FxBuildHasher;
+use salt_macros::{
+    chunks, chunks_mut, into_iter, iter, num_threads, prelude::*, sort_unstable_by_key,
+};
+use std::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
 
-use core::{cmp::Ordering, ops::Range};
-
-/// Shared default CRS. Constructing `CRS::default()` decompresses 257 points,
-/// each costing a modular square root plus a subgroup check (several
-/// milliseconds total), so it is done once per process and reused by the
-/// shared committer and by every proof creation and verification.
+type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+type FxHashSet<K> = HashSet<K, FxBuildHasher>;
 pub(crate) static DEFAULT_CRS: Lazy<CRS> = Lazy::new(CRS::default);
-
-/// Global shared instance of the Committer to avoid repeated expensive initialization
 static SHARED_COMMITTER: Lazy<Arc<Committer>> = Lazy::new(|| Arc::new(build_shared_committer()));
+static EMPTY_SLOT_FR: Lazy<Fr> = Lazy::new(|| Fr::from_le_bytes_mod_order(&EMPTY_SLOT_HASH));
+static DEFAULT_META_FR: Lazy<Fr> = Lazy::new(|| kv_hash_some(&BucketMeta::default().into()));
 
-/// The process-wide committer: fixed-base tables over the shared CRS.
 pub(crate) fn shared_committer() -> &'static Committer {
     SHARED_COMMITTER.as_ref()
 }
 
-/// Builds the shared committer's precomputation tables.
-///
-/// With `parallel` enabled, the construction is fully isolated from the
-/// global rayon pool (issue #146):
-///
-/// - the parallel table build runs in a dedicated short-lived pool, so its
-///   completion never depends on the global pool making progress;
-/// - the wait happens via `thread::join` on a fresh OS thread, never via a
-///   rayon blocking primitive: the caller may itself be a global-pool worker,
-///   and rayon makes blocked workers steal other jobs — stealing a job that
-///   touches `SHARED_COMMITTER` would re-enter this initialization on the
-///   same stack and deadlock.
+/// Builds the shared committer outside the global rayon pool (issue #146) to prevent deadlock.
 fn build_shared_committer() -> Committer {
     let build = || DEFAULT_CRS.committer(platform::precomp_window_size());
     #[cfg(feature = "parallel")]
     {
-        // Never run `build` inline here: under `parallel` it would par_iter
-        // on the global pool and reopen both deadlock channels. And never
-        // panic: that would poison the `LazyLock`, turning every later deref
-        // into a cause-less panic — report and abort instead.
+        let abort = |msg: core::fmt::Arguments<'_>| -> ! {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "fatal: salt committer init: {msg}");
+            std::process::abort()
+        };
         let pool = rayon::ThreadPoolBuilder::new()
             .build()
-            .unwrap_or_else(|e| abort_init(format_args!("thread pool build failed: {e}")));
-        let handle = std::thread::Builder::new()
+            .unwrap_or_else(|e| abort(format_args!("pool: {e}")));
+        std::thread::Builder::new()
             .name("salt-committer-init".into())
             .spawn(move || pool.install(build))
-            .unwrap_or_else(|e| abort_init(format_args!("thread spawn failed: {e}")));
-        // Panics out of Committer::new are bugs — propagate them normally.
-        handle
+            .unwrap_or_else(|e| abort(format_args!("spawn: {e}")))
             .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            .unwrap_or_else(|p| std::panic::resume_unwind(p))
     }
     #[cfg(not(feature = "parallel"))]
     {
@@ -95,121 +60,28 @@ fn build_shared_committer() -> Committer {
     }
 }
 
-/// Reports a fatal committer-init failure and aborts, without ever panicking:
-/// `eprintln!` panics on an unwritable stderr (EPIPE), which would poison the
-/// lazy — the failure mode aborting here exists to avoid.
-#[cfg(feature = "parallel")]
-fn abort_init(cause: core::fmt::Arguments<'_>) -> ! {
-    use std::io::Write as _;
-    let _ = writeln!(std::io::stderr(), "fatal: salt committer init: {cause}");
-    std::process::abort()
-}
-
-/// Records updates to the internal commitment values of a SALT trie.
-/// Stores the old and new commitment values of the trie nodes,
-/// formatted as (`node_id`, (`old_commitment`, `new_commitment`)).
+/// Records updates to trie node commitments as `(node_id, (old, new))`.
 pub type TrieUpdates = Vec<(NodeId, (CommitmentBytes, CommitmentBytes))>;
-
-/// List of commitment deltas to be applied to specific nodes.
-type DeltaList = Vec<(NodeId, Element)>;
-
-/// Reference to a state update entry: (key, (old_value, new_value))
+type LevelOutput = (TrieUpdates, Vec<(NodeId, Fr)>);
 type StateUpdateRef<'a> = (&'a SaltKey, &'a (Option<SaltValue>, Option<SaltValue>));
 
-/// Describes a shrink operation for a single trie level during bucket contraction.
-///
-/// When bucket capacity shrinks, this specifies which nodes at a particular level
-/// need their commitments reset to defaults, and how to process them efficiently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LevelContractionOp {
-    /// The trie level being updated (0=root, 4=leaf)
     level: usize,
-
-    /// Half-open range [start, end) of node indices requiring updates
     update_range: (u64, u64),
-
-    /// Boundary separating nodes with complete children (below) from nodes with
-    /// incomplete children (at/above). Nodes below are processed immediately
-    /// during bottom-up traversal; nodes at/above are deferred to the end.
     immediate_boundary: u64,
 }
 
 /// Manages computation and incremental updates of SALT trie commitments.
-///
-/// `StateRoot` provides an efficient two-phase commit mechanism for updating the
-/// cryptographic commitments in a SALT trie. It implements an incremental update
-/// algorithm that:
-///
-/// 1. **Update Phase**: Accumulates state changes without immediately propagating
-///    them to upper trie levels. Multiple `update()` calls can be batched together.
-/// 2. **Finalize Phase**: Propagates all accumulated changes through the trie
-///    hierarchy and computes the final state root.
-///
-/// The work split between phases is configurable via `with_deferred_levels()`.
-/// By default (`deferred_levels=1`), `update()` handles the bottom three main trie
-/// levels (L3→L2→L1), and `finalize()` handles only the root level (L0).
-///
-/// This design avoids redundant recomputation of upper-level node commitments when
-/// processing multiple state updates in sequence. The struct maintains internal
-/// caches to track both incremental changes and current commitment values during
-/// the update process.
-///
-/// # Example Flow
-/// - Call `update()` multiple times to accumulate state changes
-/// - Call `finalize()` once to compute the final state root
-/// - Alternatively, use `update_fin()` for single-shot update and finalization
 #[derive(Debug)]
 pub struct StateRoot<'a, Store> {
-    /// Storage backend providing access to both trie nodes and state data.
-    ///
-    /// Must implement both `TrieReader` for accessing node commitments and
-    /// `StateReader` for accessing bucket entries and metadata.
     store: &'a Store,
-
-    /// Accumulates commitment changes during the update phase.
-    ///
-    /// This field tracks (old_commitment, new_commitment) pairs for each modified
-    /// node. It's essential for the incremental update algorithm because:
-    /// - `update()` only computes changes below the top `deferred_levels` levels
-    /// - Upper trie levels remain unchanged until `finalize()` is called
-    /// - This avoids redundant recomputation when processing multiple updates
-    ///
-    /// The map is cleared after `finalize()` or `update_fin()` completes.
-    updates: HashMap<NodeId, (CommitmentBytes, CommitmentBytes)>,
-
-    /// Maintains the latest commitment values for modified nodes.
-    ///
-    /// Unlike `updates` which tracks old->new transitions, this cache holds only
-    /// the current commitment values. It persists across multiple `update()` calls
-    /// within the same update session to ensure consistency when nodes are modified
-    /// multiple times.
-    cache: HashMap<NodeId, CommitmentBytes>,
-
-    /// Maintains current bucket capacities during incremental update sequences.
-    ///
-    /// This map is critical for correctness during multi-step incremental updates.
-    /// Since `store.get_subtree_levels()` returns stale information before storage
-    /// is committed, this cache tracks the working state of bucket capacities
-    /// to ensure consistent capacity lookups throughout the update process.
-    bucket_capacity_cache: HashMap<BucketId, u64>,
-
-    /// Shared IPA committer for computing vector commitments.
-    ///
-    /// Uses a globally shared instance with precomputed tables (the host's window, [`platform::precomp_window_size`])
-    /// to accelerate cryptographic operations across all `StateRoot` instances.
+    updates: FxHashMap<NodeId, (CommitmentBytes, CommitmentBytes)>,
+    cache: FxHashMap<NodeId, CommitmentBytes>,
+    pending_cache: Vec<(NodeId, CommitmentBytes)>,
+    bucket_capacity_cache: FxHashMap<BucketId, u64>,
     committer: Arc<Committer>,
-
-    /// Minimum number of tasks per batch for parallel processing.
-    ///
-    /// Controls when to use parallel computation via rayon. Operations with fewer
-    /// tasks than this threshold execute sequentially. Default: 64.
     min_par_batch_size: usize,
-
-    /// Number of main trie levels to defer to the finalize phase.
-    ///
-    /// Controls work split: update() propagates (MAIN_TRIE_LEVELS - deferred_levels - 1) times,
-    /// finalize() propagates from level (MAIN_TRIE_LEVELS - deferred_levels) to root.
-    /// Default: 1 (defer L0 to finalize, update L3→L2→L1 in update)
     deferred_levels: usize,
 }
 
@@ -217,966 +89,740 @@ impl<'a, Store> StateRoot<'a, Store>
 where
     Store: TrieReader + StateReader<Error = <Store as TrieReader>::Error>,
 {
-    /// Create a [`StateRoot`] object with the given storage backend.
     pub fn new(store: &'a Store) -> Self {
         Self {
             store,
-            updates: HashMap::new(),
-            cache: HashMap::new(),
-            bucket_capacity_cache: HashMap::new(),
+            updates: FxHashMap::default(),
+            cache: FxHashMap::default(),
+            pending_cache: Vec::new(),
+            bucket_capacity_cache: FxHashMap::default(),
             committer: Arc::clone(&SHARED_COMMITTER),
             min_par_batch_size: 64,
             deferred_levels: 1,
         }
     }
 
-    /// Configure the minimum task batch size for parallel processing.
     pub fn with_min_par_batch_size(mut self, min_task_size: usize) -> Self {
         self.min_par_batch_size = min_task_size.max(1);
         self
     }
 
-    /// Configure the number of main trie levels to defer to finalize phase.
-    ///
-    /// Controls work split between `update()` and `finalize()`:
-    /// - Higher values: More work in finalize, faster updates
-    /// - Lower values: More work in update, faster finalize
-    ///
-    /// Default is 1. Valid range: [1, MAIN_TRIE_LEVELS-1].
-    ///
-    /// # Panics
-    /// Panics if `levels` is not in valid range [1, MAIN_TRIE_LEVELS-1].
     pub fn with_deferred_levels(mut self, levels: usize) -> Self {
         assert!(
             levels > 0 && levels < MAIN_TRIE_LEVELS,
-            "deferred_levels must be in [1, {}), got {}",
-            MAIN_TRIE_LEVELS,
-            levels
+            "deferred_levels must be in [1, {MAIN_TRIE_LEVELS}), got {levels}"
         );
         self.deferred_levels = levels;
         self
     }
 
-    /// Updates the trie incrementally without computing the final state root.
-    ///
-    /// This method implements the "update phase" of the two-phase commit algorithm.
-    /// It processes state changes and propagates through a configurable number of
-    /// main trie levels (controlled by `deferred_levels`), deliberately deferring
-    /// upper levels. This lazy approach allows multiple `update()` calls to be
-    /// batched together efficiently.
-    ///
-    /// Changes are accumulated internally until `finalize()` is called to complete
-    /// the computation. This avoids redundant updates of upper-level node commitments
-    /// when processing sequential state updates.
-    ///
-    /// By default (`deferred_levels=1`), updates main trie levels L3, L2, and L1.
+    fn flush_pending_cache(&mut self) {
+        if !self.pending_cache.is_empty() {
+            self.cache.reserve(self.pending_cache.len());
+            self.cache.extend(self.pending_cache.drain(..));
+        }
+    }
+
     pub fn update(
         &mut self,
         state_updates: &StateUpdates,
     ) -> Result<(), <Store as TrieReader>::Error> {
-        let subtree_updates = self.update_bucket_subtrees(state_updates)?;
-        let mut level_updates = Self::drop_updates_below_level(&subtree_updates, MAIN_TRIE_LEVELS);
-        self.apply_updates_to_caches(subtree_updates);
-
-        // Propagate (MAIN_TRIE_LEVELS - deferred_levels - 1) times
-        for _ in 0..MAIN_TRIE_LEVELS.saturating_sub(self.deferred_levels + 1) {
-            level_updates = self.update_internal_nodes(level_updates)?;
-            self.apply_updates_to_caches(level_updates.iter().copied());
+        self.flush_pending_cache();
+        let steps = MAIN_TRIE_LEVELS.saturating_sub(self.deferred_levels + 1);
+        let (sub_u, mut deltas) =
+            self.update_bucket_subtrees_with_deltas(state_updates, steps > 0)?;
+        self.apply_updates_to_caches(sub_u);
+        for s in 0..steps {
+            let (lu, next) = self.update_internal_from_deltas(deltas, s + 1 < steps)?;
+            self.apply_updates_to_caches(lu);
+            deltas = next;
         }
-
         Ok(())
     }
 
-    /// Completes the two-phase commit and returns the final state root.
-    ///
-    /// This method implements the "finalize phase" by propagating all accumulated
-    /// changes from the `updates` cache through the remaining main trie levels
-    /// (as configured by `deferred_levels`) to compute the final state root commitment.
-    ///
-    /// By default (`deferred_levels=1`), propagates L1→L0.
     pub fn finalize(&mut self) -> Result<(ScalarBytes, TrieUpdates), <Store as TrieReader>::Error> {
-        let mut trie_updates = core::mem::take(&mut self.updates).into_iter().collect();
-        let root_hash = self.update_main_trie(&mut trie_updates, self.deferred_levels + 1)?;
-
-        let deferred_updates = Self::drop_updates_below_level(&trie_updates, self.deferred_levels);
-        for (node_id, (_, new)) in deferred_updates {
-            self.cache.insert(node_id, new);
-        }
-
-        Ok((root_hash, trie_updates))
+        self.flush_pending_cache();
+        let mut updates: TrieUpdates = core::mem::take(&mut self.updates).into_iter().collect();
+        let start = self.deferred_levels + 1;
+        let deltas = self.updates_to_deltas(&Self::drop_updates_below_level(&updates, start));
+        let root_hash = self.propagate_main_trie(&mut updates, deltas, start)?;
+        self.pending_cache.extend(
+            Self::drop_updates_below_level(&updates, self.deferred_levels)
+                .into_iter()
+                .map(|(id, (_, n))| (id, n)),
+        );
+        Ok((root_hash, updates))
     }
 
-    /// Convenience method that combines `update()` and `finalize()` in one call.
-    ///
-    /// This method is equivalent to calling `update(state_updates)` followed by
-    /// `finalize()`. Use this for single-shot updates when you don't need to
-    /// batch multiple state changes together.
     pub fn update_fin(
         &mut self,
         state_updates: &StateUpdates,
     ) -> Result<(ScalarBytes, TrieUpdates), <Store as TrieReader>::Error> {
-        self.update(state_updates)?;
-        self.finalize()
-    }
-
-    /// Propagates commitment updates through upper trie levels to compute the root.
-    ///
-    /// Processes main trie nodes level-by-level in bottom-up order, starting from
-    /// level `start_level-1` and working toward the root (level 0).
-    ///
-    /// # Arguments
-    /// * `acc_updates` - Commitment changes from the update phase (including all nodes
-    ///   at or below `start_level`). Extended in-place with parent updates at each level
-    ///   during propagation.
-    /// * `start_level` - Propagation begins from level `level-1` upward to level 0.
-    ///
-    /// # Returns
-    /// * `ScalarBytes` - The new root commitment hash
-    fn update_main_trie(
-        &self,
-        acc_updates: &mut TrieUpdates,
-        start_level: usize,
-    ) -> Result<ScalarBytes, <Store as TrieReader>::Error> {
-        let mut level_updates = Self::drop_updates_below_level(acc_updates, start_level);
-
-        for _ in (0..start_level - 1).rev() {
-            level_updates = self.update_internal_nodes(level_updates)?;
-            acc_updates.extend(level_updates.iter());
+        if !self.updates.is_empty() {
+            self.update(state_updates)?;
+            return self.finalize();
         }
-
-        // Extract the root commitment from the last update, or fetch from storage
-        // if root wasn't modified
-        let root_commitment = if let Some((0, (_, c))) = acc_updates.last() {
-            *c
+        self.flush_pending_cache();
+        let (l3, deltas) = self.update_bucket_subtrees_with_deltas(state_updates, true)?;
+        let (root_hash, mut levels) = self.propagate_levels(deltas, MAIN_TRIE_LEVELS)?;
+        levels.insert(0, l3);
+        let all = parallel_concat(levels, 0);
+        if all.len() >= 4096 {
+            let (cs, base) = (self.par_batch_size(all.len()), self.pending_cache.len());
+            self.pending_cache.reserve(all.len());
+            let spare = &mut self.pending_cache.spare_capacity_mut()[..all.len()];
+            chunks!(all, cs)
+                .zip(chunks_mut!(spare, cs))
+                .for_each(|(src, dst)| {
+                    for (s, d) in src.iter().zip(dst.iter_mut()) {
+                        d.write((s.0, s.1 .1));
+                    }
+                });
+            // SAFETY: every slot in `spare[..all.len()]` was initialized by the loop above.
+            unsafe { self.pending_cache.set_len(base + all.len()) };
         } else {
-            self.store.commitment(0)?
-        };
-
-        Ok(hash_commitment(root_commitment))
+            self.pending_cache.reserve(all.len());
+            self.pending_cache
+                .extend(all.iter().map(|&(id, (_, c))| (id, c)));
+        }
+        Ok((root_hash, all))
     }
 
-    /// Applies trie updates to both the cache and updates map.
-    ///
-    /// This helper method ensures consistent state by:
-    /// - Updating `self.cache` with the new commitment
-    /// - Merging into `self.updates`, preserving the original old value if it exists
-    fn apply_updates_to_caches(
-        &mut self,
-        updates: impl IntoIterator<Item = (NodeId, (CommitmentBytes, CommitmentBytes))>,
-    ) {
-        for (node_id, (old, new)) in updates {
-            self.cache.insert(node_id, new);
+    fn propagate_levels(
+        &self,
+        mut deltas: Vec<(NodeId, Fr)>,
+        start: usize,
+    ) -> Result<(ScalarBytes, Vec<TrieUpdates>), <Store as TrieReader>::Error> {
+        let mut levels = Vec::with_capacity(start);
+        for level in (0..start - 1).rev() {
+            let (lu, next) = self.update_internal_from_deltas(deltas, level > 0)?;
+            levels.push(lu);
+            deltas = next;
+        }
+        let root_c = match levels.last().and_then(|v| v.last()) {
+            Some(&(0, (_, c))) => c,
+            _ => self.commitment(0)?,
+        };
+        Ok((hash_commitment(root_c), levels))
+    }
+
+    fn propagate_main_trie(
+        &self,
+        acc: &mut TrieUpdates,
+        deltas: Vec<(NodeId, Fr)>,
+        start: usize,
+    ) -> Result<ScalarBytes, <Store as TrieReader>::Error> {
+        let (root_hash, levels) = self.propagate_levels(deltas, start)?;
+        acc.reserve(levels.iter().map(Vec::len).sum());
+        levels.into_iter().for_each(|lu| acc.extend(lu));
+        Ok(root_hash)
+    }
+
+    fn apply_updates_to_caches(&mut self, updates: TrieUpdates) {
+        if !updates.is_empty() {
+            self.cache.reserve(updates.len());
+            self.updates.reserve(updates.len());
+        }
+        for (id, (old, new)) in updates {
+            self.cache.insert(id, new);
             self.updates
-                .entry(node_id)
-                .and_modify(|change| change.1 = new)
+                .entry(id)
+                .and_modify(|c| c.1 = new)
                 .or_insert((old, new));
         }
     }
 
-    /// Drops updates at levels greater than or equal to the specified threshold.
     fn drop_updates_below_level(
-        updates: &TrieUpdates,
+        updates: &[(NodeId, (CommitmentBytes, CommitmentBytes))],
         level: usize,
-    ) -> Vec<(NodeId, (CommitmentBytes, CommitmentBytes))> {
-        updates
-            .iter()
-            .filter(|(node_id, _)| *node_id < STARTING_NODE_ID[level])
-            .copied()
-            .collect()
+    ) -> TrieUpdates {
+        let t = STARTING_NODE_ID[level];
+        updates.iter().filter(|(id, _)| *id < t).copied().collect()
     }
 
-    /// Updates bucket subtree commitments in response to state changes.
-    ///
-    /// # Use Cases
-    ///
-    /// * **Data updates**: Key-value changes within expanded buckets
-    /// * **Expansion**: Bucket capacity increases, creating new subtree levels
-    /// * **Contraction**: Bucket capacity decreases, removing subtree levels
-    /// * **Mixed updates**: Simultaneous data and capacity changes
-    ///
-    /// # Arguments
-    /// * `state_updates` - State changes including:
-    ///   - Key-value pair updates (insertions, modifications, deletions)
-    ///   - Bucket metadata updates (capacity changes)
-    ///   - Or both types together
-    ///
-    /// # Returns
-    /// * `Ok(TrieUpdates)` - Commitment updates for all affected trie nodes
-    /// * `Err` - On store failures or invalid metadata
-    fn update_bucket_subtrees(
+    fn update_bucket_subtrees_with_deltas(
         &mut self,
         state_updates: &StateUpdates,
-    ) -> Result<TrieUpdates, <Store as TrieReader>::Error> {
-        let mut uncomputed_updates = vec![];
-        let mut extra_updates = vec![vec![]; MAX_SUBTREE_LEVELS];
-        let mut expansion_kvs: Vec<_> = Vec::with_capacity(state_updates.data.len());
-        let mut non_expansion_kvs: Vec<_> = Vec::with_capacity(state_updates.data.len());
-
-        // Step 1.1: Extract metadata changes from state updates
-        let mut subtree_change_info: BTreeMap<BucketId, SubtrieChangeInfo> = state_updates
+        need_l3: bool,
+    ) -> Result<LevelOutput, <Store as TrieReader>::Error> {
+        if state_updates.data.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let min_b = MIN_BUCKET_SIZE as u64;
+        let cap_of = |v: &Option<SaltValue>| {
+            BucketMeta::try_from(v.as_ref().expect("meta exists"))
+                .expect("meta valid")
+                .capacity
+        };
+        let mut sc_map: BTreeMap<BucketId, SubtrieChangeInfo> = state_updates
             .data
             .range(METADATA_KEYS_RANGE)
-            .map(|(key, meta_change)| {
-                let bucket_id = bucket_id_from_metadata_key(*key);
-                let old_meta: BucketMeta = meta_change
-                    .0
-                    .clone()
-                    .expect("old meta exist in updates")
-                    .try_into()
-                    .expect("old meta should be valid");
-                let new_meta: BucketMeta = meta_change
-                    .1
-                    .clone()
-                    .expect("new meta exist in updates")
-                    .try_into()
-                    .expect("new meta should be valid");
-                (
-                    bucket_id,
-                    SubtrieChangeInfo::new(bucket_id, old_meta.capacity, new_meta.capacity),
-                )
+            .map(|(k, (o, n))| {
+                let bid = bucket_id_from_metadata_key(*k);
+                let sc = SubtrieChangeInfo::new(bid, cap_of(o), cap_of(n));
+                self.bucket_capacity_cache.insert(bid, sc.new_cap);
+                (bid, sc)
             })
             .collect();
 
-        // Step 1.2: update capacities for next `update_bucket_subtrees` call
-        for (ub_id, change) in &subtree_change_info {
-            self.bucket_capacity_cache
-                .insert(*ub_id, change.new_capacity);
+        let (mut entries, mut uncached, mut has_exp, mut last_bid) = (
+            Vec::with_capacity(state_updates.data.len()),
+            Vec::new(),
+            false,
+            u32::MAX,
+        );
+        for (k, v) in &state_updates.data {
+            entries.push((k, v));
+            let bid = k.bucket_id();
+            if bid != last_bid && bid >= NUM_META_BUCKETS as BucketId {
+                last_bid = bid;
+                if !sc_map.contains_key(&bid) {
+                    if let Some(&cap) = self.bucket_capacity_cache.get(&bid) {
+                        has_exp |= cap > min_b;
+                    } else {
+                        uncached.push(bid);
+                    }
+                }
+            }
+        }
+        let ulevels: Vec<u8> = if uncached.len() >= 256 {
+            parallel_concat(
+                chunks!(uncached, self.par_batch_size(uncached.len()))
+                    .map(|c| {
+                        c.iter()
+                            .map(|&b| self.store.get_subtree_levels(b).map(|l| l as u8))
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                0,
+            )
+        } else {
+            uncached
+                .iter()
+                .map(|&b| self.store.get_subtree_levels(b).map(|l| l as u8))
+                .collect::<Result<_, _>>()?
+        };
+        if sc_map.is_empty() && !has_exp && ulevels.iter().all(|&l| l <= 1) {
+            return self.update_leaf_nodes(
+                &entries,
+                |k| k.bucket_id() as NodeId + STARTING_NODE_ID[MAIN_TRIE_LEVELS - 1],
+                need_l3,
+            );
         }
 
-        // Step 1.3: Identify buckets that need subtree processing
-        let mut need_handle_buckets = HashSet::new();
-        let mut last_bucket_id = u32::MAX;
-        let mut is_expanded_bucket = false;
-        let mut cur_bucket_cap = MIN_BUCKET_SIZE as u64;
-
-        for (key, value) in state_updates.data.iter() {
-            let bucket_id = key.bucket_id();
-            if last_bucket_id != bucket_id && bucket_id >= NUM_META_BUCKETS as BucketId {
-                last_bucket_id = bucket_id;
-                // Check if bucket has capacity changes or needs subtree handling
-                if let Some(subtree_change) = subtree_change_info.get(&bucket_id) {
-                    let bucket_root = self.commitment(subtree_change.root_id)?;
-                    // The `old_top_id` commiment of curent subtree is `bucket_root`
-                    self.cache.insert(subtree_change.old_top_id, bucket_root);
-                    is_expanded_bucket = true;
-                    cur_bucket_cap = subtree_change.new_capacity;
-                    // Handle capacity changes
-                    match subtree_change
-                        .new_capacity
-                        .cmp(&subtree_change.old_capacity)
-                    {
-                        Ordering::Greater => {
-                            // When bucket expands, cache default commitments for new leaf segments
-                            // and their ancestors. The underlying store doesn't have these yet.
-                            let old_segments =
-                                subtree_change.old_capacity.div_ceil(MIN_BUCKET_SIZE as u64);
-                            let new_segments =
-                                subtree_change.new_capacity.div_ceil(MIN_BUCKET_SIZE as u64);
-
-                            // Track visited nodes to avoid redundant work when segments share ancestors
-                            let mut visited = HashSet::new();
-
-                            for segment_id in old_segments..new_segments {
-                                let mut node = ((bucket_id as NodeId) << BUCKET_SLOT_BITS)
-                                    + STARTING_NODE_ID[MAX_SUBTREE_LEVELS - 1]
-                                    + segment_id;
-
-                                // Walk up from leaf, stopping at existing commitments or new_top_id
-                                while !visited.contains(&node) && self.commitment(node).is_err() {
-                                    visited.insert(node);
-                                    self.cache.insert(node, default_commitment(node));
-                                    if node == subtree_change.new_top_id {
-                                        break;
-                                    }
-                                    node = get_parent_node(&node);
+        let (mut uncomputed, mut extra): (TrieUpdates, [TrieUpdates; MAX_SUBTREE_LEVELS]) =
+            Default::default();
+        let (mut exp_kvs, mut non_exp_kvs) = (
+            Vec::with_capacity(entries.len()),
+            Vec::with_capacity(entries.len()),
+        );
+        let (mut need_handle, mut last_bid, mut is_exp, mut cur_cap, mut cur_u) =
+            (FxHashSet::default(), u32::MAX, false, min_b, 0usize);
+        for (k, v) in entries {
+            let bid = k.bucket_id();
+            if last_bid != bid && bid >= NUM_META_BUCKETS as BucketId {
+                last_bid = bid;
+                if let Some(&sc) = sc_map.get(&bid) {
+                    self.cache.insert(sc.old_id, self.commitment(sc.root_id)?);
+                    (is_exp, cur_cap) = (true, sc.new_cap);
+                    if sc.new_cap > sc.old_cap {
+                        let mut visited = FxHashSet::default();
+                        for seg in sc.old_cap.div_ceil(min_b)..sc.new_cap.div_ceil(min_b) {
+                            let mut node = ((bid as NodeId) << BUCKET_SLOT_BITS)
+                                + STARTING_NODE_ID[MAX_SUBTREE_LEVELS - 1]
+                                + seg;
+                            while visited.insert(node) && self.commitment(node).is_err() {
+                                self.cache.insert(node, default_commitment(node));
+                                if node == sc.new_id {
+                                    break;
                                 }
-                            }
-
-                            // Will be handled in subtree processing
-                            let level = MAX_SUBTREE_LEVELS - subtree_change.old_top_level;
-                            let level_capacity = (MIN_BUCKET_SIZE as u64).pow(level as u32);
-                            if key.slot_id() < level_capacity {
-                                need_handle_buckets.insert(bucket_id);
+                                node = get_parent_node(&node);
                             }
                         }
-                        Ordering::Less => {
-                            // Will be handled in subtree processing
-                            let level = MAX_SUBTREE_LEVELS - subtree_change.new_top_level;
-                            let level_capacity = (MIN_BUCKET_SIZE as u64).pow(level as u32);
-                            if key.slot_id() < level_capacity {
-                                need_handle_buckets.insert(bucket_id);
-                            }
+                    }
+                    let min_lvl = sc.old_lvl.max(sc.new_lvl);
+                    if sc.new_cap == sc.old_cap {
+                        is_exp = sc.new_cap > min_b;
+                        if is_exp {
+                            need_handle.insert(bid);
                         }
-                        Ordering::Equal => {
-                            is_expanded_bucket =
-                                subtree_change.new_capacity > MIN_BUCKET_SIZE as u64;
-                            if is_expanded_bucket {
-                                need_handle_buckets.insert(bucket_id);
-                            }
-                        }
+                    } else if k.slot_id() < min_b.pow((MAX_SUBTREE_LEVELS - min_lvl) as u32) {
+                        need_handle.insert(bid);
                     }
                 } else {
-                    cur_bucket_cap =
-                        if let Some(capacity) = self.bucket_capacity_cache.get(&bucket_id) {
-                            *capacity
-                        } else {
-                            let level = self.store.get_subtree_levels(bucket_id)?;
-                            (TRIE_WIDTH as NodeId).pow(level as u32)
-                        };
-
-                    is_expanded_bucket = cur_bucket_cap > MIN_BUCKET_SIZE as u64;
-                    if is_expanded_bucket {
-                        // KV changes in expanded bucket (capacity unchanged)
-                        need_handle_buckets.insert(bucket_id);
-                        let subtree_change =
-                            SubtrieChangeInfo::new(bucket_id, cur_bucket_cap, cur_bucket_cap);
-                        let bucket_root = self.commitment(subtree_change.root_id)?;
-                        self.cache.insert(subtree_change.old_top_id, bucket_root);
-                        subtree_change_info.insert(bucket_id, subtree_change);
+                    cur_cap = self
+                        .bucket_capacity_cache
+                        .get(&bid)
+                        .copied()
+                        .unwrap_or_else(|| {
+                            cur_u += 1;
+                            (TRIE_WIDTH as NodeId).pow(ulevels[cur_u - 1] as u32)
+                        });
+                    is_exp = cur_cap > min_b;
+                    if is_exp {
+                        need_handle.insert(bid);
+                        let sc = SubtrieChangeInfo::new(bid, cur_cap, cur_cap);
+                        self.cache.insert(sc.old_id, self.commitment(sc.root_id)?);
+                        sc_map.insert(bid, sc);
                     }
                 }
             }
-
-            if !is_expanded_bucket {
-                non_expansion_kvs.push((key, value));
-            } else if key.slot_id() < cur_bucket_cap {
-                expansion_kvs.push((key, value));
+            if !is_exp {
+                non_exp_kvs.push((k, v));
+            } else if k.slot_id() < cur_cap {
+                exp_kvs.push((k, v));
             }
         }
 
-        // Initialize trigger levels for later processing
-        let mut trigger_levels = (0..MAX_SUBTREE_LEVELS)
-            .map(|_| HashMap::new())
-            .collect::<Vec<_>>();
+        let mut triggers: [FxHashMap<BucketId, SubtrieChangeInfo>; MAX_SUBTREE_LEVELS] =
+            Default::default();
+        let (mut trie_u, mut l3_d) = self.update_leaf_nodes(
+            &non_exp_kvs,
+            |k| k.bucket_id() as NodeId + STARTING_NODE_ID[MAIN_TRIE_LEVELS - 1],
+            need_l3,
+        )?;
+        let non_exp_len = trie_u.len();
 
-        // Step 2: Update leaf node commitments for non-expansion buckets
-        let mut trie_updates = self.update_leaf_nodes(&mut non_expansion_kvs, |salt_key| {
-            salt_key.bucket_id() as NodeId + STARTING_NODE_ID[MAIN_TRIE_LEVELS - 1]
-        })?;
-
-        // Helper closure for expansion without KV changes
-        let add_expansion_update =
-            |extra_updates: &mut Vec<Vec<_>>, subtree_change: &SubtrieChangeInfo| {
-                let default_c = default_commitment(subtree_change.old_top_id);
-                let bucket_root = self.commitment(subtree_change.root_id)?;
-                extra_updates[subtree_change.old_top_level]
-                    .push((subtree_change.old_top_id, (default_c, bucket_root)));
-                Ok(())
-            };
-
-        // Helper closure for contraction without KV changes
-        let add_contraction_update =
-            |uncomputed_updates: &mut Vec<_>, subtree_change: &SubtrieChangeInfo| {
-                uncomputed_updates.push((
-                    subtree_change.root_id,
-                    (
-                        self.commitment(subtree_change.root_id)?,
-                        self.commitment(subtree_change.new_top_id)?,
-                    ),
+        for (&bid, &sc) in &sc_map {
+            if sc.new_cap < sc.old_cap {
+                let base = (bid as NodeId) << BUCKET_SLOT_BITS;
+                for op in compute_contraction_ops(sc.old_cap, sc.new_cap) {
+                    let end = op.immediate_boundary + base + STARTING_NODE_ID[op.level];
+                    let us: Vec<_> = into_iter!((op.update_range.0..op.update_range.1))
+                        .filter_map(|i| {
+                            let nid = base + i + STARTING_NODE_ID[op.level];
+                            let (o, n) = (
+                                self.commitment(nid).expect("node exists"),
+                                default_commitment(nid),
+                            );
+                            (n != o).then_some((nid, (o, n)))
+                        })
+                        .collect();
+                    let sp = us.partition_point(|n| n.0 < end);
+                    uncomputed.extend(&us[sp..]);
+                    extra[op.level].extend(&us[..sp]);
+                }
+            }
+            if !need_handle.contains(&bid) && sc.old_lvl > sc.new_lvl {
+                extra[sc.old_lvl].push((
+                    sc.old_id,
+                    (default_commitment(sc.old_id), self.commitment(sc.root_id)?),
                 ));
-                Ok(())
-            };
-
-        // Step 3: Optimize contracted buckets by resetting unused nodes to defaults
-        for (bucket_id, subtree_change) in &subtree_change_info {
-            if subtree_change.new_capacity >= subtree_change.old_capacity {
-                continue;
+                need_handle.insert(bid);
             }
-            let bucket_id = (*bucket_id as NodeId) << BUCKET_SLOT_BITS as NodeId;
-            // Iterate through each contraction level with its update range and extraction endpoint
-            for op in
-                compute_contraction_ops(subtree_change.old_capacity, subtree_change.new_capacity)
-            {
-                let (updates_start, updates_end) = op.update_range;
-                let extract_end = op.immediate_boundary + bucket_id + STARTING_NODE_ID[op.level];
-                let updates = into_iter!((updates_start..updates_end))
-                    .filter_map(|i| {
-                        let node_id = bucket_id + i + STARTING_NODE_ID[op.level];
-                        let old_c = self.commitment(node_id).expect("node should exist in trie");
-                        let new_c = default_commitment(node_id);
-                        (new_c != old_c).then_some((node_id, (old_c, new_c)))
-                    })
-                    .collect::<Vec<_>>();
-
-                let split_point = updates.partition_point(|node| node.0 < extract_end);
-                uncomputed_updates.extend(updates[split_point..].iter());
-
-                extra_updates[op.level].extend(updates[0..split_point].iter());
+            if need_handle.contains(&bid) {
+                triggers[sc.new_lvl].insert(bid, sc);
+                if sc.old_lvl > sc.new_lvl {
+                    triggers[sc.old_lvl].insert(bid, sc);
+                }
+            } else if sc.old_lvl < sc.new_lvl {
+                uncomputed.push((
+                    sc.root_id,
+                    (self.commitment(sc.root_id)?, self.commitment(sc.new_id)?),
+                ));
             }
         }
-        // Step 4: Set up triggers and handle capacity-only changes
-        for (bucket_id, subtree_change) in &subtree_change_info {
-            if need_handle_buckets.contains(bucket_id) {
-                trigger_levels[subtree_change.new_top_level]
-                    .insert(*bucket_id, subtree_change.clone());
-                if subtree_change.old_top_level > subtree_change.new_top_level {
-                    // Expansion: handle both old and new levels
-                    trigger_levels[subtree_change.old_top_level]
-                        .insert(*bucket_id, subtree_change.clone());
-                }
-            } else {
-                // Handle capacity-only changes (no KV updates)
-                match subtree_change
-                    .old_top_level
-                    .cmp(&subtree_change.new_top_level)
-                {
-                    Ordering::Greater => {
-                        // Expansion: update old subtree root
-                        add_expansion_update(&mut extra_updates, subtree_change)?;
-                        need_handle_buckets.insert(*bucket_id);
-                        // Also handle both top level
-                        trigger_levels[subtree_change.old_top_level]
-                            .insert(*bucket_id, subtree_change.clone());
-                        trigger_levels[subtree_change.new_top_level]
-                            .insert(*bucket_id, subtree_change.clone());
-                    }
-                    Ordering::Less => {
-                        // Contraction: new root equals bucket commitment
-                        add_contraction_update(&mut uncomputed_updates, subtree_change)?;
-                    }
-                    Ordering::Equal => {}
-                }
-            }
-        }
-        // Step 5: Extract subtree nodes for hierarchical processing
-        let mut subtree_commitmens = if need_handle_buckets.is_empty() {
+
+        let mut sub_c = if need_handle.is_empty() {
             vec![]
         } else {
-            self.update_leaf_nodes(&mut expansion_kvs, |salt_key| {
-                ((salt_key.bucket_id() as NodeId) << BUCKET_SLOT_BITS)
-                    + (salt_key.slot_id() >> 8) as NodeId
-                    + STARTING_NODE_ID[MAX_SUBTREE_LEVELS - 1]
-            })?
+            self.update_leaf_nodes(
+                &exp_kvs,
+                |k| {
+                    ((k.bucket_id() as NodeId) << BUCKET_SLOT_BITS)
+                        + (k.slot_id() >> 8)
+                        + STARTING_NODE_ID[MAX_SUBTREE_LEVELS - 1]
+                },
+                false,
+            )?
+            .0
         };
-        // Step 6: Process subtree levels bottom-up
         for level in (0..MAX_SUBTREE_LEVELS).rev() {
-            // Handle subtree triggers at this level (if any)
-            if !trigger_levels[level].is_empty() {
-                let (subtrie_updates, subtrie_roots): (Vec<_>, Vec<_>) =
-                    into_iter!(subtree_commitmens)
-                        .map(|(node_id, (old_commitment, new_commitment))| {
-                            let current_bucket_id =
-                                (node_id >> BUCKET_SLOT_BITS as NodeId) as BucketId;
-
-                            if let Some(subtree_change) =
-                                trigger_levels[level].get(&current_bucket_id)
-                            {
-                                if subtree_change.new_top_level == level {
-                                    // Handle the new top level, subtree update is done
-                                    assert_eq!(subtree_change.new_top_id, node_id);
-                                    let root_commitment = self
-                                        .commitment(subtree_change.root_id)
-                                        .expect("root node should exist in trie");
-                                    return (
-                                        vec![],
-                                        vec![(
-                                            subtree_change.root_id,
-                                            (root_commitment, new_commitment),
-                                        )],
-                                    );
-                                }
-
-                                // Expansion - new level going up, need to compute
-                                (
-                                    vec![(
-                                        node_id,
-                                        (
-                                            default_commitment(subtree_change.old_top_id),
-                                            new_commitment,
-                                        ),
-                                    )],
-                                    vec![],
-                                )
-                            } else {
-                                (vec![(node_id, (old_commitment, new_commitment))], vec![])
-                            }
-                        })
-                        .unzip();
-
-                // Add the new subtree root updates to the main trie updates
-                trie_updates.extend(subtrie_roots.into_iter().flatten());
-                subtree_commitmens = subtrie_updates.into_iter().flatten().collect();
+            if !triggers[level].is_empty() {
+                let mut next = Vec::with_capacity(sub_c.len());
+                for (nid, (o, n)) in sub_c {
+                    match triggers[level].get(&((nid >> BUCKET_SLOT_BITS) as BucketId)) {
+                        Some(sc) if sc.new_lvl == level => {
+                            assert_eq!(sc.new_id, nid);
+                            trie_u.push((
+                                sc.root_id,
+                                (self.commitment(sc.root_id).expect("root exists"), n),
+                            ));
+                        }
+                        Some(sc) => next.push((nid, (default_commitment(sc.old_id), n))),
+                        None => next.push((nid, (o, n))),
+                    }
+                }
+                sub_c = next;
             }
-
-            // Add level-specific updates
-            subtree_commitmens.extend(extra_updates[level].iter());
-            trie_updates.extend(subtree_commitmens.iter());
-
-            // Early exit optimization
-            let total_remaining_triggers: usize = trigger_levels
-                .iter()
-                .take(level)
-                .map(|triggers| triggers.len())
-                .sum();
-            if total_remaining_triggers == 0 || level == 0 {
+            sub_c.extend(&extra[level]);
+            trie_u.extend(&sub_c);
+            if level == 0 || triggers[..level].iter().all(|t| t.is_empty()) {
                 break;
             }
-
-            // Propagate updates to next level up
-            subtree_commitmens = self
-                .update_internal_nodes(subtree_commitmens)
-                .expect("update internal nodes for subtrie failed");
+            let d = self.updates_to_deltas(&sub_c);
+            sub_c = self
+                .update_internal_from_deltas(d, false)
+                .expect("subtrie internal")
+                .0;
         }
-
-        trie_updates.extend(uncomputed_updates.iter());
-        Ok(trie_updates)
-    }
-
-    /// Updates leaf node commitments in the trie based on state key-value changes.
-    ///
-    /// When key-value pairs in the underlying state change, this method efficiently
-    /// updates the commitments stored in the trie's leaf nodes using a delta approach.
-    ///
-    /// # Vector Commitment Model
-    /// Each leaf node stores: `C = Σ(G[i] * hash(kv[i]))` for `i` in `0..256`
-    /// When `kv[j]` changes: `new_C = old_C + G[j] * (hash(new_kv[j]) - hash(old_kv[j]))`
-    /// This delta approach avoids recomputing the entire 256-element sum.
-    ///
-    /// # Arguments
-    /// * `state_updates` - Key-value changes in the underlying state. These K-V pairs
-    ///   are not part of the trie itself but are committed to by the trie's leaf nodes.
-    /// * `to_node_id` - Maps `SaltKey` to its corresponding `NodeId`.
-    ///
-    /// # Returns
-    /// * `TrieUpdates` - Commitment updates for the affected leaf nodes
-    fn update_leaf_nodes<N>(
-        &self,
-        state_updates: &mut [StateUpdateRef],
-        to_node_id: N,
-    ) -> Result<TrieUpdates, <Store as TrieReader>::Error>
-    where
-        N: Fn(&SaltKey) -> NodeId + Sync + Send,
-    {
-        // Sort the state updates by slot IDs
-        sort_unstable_by!(state_updates, |(a, _), (b, _)| {
-            (a.slot_id() % TRIE_WIDTH as SlotId).cmp(&(b.slot_id() % TRIE_WIDTH as SlotId))
-        });
-
-        // Compute the commitment deltas to be applied to the parent nodes: one fixed-base
-        // multiplication per update, issued per chunk so that the committer can run them in lanes.
-        let batch_size = self.par_batch_size(state_updates.len());
-        let c_deltas: DeltaList = chunks!(state_updates, batch_size)
-            .map(|updates| {
-                let (scalars, positions): (Vec<Fr>, Vec<usize>) = updates
-                    .iter()
-                    .map(|(salt_key, (old_value, new_value))| {
-                        (
-                            kv_hash(new_value) - kv_hash(old_value),
-                            (salt_key.slot_id() % TRIE_WIDTH as SlotId) as usize,
-                        )
-                    })
-                    .unzip();
-                updates
-                    .iter()
-                    .map(|(salt_key, _)| to_node_id(salt_key))
-                    .zip(self.committer.mul_index_batch(&scalars, &positions))
-                    .collect::<Vec<_>>()
-            })
-            // per chunk into its slot, then one serial copy: a parallel `flat_map` would split
-            // every chunk's vector again across the pool
-            .collect::<Vec<_>>()
-            .into_iter()
-            .flatten()
-            .collect();
-
-        self.add_commitment_deltas(c_deltas, batch_size)
-    }
-
-    /// Propagates commitment updates from child nodes to their parent nodes.
-    ///
-    /// Similar to `update_leaf_nodes`, this method uses the delta-based approach to
-    /// efficiently update parent commitments when their children change. It processes
-    /// a single trie level, computing new parent commitments based on child updates.
-    ///
-    /// # Arguments
-    /// * `child_updates` - Commitment changes from child nodes that need to be
-    ///   propagated to their parents.
-    ///
-    /// # Returns
-    /// * `TrieUpdates` - Commitment updates for the parent nodes
-    ///
-    /// # Delta Computation
-    /// For each child update, computes: `delta = G[child_index] * (new_child - old_child)`
-    /// where child_index is the child's position (0-255) within its parent's vector commitment.
-    /// All deltas for the same parent are accumulated to produce the parent's new commitment.
-    ///
-    /// See `update_leaf_nodes` for the vector commitment model details.
-    fn update_internal_nodes(
-        &self,
-        mut child_updates: TrieUpdates,
-    ) -> Result<TrieUpdates, <Store as TrieReader>::Error> {
-        // Sort by position within parent vector commitments for cache locality
-        sort_unstable_by!(child_updates, |(a, _), (b, _)| {
-            vc_position_in_parent(a).cmp(&vc_position_in_parent(b))
-        });
-
-        let batch_size = self.par_batch_size(child_updates.len());
-        let delta_list = chunks!(child_updates, batch_size)
-            .map(|c_updates| {
-                // Interleave old and new commitments for efficient batch hashing
-                let hashes = Element::hash_commitments(
-                    &c_updates
-                        .iter()
-                        .flat_map(|(_, (old_c, new_c))| [*old_c, *new_c])
-                        .collect::<Vec<_>>(),
-                );
-
-                let (scalars, positions): (Vec<Fr>, Vec<usize>) = c_updates
-                    .iter()
-                    .zip(hashes.chunks_exact(2))
-                    .map(|((id, _), h)| (h[1] - h[0], vc_position_in_parent(id)))
-                    .unzip();
-                c_updates
-                    .iter()
-                    .map(|(id, _)| get_parent_node(id))
-                    .zip(self.committer.mul_index_batch(&scalars, &positions))
-                    .collect::<Vec<_>>()
-            })
-            // per chunk into its slot, then one serial copy: a parallel `flat_map` would split
-            // every chunk's vector again across the pool
-            .collect::<Vec<_>>()
-            .into_iter()
-            .flatten()
-            .collect();
-
-        self.add_commitment_deltas(delta_list, batch_size)
-    }
-
-    /// Computes a resonable batch size for parallel processing to balance workload
-    /// and overhead.
-    ///
-    /// This method determines how to divide tasks among parallel threads to maximize
-    /// performance. It aims to create enough batches for good work distribution while
-    /// avoiding the overhead of too many small batches.
-    ///
-    /// # Arguments
-    /// * `num_tasks` - Total number of tasks to be processed in parallel
-    ///
-    /// # Returns
-    /// The batch size to use for parallel chunks, guaranteed to be at least `min_par_batch_size`
-    fn par_batch_size(&self, num_tasks: usize) -> usize {
-        // Factor of 10 provides a sweet spot for most workloads
-        let num_batches = 10 * num_threads!();
-        self.min_par_batch_size.max(num_tasks.div_ceil(num_batches))
-    }
-
-    /// Applies cryptographic commitment deltas to trie nodes efficiently in parallel.
-    ///
-    /// This method takes a list of commitment changes (deltas) for various nodes and
-    /// applies them atomically, returning the old and new commitment values for each
-    /// affected node.
-    ///
-    /// # Arguments
-    /// * `commitment_deltas` - Vector of (NodeId, Element) pairs representing commitment
-    ///   changes. Multiple deltas for the same NodeId will be summed together.
-    /// * `task_size` - Target chunk size for parallel processing.
-    ///
-    /// # Returns
-    /// `TrieUpdates` - Vector of (NodeId, (old_commitment, new_commitment)) tuples.
-    ///
-    /// # Algorithm
-    /// 1. Sorts deltas by NodeId to group changes for the same node
-    /// 2. Creates chunks for parallel processing, never splitting deltas for the same node
-    /// 3. Processes each chunk in parallel: accumulates deltas, applies to old commitments
-    /// 4. Uses batch cryptographic operations for efficiency
-    ///
-    /// # Example
-    /// ```ignore
-    /// // Input: deltas for nodes 1 and 2
-    /// let deltas = vec![(1, δ1), (1, δ2), (2, δ3)];
-    /// let updates = trie.add_commitment_deltas(deltas, 64)?;
-    /// // Output: [(1, (old_c1, old_c1 + δ1 + δ2)), (2, (old_c2, old_c2 + δ3))]
-    /// ```
-    fn add_commitment_deltas(
-        &self,
-        mut commitment_deltas: DeltaList,
-        task_size: usize,
-    ) -> Result<TrieUpdates, <Store as TrieReader>::Error> {
-        // Sort deltas by NodeId to group changes for the same node together
-        // This enables efficient accumulation and ensures deterministic ordering
-        sort_unstable_by_key!(commitment_deltas, |&(node_id, _)| node_id);
-
-        // Create node-aligned chunks for parallel processing
-        let chunks = self.create_node_aligned_chunks(&commitment_deltas, task_size);
-
-        // Process each chunk in parallel and collect results
-        let results: Result<Vec<_>, _> = iter!(chunks)
-            .map(|chunk_range| self.accumulate_chunk_deltas(&commitment_deltas, chunk_range))
-            .collect();
-
-        // Flatten results from all chunks
-        Ok(results?.into_iter().flatten().collect())
-    }
-
-    /// Helper for `par_update_node_commitments`: Creates chunks for parallel
-    /// processing that never split commitment deltas for the same node.
-    fn create_node_aligned_chunks(
-        &self,
-        deltas: &DeltaList,
-        task_size: usize,
-    ) -> Vec<Range<usize>> {
-        let mut chunk_boundaries = Vec::with_capacity(deltas.len() / task_size + 2);
-        chunk_boundaries.push(0);
-
-        let mut next_boundary = task_size;
-        while next_boundary < deltas.len() {
-            // Find next valid boundary: must be at a node boundary
-            // Extend chunk if current position would split a node's deltas
-            while next_boundary < deltas.len()
-                && deltas[next_boundary].0 == deltas[next_boundary - 1].0
-            {
-                next_boundary += 1;
-            }
-
-            if next_boundary < deltas.len() {
-                chunk_boundaries.push(next_boundary);
-                next_boundary += task_size;
-            }
+        trie_u.extend(uncomputed);
+        if need_l3 && trie_u.len() > non_exp_len {
+            let extra_l3 = Self::drop_updates_below_level(&trie_u[non_exp_len..], MAIN_TRIE_LEVELS);
+            l3_d.extend(self.updates_to_deltas(&extra_l3));
         }
-        chunk_boundaries.push(deltas.len());
-
-        // Convert boundaries to ranges
-        chunk_boundaries
-            .windows(2)
-            .map(|window| window[0]..window[1])
-            .collect()
+        Ok((trie_u, l3_d))
     }
 
-    /// Helper for `par_update_node_commitments`: Accumulates deltas for nodes
-    /// in a single chunk, computing updated commitments.
-    fn accumulate_chunk_deltas(
+    /// Fused node-ordered commitment update: groups `NodeId`-ordered items per chunk and runs
+    /// `Committer::commit_add_nodes` directly without global sorting or `Vec<Element>` temporaries.
+    fn eval_ordered_nodes<T: Sync>(
         &self,
-        deltas: &DeltaList,
-        chunk_range: &Range<usize>,
-    ) -> Result<TrieUpdates, <Store as TrieReader>::Error> {
-        let chunk_deltas = &deltas[chunk_range.clone()];
-        let estimated_nodes = chunk_deltas.len().min(chunk_range.len());
-        let mut accumulated_elements = Vec::with_capacity(estimated_nodes);
-        let mut nodes_with_old_commitments = Vec::with_capacity(estimated_nodes);
-        let mut current_node_id = NodeId::MAX;
-
-        // Accumulate deltas for each node in this chunk
-        for &(node_id, delta) in chunk_deltas {
-            if node_id == current_node_id {
-                // Same node: accumulate delta with previous deltas
-                if let Some(last_element) = accumulated_elements.last_mut() {
-                    *last_element += delta;
-                }
+        items: &[T],
+        target_id: impl Fn(&T) -> NodeId + Sync,
+        extract: impl Fn(&T) -> (NodeId, u8, Fr) + Sync,
+        need_fr: bool,
+    ) -> Result<LevelOutput, <Store as TrieReader>::Error> {
+        if items.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let bs = self
+            .par_batch_size(items.len())
+            .max(items.len().div_ceil(2 * num_threads!()));
+        let chunks = aligned_chunks_by(items, bs, &target_id);
+        let run = |r: Range<usize>| -> Result<LevelOutput, <Store as TrieReader>::Error> {
+            let mut csr = CsrBatch::with_capacity(r.len());
+            for item in &items[r] {
+                let (id, p, s) = extract(item);
+                csr.push(id, p, s, || self.commitment(id))?;
+            }
+            Ok(csr.commit(&self.committer, need_fr))
+        };
+        if chunks.len() == 1 {
+            return run(chunks[0].clone());
+        }
+        let parts = iter!(chunks)
+            .map(|r| run(r.clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (us, fs): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+        Ok((
+            parallel_concat(us, 0),
+            if need_fr {
+                parallel_concat(fs, 0)
             } else {
-                // New node: start fresh accumulation
-                let old_commitment = self.commitment(node_id)?;
-                let new_element =
-                    Element::from_bytes_unchecked_uncompressed(old_commitment) + delta;
+                Vec::new()
+            },
+        ))
+    }
 
-                accumulated_elements.push(new_element);
-                nodes_with_old_commitments.push((node_id, old_commitment));
-                current_node_id = node_id;
+    fn update_leaf_nodes<N: Fn(&SaltKey) -> NodeId + Sync + Send>(
+        &self,
+        su: &[StateUpdateRef],
+        to_id: N,
+        need_fr: bool,
+    ) -> Result<LevelOutput, <Store as TrieReader>::Error> {
+        self.eval_ordered_nodes(
+            su,
+            |(k, _)| to_id(k),
+            |&(k, (o, n))| {
+                (
+                    to_id(k),
+                    (k.slot_id() % TRIE_WIDTH as SlotId) as u8,
+                    kv_hash(n) - kv_hash(o),
+                )
+            },
+            need_fr,
+        )
+    }
+
+    fn updates_to_deltas(&self, updates: &TrieUpdates) -> Vec<(NodeId, Fr)> {
+        if updates.is_empty() {
+            return Vec::new();
+        }
+        let bs = self.par_batch_size(updates.len());
+        let eval = |cu: &[(NodeId, (CommitmentBytes, CommitmentBytes))]| {
+            let flat: Vec<_> = cu.iter().flat_map(|&(_, (o, n))| [o, n]).collect();
+            Element::hash_commitments(&flat)
+                .chunks_exact(2)
+                .zip(cu)
+                .map(|(h, &(id, _))| (id, h[1] - h[0]))
+                .collect::<Vec<_>>()
+        };
+        if updates.len() <= bs {
+            eval(updates)
+        } else {
+            parallel_concat(chunks!(updates, bs).map(eval).collect(), 0)
+        }
+    }
+
+    fn update_internal_from_deltas(
+        &self,
+        mut cd: Vec<(NodeId, Fr)>,
+        need_fr: bool,
+    ) -> Result<LevelOutput, <Store as TrieReader>::Error> {
+        if cd.windows(2).any(|w| w[0].0 > w[1].0) {
+            if cd.len() <= self.min_par_batch_size {
+                cd.sort_unstable_by_key(|&(id, _)| id);
+            } else {
+                sort_unstable_by_key!(cd, |&(id, _)| id);
             }
         }
-
-        // Batch convert all accumulated elements to commitment bytes
-        let new_commitments = Element::batch_to_commitments(&accumulated_elements);
-
-        // Combine into final (NodeId, (old_commitment, new_commitment)) format
-        Ok(nodes_with_old_commitments
-            .into_iter()
-            .zip(new_commitments)
-            .map(|((node_id, old_commitment), new_commitment)| {
-                (node_id, (old_commitment, new_commitment))
-            })
-            .collect())
+        self.eval_ordered_nodes(
+            &cd,
+            |(id, _)| get_parent_node(id),
+            |&(id, s)| (get_parent_node(&id), vc_position_in_parent(&id) as u8, s),
+            need_fr,
+        )
     }
 
-    /// Retrieves the commitment of a node from the trie or the cache.
+    fn par_batch_size(&self, n: usize) -> usize {
+        self.min_par_batch_size.max(n.div_ceil(10 * num_threads!()))
+    }
+
+    #[cfg(test)]
+    fn aligned_chunks<T>(deltas: &[(NodeId, T)], ts: usize) -> Vec<Range<usize>> {
+        aligned_chunks_by(deltas, ts, |&(id, _)| id)
+    }
+
     #[inline(always)]
-    fn commitment(&self, node_id: NodeId) -> Result<CommitmentBytes, <Store as TrieReader>::Error> {
-        if let Some(c) = self.cache.get(&node_id) {
-            Ok(*c)
-        } else {
-            self.store.commitment(node_id)
+    fn commitment(&self, id: NodeId) -> Result<CommitmentBytes, <Store as TrieReader>::Error> {
+        match self.cache.get(&id) {
+            Some(&c) => Ok(c),
+            None => self.store.commitment(id),
         }
     }
+}
+
+struct CsrBatch {
+    ids: Vec<NodeId>,
+    old_cs: Vec<CommitmentBytes>,
+    offsets: Vec<u32>,
+    pos: Vec<u8>,
+    sc: Vec<Fr>,
+    cur: NodeId,
+}
+
+impl CsrBatch {
+    fn with_capacity(n: usize) -> Self {
+        Self {
+            ids: Vec::with_capacity(n),
+            old_cs: Vec::with_capacity(n),
+            offsets: Vec::with_capacity(n + 1),
+            pos: Vec::with_capacity(n),
+            sc: Vec::with_capacity(n),
+            cur: NodeId::MAX,
+        }
+    }
+    #[inline]
+    fn push<E>(
+        &mut self,
+        id: NodeId,
+        p: u8,
+        s: Fr,
+        old: impl FnOnce() -> Result<CommitmentBytes, E>,
+    ) -> Result<(), E> {
+        if id != self.cur {
+            self.cur = id;
+            self.offsets.push(self.pos.len() as u32);
+            self.ids.push(id);
+            self.old_cs.push(old()?);
+        }
+        self.pos.push(p);
+        self.sc.push(s);
+        Ok(())
+    }
+    fn commit(mut self, committer: &Committer, need_fr: bool) -> LevelOutput {
+        self.offsets.push(self.pos.len() as u32);
+        let (new_cs, dfrs) =
+            committer.commit_add_nodes(&self.old_cs, &self.offsets, &self.pos, &self.sc, need_fr);
+        let us = self
+            .ids
+            .iter()
+            .copied()
+            .zip(self.old_cs.into_iter().zip(new_cs))
+            .collect();
+        let fs = if need_fr {
+            self.ids.into_iter().zip(dfrs).collect()
+        } else {
+            Vec::new()
+        };
+        (us, fs)
+    }
+}
+
+fn aligned_chunks_by<T>(items: &[T], ts: usize, key: impl Fn(&T) -> NodeId) -> Vec<Range<usize>> {
+    let (mut bounds, mut next) = (Vec::with_capacity(items.len() / ts + 2), ts);
+    bounds.push(0);
+    while next < items.len() {
+        while next < items.len() && key(&items[next]) == key(&items[next - 1]) {
+            next += 1;
+        }
+        if next < items.len() {
+            bounds.push(next);
+            next += ts;
+        }
+    }
+    bounds.push(items.len());
+    bounds.windows(2).map(|w| w[0]..w[1]).collect()
+}
+
+fn parallel_concat<T: Copy + Send + Sync>(parts: Vec<Vec<T>>, extra_cap: usize) -> Vec<T> {
+    let total: usize = parts.iter().map(Vec::len).sum();
+    if total == 0 {
+        return Vec::with_capacity(extra_cap);
+    }
+    if total < 4096 || parts.len() <= 1 {
+        let mut out = Vec::with_capacity(total + extra_cap);
+        for p in parts {
+            out.extend_from_slice(&p);
+        }
+        return out;
+    }
+    let mut out = Vec::<T>::with_capacity(total + extra_cap);
+    let mut rem = &mut out.spare_capacity_mut()[..total];
+    let mut slices = Vec::with_capacity(parts.len());
+    for p in &parts {
+        let (head, tail) = rem.split_at_mut(p.len());
+        slices.push(head);
+        rem = tail;
+    }
+    into_iter!(slices).zip(parts).for_each(|(dst, src)| {
+        // SAFETY: `dst` and `src` have identical length and `T: Copy` needs no drop.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast(), src.len());
+        }
+    });
+    // SAFETY: `slices` partitioned `spare_capacity_mut()[..total]` and every slice was written above.
+    unsafe { out.set_len(total) };
+    out
 }
 
 impl StateRoot<'_, EmptySalt> {
     /// Reconstructs the entire trie from scratch using data stored in the database.
-    ///
-    /// This method reads all bucket metadata and key-value pairs from storage and
-    /// rebuilds the complete trie structure, including proper handling of expanded
-    /// buckets (capacity > 256).
-    ///
-    /// # Algorithm
-    ///
-    /// 1. Processes data buckets in chunks for compute efficiency
-    /// 2. For each chunk:
-    ///    - Reads metadata from meta buckets, simulating changes from default values
-    ///    - Reads key-value pairs from data buckets as insertions
-    ///    - Updates bucket subtree structure, automatically triggering expansion logic
-    ///    - Computes the bucket commitment
-    /// 3. Computes commitments for all main trie nodes above the leaves
-    ///
-    /// # Expanded Buckets Handling
-    ///
-    /// The key insight for handling buckets with capacity > 256 is setting metadata
-    /// old values to `BucketMeta::default()` (capacity=256). When `update_leaf_nodes`
-    /// sees this "change" from default to actual capacity, it automatically triggers
-    /// the expansion logic, creating the proper multi-level bucket subtree structure.
-    ///
-    /// # Returns
-    ///
-    /// * `Ok((root_commitment, trie_updates))` - Root hash and all node updates
-    /// * `Err(S::Error)` - If reading from storage fails
     pub fn rebuild<S: StateReader>(reader: &S) -> Result<(ScalarBytes, TrieUpdates), S::Error> {
-        // Warm up the shared committer before fanning out. Not required for
-        // correctness — build_shared_committer is safe to force from any
-        // thread, including pool workers — but it keeps the first wave of
-        // chunk jobs from all parking on the one-time initialization.
         Lazy::force(&SHARED_COMMITTER);
-
-        // Process data buckets in chunks (chunk size must be multiples of 256)
-        const CHUNK_SIZE: usize = META_BUCKET_SIZE;
-
-        let all_trie_updates = into_iter!((NUM_META_BUCKETS..NUM_BUCKETS))
+        const CHUNK_SIZE: usize = META_BUCKET_SIZE * 16;
+        let (def_meta_fr, empty_fr) = (*DEFAULT_META_FR, *EMPTY_SLOT_FR);
+        let parts = into_iter!((NUM_META_BUCKETS..NUM_BUCKETS))
             .step_by(CHUNK_SIZE)
-            .map(|chunk_start| -> Result<TrieUpdates, S::Error> {
-                let chunk_end = NUM_BUCKETS.min(chunk_start + CHUNK_SIZE) - 1;
-
-                // Step 1: Read metadata for all buckets in this chunk
-                let meta_bucket_start = (chunk_start / META_BUCKET_SIZE) as BucketId;
-                let meta_bucket_end = (chunk_end / META_BUCKET_SIZE) as BucketId;
-                let mut chunk_updates = reader
-                    .entries(SaltKey::bucket_range(meta_bucket_start, meta_bucket_end))?
-                    .into_iter()
-                    .map(|(key, actual_metadata)| {
-                        // Simulate metadata change: default -> actual
-                        (
-                            key,
-                            (Some(BucketMeta::default().into()), Some(actual_metadata)),
-                        )
-                    })
-                    .collect::<BTreeMap<_, _>>();
-
-                // Step 2: Read all key-value pairs for buckets in this chunk
-                // Treat as insertions since we're rebuilding from scratch
-                chunk_updates.extend(
-                    reader
-                        .entries(SaltKey::bucket_range(
-                            chunk_start as BucketId,
-                            chunk_end as BucketId,
-                        ))?
+            .map(|start| -> Result<LevelOutput, S::Error> {
+                let end = NUM_BUCKETS.min(start + CHUNK_SIZE) - 1;
+                let meta = reader.entries(SaltKey::bucket_range(
+                    (start / META_BUCKET_SIZE) as BucketId,
+                    (end / META_BUCKET_SIZE) as BucketId,
+                ))?;
+                let data =
+                    reader.entries(SaltKey::bucket_range(start as BucketId, end as BucketId))?;
+                if meta.is_empty() && data.is_empty() {
+                    return Ok((Vec::new(), Vec::new()));
+                }
+                if meta.iter().any(|(_, v)| {
+                    BucketMeta::try_from(v).expect("meta valid").capacity > MIN_BUCKET_SIZE as u64
+                }) {
+                    let mut map: BTreeMap<_, _> = meta
                         .into_iter()
-                        .map(|(key, value)| (key, (None, Some(value)))),
-                );
-
-                // Step 3: Apply updates to trie, handling expansion automatically
-                // `update_bucket_subtrees` detects metadata capacity changes and creates
-                // appropriate subtrie structures without special handling
-                StateRoot::new(&EmptySalt)
-                    .update_bucket_subtrees(&StateUpdates {
-                        data: chunk_updates,
-                    })
-                    .map_err(|_| unreachable!("EmptySalt never returns errors"))
+                        .map(|(k, v)| (k, (Some(BucketMeta::default().into()), Some(v))))
+                        .collect();
+                    map.extend(data.into_iter().map(|(k, v)| (k, (None, Some(v)))));
+                    return Ok(StateRoot::new(&EmptySalt)
+                        .update_bucket_subtrees_with_deltas(&StateUpdates { data: map }, true)
+                        .unwrap());
+                }
+                let mut csr = CsrBatch::with_capacity(meta.len() + data.len());
+                for (es, base) in [(&meta, def_meta_fr), (&data, empty_fr)] {
+                    for (k, v) in es {
+                        let id = k.bucket_id() as NodeId + STARTING_NODE_ID[MAIN_TRIE_LEVELS - 1];
+                        csr.push(
+                            id,
+                            (k.slot_id() % TRIE_WIDTH as SlotId) as u8,
+                            kv_hash_some(v) - base,
+                            || Ok::<_, S::Error>(default_commitment(id)),
+                        )?;
+                    }
+                }
+                Ok(csr.commit(shared_committer(), true))
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        let mut all_trie_updates = all_trie_updates.into_iter().flatten().collect::<Vec<_>>();
-
-        // Step 4: Compute commitments for all internal nodes in the main trie
+        let (us, ds): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+        let (mut all, deltas) = (parallel_concat(us, 65_800), parallel_concat(ds, 0));
         let root_hash = StateRoot::new(&EmptySalt)
-            .update_main_trie(&mut all_trie_updates, MAIN_TRIE_LEVELS)
-            .map_err(|_| unreachable!("EmptySalt never returns errors"))?;
-        Ok((root_hash, all_trie_updates))
+            .propagate_main_trie(&mut all, deltas, MAIN_TRIE_LEVELS)
+            .unwrap();
+        Ok((root_hash, all))
     }
 }
 
-/// Generates a scalar field element from the bucket entry.
-/// Note: as a special case, empty entries are hashed to a fixed value.
 #[inline(always)]
-pub(crate) fn kv_hash(entry: &Option<SaltValue>) -> Fr {
-    entry.as_ref().map_or_else(
-        || Fr::from_le_bytes_mod_order(&EMPTY_SLOT_HASH),
-        |salt_value| {
-            let mut data = blake3::Hasher::new();
-            data.update(salt_value.key());
-            data.update(salt_value.value());
-            Fr::from_le_bytes_mod_order(data.finalize().as_bytes())
-        },
-    )
+fn kv_hash_some(sv: &SaltValue) -> Fr {
+    Fr::from_le_bytes_mod_order(blake3::hash(&sv.data[2..sv.data_len()]).as_bytes())
 }
 
-// Calculate the bundles needed when contracting (reducing) trie capacity
-fn compute_contraction_ops(old_capacity: u64, new_capacity: u64) -> Vec<LevelContractionOp> {
-    debug_assert!(old_capacity > new_capacity);
+#[inline(always)]
+pub(crate) fn kv_hash(entry: &Option<SaltValue>) -> Fr {
+    entry.as_ref().map_or_else(|| *EMPTY_SLOT_FR, kv_hash_some)
+}
 
-    let old_top_level = subtree_root_level(old_capacity);
-    let new_top_level = subtree_root_level(new_capacity);
-    let min_bucket_size = MIN_BUCKET_SIZE as u64;
-
-    let mut start = new_capacity;
-    let mut end = old_capacity;
-    let mut bundles = Vec::with_capacity(MAX_SUBTREE_LEVELS - old_top_level - 1);
-
-    // Process each level from bottom to top, computing update ranges
-    for level in (old_top_level + 1..MAX_SUBTREE_LEVELS).rev() {
-        end = end.div_ceil(min_bucket_size);
-        let extract_end = if level > new_top_level {
-            start = start.div_ceil(min_bucket_size);
-            (start.saturating_sub(1).div_ceil(min_bucket_size) * min_bucket_size).min(end)
+fn compute_contraction_ops(old_cap: u64, new_cap: u64) -> Vec<LevelContractionOp> {
+    debug_assert!(old_cap > new_cap);
+    let (old_top, new_top, min_b) = (
+        subtree_root_level(old_cap),
+        subtree_root_level(new_cap),
+        MIN_BUCKET_SIZE as u64,
+    );
+    let (mut start, mut end, mut out) = (
+        new_cap,
+        old_cap,
+        Vec::with_capacity(MAX_SUBTREE_LEVELS - old_top - 1),
+    );
+    for level in (old_top + 1..MAX_SUBTREE_LEVELS).rev() {
+        end = end.div_ceil(min_b);
+        let immediate_boundary = if level > new_top {
+            start = start.div_ceil(min_b);
+            (start.div_ceil(min_b) * min_b).min(end)
         } else {
             start = 0;
             0
         };
-        bundles.push(LevelContractionOp {
+        out.push(LevelContractionOp {
             level,
             update_range: (start, end),
-            immediate_boundary: extract_end,
+            immediate_boundary,
         });
     }
-
-    bundles
+    out
 }
 
-/// The information of subtrie change.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct SubtrieChangeInfo {
-    /// The capacity of the old subtrie.
-    old_capacity: u64,
-    /// The top level of the old subtrie.
-    old_top_level: usize,
-    /// The root id in the old subtrie.
-    old_top_id: NodeId,
-    /// The capacity of the new subtrie.
-    new_capacity: u64,
-    /// The top level of the new subtrie.
-    new_top_level: usize,
-    /// The root id in the new subtrie.
-    new_top_id: NodeId,
-    /// The root id in the main trie.
+    old_cap: u64,
+    old_lvl: usize,
+    old_id: NodeId,
+    new_cap: u64,
+    new_lvl: usize,
+    new_id: NodeId,
     root_id: NodeId,
 }
 
 impl SubtrieChangeInfo {
-    fn new(bucket_id: BucketId, old_capacity: u64, new_capacity: u64) -> Self {
-        let old_top_level = subtree_root_level(old_capacity);
-        let new_top_level = subtree_root_level(new_capacity);
-        let old_top_id =
-            ((bucket_id as NodeId) << BUCKET_SLOT_BITS as NodeId) + STARTING_NODE_ID[old_top_level];
-        let new_top_id =
-            ((bucket_id as NodeId) << BUCKET_SLOT_BITS as NodeId) + STARTING_NODE_ID[new_top_level];
-        let root_id = bucket_root_node_id(bucket_id);
+    fn new(bid: BucketId, old_cap: u64, new_cap: u64) -> Self {
+        let (old_lvl, new_lvl, prefix) = (
+            subtree_root_level(old_cap),
+            subtree_root_level(new_cap),
+            (bid as NodeId) << BUCKET_SLOT_BITS,
+        );
         Self {
-            old_capacity,
-            old_top_level,
-            old_top_id,
-            new_capacity,
-            new_top_level,
-            new_top_id,
-            root_id,
+            old_cap,
+            old_lvl,
+            old_id: prefix + STARTING_NODE_ID[old_lvl],
+            new_cap,
+            new_lvl,
+            new_id: prefix + STARTING_NODE_ID[new_lvl],
+            root_id: bucket_root_node_id(bid),
         }
     }
 }
 
-// An explicit path avoids the default `trie/trie/tests/` directory.
 #[cfg(test)]
 #[path = "trie_tests/mod.rs"]
 mod tests;

@@ -1,219 +1,160 @@
 use banderwagon::{multi_scalar_mul, salt_committer::Committer, trait_defs::*, Element, Fr};
-
-use core::{
-    convert::TryFrom,
-    ops::{Add, Mul, Neg, Sub},
-};
+use core::ops::{Add, Mul, Neg, Sub};
 use std::{vec, vec::Vec};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LagrangeBasis {
-    // We assume that the domain starts at zero,
-    // so we only need to supply the upperbound
     domain: usize,
     values: Vec<Fr>,
 }
 
-impl Add<LagrangeBasis> for LagrangeBasis {
-    type Output = LagrangeBasis;
-
-    fn add(self, rhs: LagrangeBasis) -> Self::Output {
-        if self.domain == 0 {
-            return rhs;
-        }
-        self + &rhs
+fn combine(mut a: LagrangeBasis, b: &LagrangeBasis, sub: bool) -> LagrangeBasis {
+    if a.domain == 0 {
+        return if sub { -b } else { b.clone() };
     }
+    if b.domain == 0 {
+        return a;
+    }
+    assert_eq!(
+        a.values.len(),
+        b.values.len(),
+        "LagrangeBasis op requires same length"
+    );
+    for (l, r) in a.values.iter_mut().zip(&b.values) {
+        if sub {
+            *l -= r;
+        } else {
+            *l += r;
+        }
+    }
+    a
 }
 
-impl Add<&LagrangeBasis> for LagrangeBasis {
-    type Output = LagrangeBasis;
-
-    fn add(mut self, rhs: &LagrangeBasis) -> Self::Output {
-        if self.domain == 0 {
-            return rhs.clone();
-        } else if rhs.domain == 0 {
-            return self;
+macro_rules! impl_op {
+    ($tr:ident::$f:ident, $lhs:ty, $rhs:ty, |$a:ident, $b:ident| $body:expr) => {
+        impl $tr<$rhs> for $lhs {
+            type Output = LagrangeBasis;
+            fn $f(self, $b: $rhs) -> LagrangeBasis {
+                let $a = self;
+                $body
+            }
         }
-        assert_eq!(
-            self.values.len(),
-            rhs.values.len(),
-            "LagrangeBasis addition requires same length"
-        );
-        self.values
-            .iter_mut()
-            .zip(rhs.values.iter())
-            .for_each(|(lhs, rhs)| *lhs += rhs);
-        self
-    }
+    };
 }
+
+impl_op!(Add::add, LagrangeBasis, &LagrangeBasis, |a, b| combine(
+    a, b, false
+));
+impl_op!(
+    Add::add,
+    LagrangeBasis,
+    LagrangeBasis,
+    |a, b| if a.domain == 0 { b } else { a + &b }
+);
+impl_op!(Sub::sub, LagrangeBasis, &LagrangeBasis, |a, b| combine(
+    a, b, true
+));
+impl_op!(
+    Sub::sub,
+    LagrangeBasis,
+    LagrangeBasis,
+    |a, b| if a.domain == 0 { -b } else { a - &b }
+);
+impl_op!(Sub::sub, &LagrangeBasis, &LagrangeBasis, |a, b| a.clone()
+    - b);
+impl_op!(Mul::mul, LagrangeBasis, &Fr, |a, s| {
+    let mut a = a;
+    a.values.iter_mut().for_each(|v| *v *= s);
+    a
+});
+impl_op!(Mul::mul, LagrangeBasis, Fr, |a, s| Mul::mul(a, &s));
+impl_op!(Sub::sub, LagrangeBasis, &Fr, |a, s| {
+    let mut a = a;
+    a.values.iter_mut().for_each(|v| *v -= s);
+    a
+});
+impl_op!(Sub::sub, &LagrangeBasis, &Fr, |a, s| LagrangeBasis::new(
+    a.values.iter().map(|v| *v - s).collect()
+));
 
 impl Neg for LagrangeBasis {
     type Output = LagrangeBasis;
-
-    fn neg(mut self) -> Self::Output {
-        self.values.iter_mut().for_each(|value| *value = -*value);
+    fn neg(mut self) -> LagrangeBasis {
+        self.values.iter_mut().for_each(|v| *v = -*v);
         self
     }
 }
-
 impl Neg for &LagrangeBasis {
     type Output = LagrangeBasis;
-
-    fn neg(self) -> Self::Output {
-        LagrangeBasis::new(self.values.iter().map(|value| -*value).collect())
-    }
-}
-
-impl Mul<Fr> for LagrangeBasis {
-    type Output = LagrangeBasis;
-
-    fn mul(mut self, rhs: Fr) -> Self::Output {
-        self.values.iter_mut().for_each(|value| *value *= rhs);
-        self
-    }
-}
-
-impl Mul<&Fr> for LagrangeBasis {
-    type Output = LagrangeBasis;
-
-    fn mul(mut self, rhs: &Fr) -> Self::Output {
-        self.values.iter_mut().for_each(|value| *value *= rhs);
-        self
-    }
-}
-impl Sub<&Fr> for LagrangeBasis {
-    type Output = LagrangeBasis;
-
-    fn sub(mut self, rhs: &Fr) -> Self::Output {
-        self.values.iter_mut().for_each(|values| *values -= rhs);
-        self
-    }
-}
-impl Sub<&Fr> for &LagrangeBasis {
-    type Output = LagrangeBasis;
-
-    fn sub(self, rhs: &Fr) -> Self::Output {
-        LagrangeBasis::new(self.values.iter().map(|values| *values - rhs).collect())
-    }
-}
-impl Sub<LagrangeBasis> for LagrangeBasis {
-    type Output = LagrangeBasis;
-
-    fn sub(self, rhs: LagrangeBasis) -> Self::Output {
-        if self.domain == 0 {
-            return -rhs;
-        }
-        self - &rhs
-    }
-}
-
-impl Sub<&LagrangeBasis> for LagrangeBasis {
-    type Output = LagrangeBasis;
-
-    fn sub(mut self, rhs: &LagrangeBasis) -> Self::Output {
-        if self.domain == 0 {
-            return -rhs;
-        } else if rhs.domain == 0 {
-            return self;
-        }
-        assert_eq!(
-            self.values.len(),
-            rhs.values.len(),
-            "LagrangeBasis subtraction requires same length"
-        );
-        self.values
-            .iter_mut()
-            .zip(rhs.values.iter())
-            .for_each(|(lhs, rhs)| *lhs -= rhs);
-        self
-    }
-}
-
-impl Sub<&LagrangeBasis> for &LagrangeBasis {
-    type Output = LagrangeBasis;
-
-    fn sub(self, rhs: &LagrangeBasis) -> Self::Output {
-        self.clone() - rhs
+    fn neg(self) -> LagrangeBasis {
+        LagrangeBasis::new(self.values.iter().map(|v| -*v).collect())
     }
 }
 
 pub struct PrecomputedWeights {
-    // This stores A'(x_i) and 1/A'(x_i)
     barycentric_weights: Vec<Fr>,
-    // This stores 1/k for k \in [-255, 255]
     inverted_domain: Vec<Fr>,
 }
 
 impl PrecomputedWeights {
-    // domain_size is 256 in our case
     pub fn new(domain_size: usize) -> PrecomputedWeights {
-        let mut barycentric_weights = vec![Fr::zero(); domain_size * 2];
-        let midpoint = domain_size;
-        for x_i in 0..domain_size {
-            // computes A'(x_i)
-            let a_x_i = PrecomputedWeights::compute_barycentric_weight_for(x_i, domain_size);
-            barycentric_weights[x_i] = a_x_i;
-            barycentric_weights[x_i + midpoint] = a_x_i.inverse().unwrap()
+        let mut bw = vec![Fr::zero(); domain_size * 2];
+        for i in 0..domain_size {
+            let w = Self::compute_barycentric_weight_for(i, domain_size);
+            (bw[i], bw[i + domain_size]) = (w, w);
         }
+        serial_batch_inversion_and_mul(&mut bw[domain_size..], &Fr::one());
 
-        // We do not have 1/0 , so the domain_size for these are one less
-        let mut inverted_domain = vec![Fr::zero(); (domain_size - 1) * 2];
-        let midpoint = domain_size - 1;
-        for x_i in 1..domain_size {
-            let k = Fr::from(x_i as u128).inverse().unwrap();
-            inverted_domain[x_i - 1] = k;
-            inverted_domain[x_i - 1 + midpoint] = -k
+        let mid = domain_size - 1;
+        let mut inv = vec![Fr::zero(); mid * 2];
+        for i in 1..domain_size {
+            inv[i - 1] = Fr::from(i as u128);
         }
-
+        serial_batch_inversion_and_mul(&mut inv[..mid], &Fr::one());
+        for i in 0..mid {
+            inv[i + mid] = -inv[i];
+        }
         PrecomputedWeights {
-            barycentric_weights,
-            inverted_domain,
+            barycentric_weights: bw,
+            inverted_domain: inv,
         }
     }
 
     pub fn get_inverted_element(&self, domain_element: usize, is_negative: bool) -> Fr {
-        let mut index = domain_element - 1;
-        if is_negative {
-            index += self.inverted_domain.len() / 2;
-        }
-        self.inverted_domain[index]
+        self.inverted_domain
+            [domain_element - 1 + usize::from(is_negative) * (self.inverted_domain.len() / 2)]
     }
-    // computes A'(x_m) / A'(x_i)
+
     pub fn get_ratio_of_barycentric_weights(&self, m: usize, i: usize) -> Fr {
-        self.barycentric_weights[m]
-            * self.barycentric_weights[i + (self.barycentric_weights.len() / 2)]
+        self.barycentric_weights[m] * self.get_inverse_barycentric_weight(i)
     }
-    // gets A'(x_i)
+
     pub fn get_barycentric_weight(&self, i: usize) -> Fr {
         self.barycentric_weights[i]
     }
 
-    // gets 1 / A'(x_i)
     pub fn get_inverse_barycentric_weight(&self, i: usize) -> Fr {
-        self.barycentric_weights[i + (self.barycentric_weights.len() / 2)]
+        self.barycentric_weights[i + self.barycentric_weights.len() / 2]
     }
-    // A'(x_j) where x_j = domain_element
-    pub fn compute_barycentric_weight_for(domain_element: usize, domain_size: usize) -> Fr {
-        let domain_element_fr = Fr::from(domain_element as u128);
 
-        // First generate all of the values in the domain [0,domain_size]
-        // then remove the element that we are computing the weight for from the range
-        let weight: Fr = (0..domain_size)
-            .filter(|element| element != &domain_element)
-            .map(|element| Fr::from(element as u128))
-            .map(|element| domain_element_fr - element)
-            .product();
-        weight
+    pub fn compute_barycentric_weight_for(domain_element: usize, domain_size: usize) -> Fr {
+        let x = Fr::from(domain_element as u128);
+        (0..domain_size)
+            .filter(|&e| e != domain_element)
+            .map(|e| x - Fr::from(e as u128))
+            .product()
     }
 }
 
 impl LagrangeBasis {
     pub fn new(values: Vec<Fr>) -> LagrangeBasis {
-        let domain = values.len();
-        LagrangeBasis { domain, values }
+        LagrangeBasis {
+            domain: values.len(),
+            values,
+        }
     }
 
-    // This is used so that we can use fold, it is never called outside of that context
+    #[cfg(test)]
     pub(crate) fn zero() -> LagrangeBasis {
         LagrangeBasis {
             domain: 0,
@@ -221,356 +162,151 @@ impl LagrangeBasis {
         }
     }
 
-    // A'(x_j) where x_j = domain_element
-    #[deprecated(note = "Use PrecomputedWeights::compute_barycentric_weight_for instead")]
-    #[allow(unused)]
-    pub(crate) fn compute_barycentric_weight_for(&self, domain_element: usize) -> Fr {
-        let domain_element_fr = Fr::from(domain_element as u128);
-
-        let domain_size = self.domain;
-
-        // First generate all of the values in the domain [0,domain_size]
-        // then remove the element that we are computing the weight for from the range
-        let weight: Fr = (0..domain_size)
-            .filter(|element| element != &domain_element)
-            .map(|element| Fr::from(element as u128))
-            .map(|element| domain_element_fr - element)
-            .product();
-        weight
-    }
-
-    // XXX: Maybe rename this to `divide on domain` or `divide on linear domain`
-    // computes f(x) - f(x_i) / x - x_i where x_i is an element in the domain
-    pub(crate) fn divide_by_linear_vanishing(
+    /// Accumulates `(f(X) - f(index)) / (X - index)` into `acc` in place.
+    pub(crate) fn divide_by_linear_vanishing_into(
         &self,
         precomp: &PrecomputedWeights,
         index: usize,
-    ) -> LagrangeBasis {
-        let mut q = vec![Fr::zero(); self.domain];
-
+        acc: &mut [Fr],
+    ) {
+        debug_assert_eq!(acc.len(), self.domain);
         let y = self.values[index];
-
-        for i in 0..self.domain {
-            if i != index {
-                let den = i32::try_from(i).unwrap() - i32::try_from(index).unwrap();
-                let is_negative = den < 0;
-                let den = den.abs();
-                let den_inv = precomp.get_inverted_element(den as usize, is_negative);
-
-                let q_i = (self.values[i] - y) * den_inv;
-                q[i] = q_i;
-
-                let weight_ratio = precomp.get_ratio_of_barycentric_weights(index, i);
-                q[index] -= weight_ratio * q_i
-            }
+        let (inv_pos, inv_neg) = precomp
+            .inverted_domain
+            .split_at(precomp.inverted_domain.len() / 2);
+        let inv_w = &precomp.barycentric_weights[precomp.barycentric_weights.len() / 2..];
+        let mut sum_inv = Fr::zero();
+        for i in 0..index {
+            let q = (self.values[i] - y) * inv_neg[index - 1 - i];
+            acc[i] += q;
+            sum_inv += inv_w[i] * q;
         }
-
-        LagrangeBasis::new(q)
+        for i in (index + 1)..self.domain {
+            let q = (self.values[i] - y) * inv_pos[i - index - 1];
+            acc[i] += q;
+            sum_inv += inv_w[i] * q;
+        }
+        acc[index] -= precomp.barycentric_weights[index] * sum_inv;
     }
 
     pub fn evaluate_in_domain(&self, index: usize) -> Fr {
         self.values[index]
     }
-
-    /// The number of evaluations in the polynomial.
     pub fn len(&self) -> usize {
         self.values.len()
     }
-
-    /// Whether the polynomial has no evaluations.
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
     }
-
-    /// Consumes the polynomial and returns its evaluations over the domain.
     pub fn into_values(self) -> Vec<Fr> {
         self.values
     }
-
-    /// Commits to this polynomial against variable `bases`.
+    pub fn values(&self) -> &[Fr] {
+        &self.values
+    }
     pub fn commit(&self, bases: &[Element]) -> Element {
         multi_scalar_mul(bases, &self.values)
     }
-
-    /// Commits to this polynomial using a precomputed fixed-base [`Committer`].
     pub fn commit_with(&self, committer: &Committer) -> Element {
         committer.msm_dense(&self.values)
     }
 
-    /// Adds `scalar * self` into `acc` element-wise in place.
     pub fn add_scaled_into(&self, scalar: Fr, acc: &mut [Fr]) {
         assert_eq!(
             self.values.len(),
             acc.len(),
             "LagrangeBasis accumulation requires matching length"
         );
-        for (dst, coeff) in acc.iter_mut().zip(&self.values) {
-            *dst += scalar * coeff;
+        for (dst, c) in acc.iter_mut().zip(&self.values) {
+            *dst += scalar * c;
         }
     }
 
-    /// Writes each evaluation's little-endian canonical limb bytes into `out`.
     pub fn write_le_bytes(&self, out: &mut [u8]) {
-        const SCALAR_BYTES: usize = 32;
         assert_eq!(
             out.len(),
-            self.values.len() * SCALAR_BYTES,
+            self.values.len() * 32,
             "output buffer length must equal 32 * polynomial length"
         );
-        let limbs = self.values.iter().flat_map(|value| value.into_bigint().0);
-        for (bytes, limb) in out.chunks_exact_mut(8).zip(limbs) {
+        for (bytes, limb) in out
+            .chunks_exact_mut(8)
+            .zip(self.values.iter().flat_map(|v| v.into_bigint().0))
+        {
             bytes.copy_from_slice(&limb.to_le_bytes());
         }
     }
 
-    /// The polynomial's evaluations over the domain, in order.
-    pub fn values(&self) -> &[Fr] {
-        &self.values
-    }
-
-    // We use this method to compute L_i(z) where z is not in the domain
     pub(crate) fn evaluate_lagrange_coefficients(
         precomp: &PrecomputedWeights,
         domain_size: usize,
         point: Fr,
     ) -> Vec<Fr> {
-        let mut lagrange_evaluations: Vec<_> = (0..domain_size)
-            .map(|i| precomp.get_barycentric_weight(i) * (point - Fr::from(i as u128)))
-            .collect();
-
-        let a_z: Fr = (0..domain_size)
-            .map(|i| Fr::from(i as u128))
-            .map(|element| point - element)
-            .product();
-        batch_inversion_and_mul(&mut lagrange_evaluations, &a_z);
-
-        lagrange_evaluations
+        let (mut evals, mut diff, mut a_z) = (Vec::with_capacity(domain_size), point, Fr::one());
+        for i in 0..domain_size {
+            a_z *= diff;
+            evals.push(precomp.get_barycentric_weight(i) * diff);
+            diff -= Fr::one();
+        }
+        serial_batch_inversion_and_mul(&mut evals, &a_z);
+        evals
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ark_poly::{univariate::DensePolynomial, DenseUVPolynomial};
-
-    impl LagrangeBasis {
-        #[cfg(test)]
-        // TODO: Lets see if we can remove this way of testing
-        // This is only for testing purposes
-        pub(crate) fn interpolate(&self) -> ark_poly::univariate::DensePolynomial<Fr> {
-            let domain: Vec<_> = (0..self.domain).map(|i| Fr::from(i as u128)).collect();
-            let points: Vec<_> = domain
-                .into_iter()
-                .zip(self.values.iter().cloned())
-                .collect();
-            let polynomial = interpolate(&points).unwrap();
-            DensePolynomial::from_coefficients_vec(polynomial)
-        }
-
-        pub(crate) fn evaluate_outside_domain(
-            &self,
-            precomp: &PrecomputedWeights,
-            point: Fr,
-        ) -> Fr {
-            let mut summand = Fr::zero();
-
-            // z - x_i
-            let mut point_minus_domain: Vec<_> = (0..self.domain)
-                .map(|i| point - Fr::from(i as u128))
-                .collect();
-            batch_inversion(&mut point_minus_domain);
-
-            for (x_i, (y_i, inv_z_min_xi)) in self.values.iter().zip(point_minus_domain).enumerate()
-            {
-                let weight = precomp.get_inverse_barycentric_weight(x_i);
-                let term = weight * y_i * inv_z_min_xi;
-                summand += term;
-            }
-            let a_z: Fr = (0..self.domain)
-                .map(|i| Fr::from(i as u128))
-                .map(|element| point - element)
-                .product();
-            summand * a_z
-        }
-    }
+    use ark_poly::{univariate::DensePolynomial, DenseUVPolynomial, Polynomial};
 
     #[test]
-    fn basic_interpolation() {
-        use ark_poly::Polynomial;
-
-        let p1 = Fr::from(8u128);
-        let p2 = Fr::from(2u128);
-        let lag_poly = LagrangeBasis::new(vec![p1, p2]);
-
-        let coeff_poly = lag_poly.interpolate();
-
-        let got_p1 = coeff_poly.evaluate(&Fr::from(0u128));
-        let got_p2 = coeff_poly.evaluate(&Fr::from(1u128));
-
-        assert_eq!(got_p1, p1);
-        assert_eq!(got_p2, p2);
-    }
-
-    #[test]
-    fn simple_eval_outside_domain() {
-        use ark_poly::Polynomial;
-
-        let numerator_lag =
-            LagrangeBasis::new(vec![-Fr::from(2), Fr::from(0), Fr::from(12), Fr::from(40)]);
-        let numerator_coeff = numerator_lag.interpolate();
-
-        let precomp = PrecomputedWeights::new(numerator_lag.domain);
-
-        let point = Fr::from(300u128);
-
-        let got = numerator_lag.evaluate_outside_domain(&precomp, point);
-        let expected = numerator_coeff.evaluate(&point);
-        assert_eq!(got, expected);
-
-        // Another way to evaluate a point not in the domain,
-        // is to compute the lagrange coefficients first and then take the inner product of those and
-        // the evaluation points
-
-        let lag_evals =
-            LagrangeBasis::evaluate_lagrange_coefficients(&precomp, numerator_lag.domain, point);
-
-        let mut got = Fr::zero();
-        for (l_i, y_i) in lag_evals.into_iter().zip(numerator_lag.values().iter()) {
-            got += l_i * y_i
-        }
-        assert_eq!(got, expected)
-    }
-
-    #[test]
-    fn simple_division() {
-        let domain_size = 4;
-        // (X-1))(X+1)(X+2)
-        let numerator_lag =
-            LagrangeBasis::new(vec![-Fr::from(2), Fr::from(0), Fr::from(12), Fr::from(40)]);
-        let numerator_coeff = numerator_lag.interpolate();
-
-        // X - 1
-        let index = 1;
-        let denom_coeff = DensePolynomial::from_coefficients_vec(vec![-Fr::one(), Fr::one()]);
-
-        let precomp = PrecomputedWeights::new(domain_size);
-        let quotient_lag = numerator_lag.divide_by_linear_vanishing(&precomp, index);
-        let quotient_coeff = quotient_lag.interpolate();
-
-        let quotient_expected = &numerator_coeff / &denom_coeff;
-
-        assert_eq!(quotient_expected, quotient_coeff)
-    }
-
-    #[test]
-    fn sub_handles_zero_identity_and_non_empty() {
-        let a = LagrangeBasis::new(vec![Fr::from(10u64), Fr::from(20u64)]);
-        let b = LagrangeBasis::new(vec![Fr::from(3u64), Fr::from(5u64)]);
-
+    fn interp_div_ops_and_bytes() {
+        let f = |n: u64| Fr::from(n);
+        let num = LagrangeBasis::new(vec![-f(2), f(0), f(20), f(70)]);
+        // Interpolating (-2, 0, 20, 70) at (0, 1, 2, 3) is 2x^3 + 3x^2 - 3x - 2 = (x-1)(2x^2 + 5x + 2).
+        let num_c = DensePolynomial::from_coefficients_vec(vec![-f(2), -f(3), f(3), f(2)]);
+        let quot_c = DensePolynomial::from_coefficients_vec(vec![f(2), f(5), f(2)]);
+        let (pre, z) = (PrecomputedWeights::new(4), f(300));
+        let lag = LagrangeBasis::evaluate_lagrange_coefficients(&pre, 4, z);
         assert_eq!(
-            a.clone() - b.clone(),
-            LagrangeBasis::new(vec![Fr::from(7u64), Fr::from(15u64)])
+            lag.into_iter()
+                .zip(num.values())
+                .map(|(l, y)| l * y)
+                .sum::<Fr>(),
+            num_c.evaluate(&z)
         );
-        assert_eq!(&a - &b, a.clone() - b.clone());
+        let mut q = vec![Fr::zero(); 4];
+        num.divide_by_linear_vanishing_into(&pre, 1, &mut q);
+        for (i, &qv) in q.iter().enumerate() {
+            assert_eq!(qv, quot_c.evaluate(&f(i as u64)));
+        }
+
+        let (a, b) = (
+            LagrangeBasis::new(vec![f(10), f(20)]),
+            LagrangeBasis::new(vec![f(3), f(5)]),
+        );
+        let diff = LagrangeBasis::new(vec![f(7), f(15)]);
+        assert_eq!(a.clone() - b.clone(), diff);
+        assert_eq!(&a - &b, diff);
         assert_eq!(LagrangeBasis::zero() + b.clone(), b);
         assert_eq!(a.clone() + LagrangeBasis::zero(), a);
         assert_eq!(LagrangeBasis::zero() - b.clone(), -(&b));
         assert_eq!(LagrangeBasis::zero() - &b, -(&b));
         assert_eq!(a.clone() - LagrangeBasis::zero(), a);
-        assert!(LagrangeBasis::zero().is_empty());
-        assert_eq!(a.len(), 2);
-        assert_eq!(
-            a.clone().into_values(),
-            vec![Fr::from(10u64), Fr::from(20u64)]
-        );
-    }
-
-    #[test]
-    fn add_scaled_into_and_write_le_bytes() {
-        let poly = LagrangeBasis::new(vec![Fr::from(2u64), Fr::from(5u64)]);
-        let mut acc = [Fr::from(1u64), Fr::from(10u64)];
-        poly.add_scaled_into(Fr::from(3u64), &mut acc);
-        assert_eq!(acc, [Fr::from(7u64), Fr::from(25u64)]);
-
-        // a negated value too, so that the high limbs are nonzero
-        let poly = LagrangeBasis::new(vec![Fr::from(2u64), -Fr::from(5u64)]);
-        let mut out = [0u8; 64];
-        poly.write_le_bytes(&mut out);
-        for (bytes, value) in out.chunks_exact(32).zip(poly.values()) {
-            let mut expected = [0u8; 32];
-            value.serialize_compressed(&mut expected[..]).unwrap();
-            assert_eq!(bytes, expected);
-        }
-    }
-
-    // Taken from sapling-crypto -- O(n^2)
-    fn interpolate(points: &[(Fr, Fr)]) -> Option<Vec<Fr>> {
-        let max_degree_plus_one = points.len();
         assert!(
-            max_degree_plus_one >= 2,
-            "should interpolate for degree >= 1"
+            LagrangeBasis::zero().is_empty()
+                && a.len() == 2
+                && a.clone().into_values() == [f(10), f(20)]
         );
-        let mut coeffs = vec![Fr::zero(); max_degree_plus_one];
-        // external iterator
-        for (k, p_k) in points.iter().enumerate() {
-            let (x_k, y_k) = p_k;
-            // coeffs from 0 to max_degree - 1
-            let mut contribution = vec![Fr::zero(); max_degree_plus_one];
-            let mut denominator = Fr::one();
-            let mut max_contribution_degree = 0;
-            // internal iterator
-            for (j, p_j) in points.iter().enumerate() {
-                let (x_j, _) = p_j;
-                if j == k {
-                    continue;
-                }
 
-                let mut diff = *x_k;
-                diff -= x_j;
-                denominator *= diff;
-
-                if max_contribution_degree == 0 {
-                    max_contribution_degree = 1;
-                    *contribution
-                        .get_mut(0)
-                        .expect("must have enough coefficients") -= x_j;
-                    *contribution
-                        .get_mut(1)
-                        .expect("must have enough coefficients") += Fr::one();
-                } else {
-                    let mul_by_minus_x_j: Vec<Fr> = contribution
-                        .iter()
-                        .map(|el| {
-                            let mut tmp = *el;
-                            tmp *= x_j;
-
-                            -tmp
-                        })
-                        .collect();
-
-                    contribution.insert(0, Fr::zero());
-                    contribution.truncate(max_degree_plus_one);
-
-                    assert_eq!(mul_by_minus_x_j.len(), max_degree_plus_one);
-                    for (i, c) in contribution.iter_mut().enumerate() {
-                        let other = mul_by_minus_x_j
-                            .get(i)
-                            .expect("should have enough elements");
-                        *c += other;
-                    }
-                }
-            }
-
-            denominator = denominator.inverse().expect("denominator must be non-zero");
-            for (i, this_contribution) in contribution.into_iter().enumerate() {
-                let c = coeffs.get_mut(i).expect("should have enough coefficients");
-                let mut tmp = this_contribution;
-                tmp *= denominator;
-                tmp *= y_k;
-                *c += tmp;
-            }
+        let p = LagrangeBasis::new(vec![f(2), -f(5)]);
+        let mut acc = [f(1), f(10)];
+        p.add_scaled_into(f(3), &mut acc);
+        assert_eq!(acc, [f(7), -f(5)]);
+        let mut out = [0u8; 64];
+        p.write_le_bytes(&mut out);
+        for (bytes, v) in out.chunks_exact(32).zip(p.values()) {
+            let mut exp = [0u8; 32];
+            v.serialize_compressed(&mut exp[..]).unwrap();
+            assert_eq!(bytes, exp);
         }
-
-        Some(coeffs)
     }
 }

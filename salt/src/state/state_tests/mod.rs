@@ -4,14 +4,13 @@ use crate::{
     empty_salt::EmptySalt,
     mem_store::*,
 };
-use std::{format, string::String, vec};
+use std::{format, vec};
 
 mod reads_and_updates;
 mod shi_and_rehashing;
 
 const TEST_BUCKET: BucketId = NUM_META_BUCKETS as BucketId + 1;
 
-/// Helper function to verify all key-value pairs are present with correct values.
 fn verify_all_keys_present<S: StateReader>(
     state: &mut EphemeralSaltState<S>,
     bucket_id: BucketId,
@@ -20,42 +19,29 @@ fn verify_all_keys_present<S: StateReader>(
     keys: &[Vec<u8>],
     vals: &[Vec<u8>],
 ) {
-    for i in 0..keys.len() {
-        let find_result = state
-            .shi_find(bucket_id, nonce, capacity, &keys[i])
-            .unwrap();
-        assert!(find_result.is_some(), "Key {} should be found in state", i);
-        let (_, found_value) = find_result.unwrap();
+    for (i, (k, v)) in keys.iter().zip(vals).enumerate() {
+        let (_, found) = state
+            .shi_find(bucket_id, nonce, capacity, k)
+            .unwrap()
+            .unwrap_or_else(|| panic!("Key {i} should be found in state"));
         assert_eq!(
-            found_value.value(),
-            &vals[i],
-            "Key {} should have correct value",
-            i
+            found.value(),
+            v.as_slice(),
+            "Key {i} should have correct value"
         );
     }
 }
 
-/// Creates test key-value pairs that hash to the same bucket for collision testing.
-///
-/// This utility function generates test data specifically designed to stress-test
-/// the SHI hash table's collision handling mechanisms. Uses pre-computed keys
-/// from the hasher test module that are guaranteed to hash to the same bucket,
-/// creating scenarios where linear probing and key swapping logic are exercised.
-/// Essential for validating bucket layout algorithms under high collision scenarios.
-///
-/// Returns: Vector of (key, Some(value)) pairs ready for update() calls
 fn create_same_bucket_test_data(count: usize) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
     let keys = hasher::tests::get_same_bucket_test_keys();
-    if count > keys.len() {
-        panic!(
-            "Requested {} keys but only {} available from get_same_bucket_test_keys",
-            count,
-            keys.len()
-        );
-    }
+    assert!(
+        count <= keys.len(),
+        "Requested {count} keys but only {} available",
+        keys.len()
+    );
     keys.into_iter()
         .take(count)
         .enumerate()
-        .map(|(i, key)| (key, Some(format!("value_{}", i).into_bytes())))
+        .map(|(i, key)| (key, Some(format!("value_{i}").into_bytes())))
         .collect()
 }

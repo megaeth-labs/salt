@@ -1,268 +1,127 @@
-//! The trie update's commitment conversions eight per vector register on AVX-512 IFMA, in the lane field
-//! arithmetic of [`crate::ifma`]: projective points to canonical 64-byte commitments
-//! ([`crate::Element::batch_to_commitments`]), and commitments to the scalar field by `x / y`
-//! ([`crate::Element::batch_map_to_scalar_field`], [`crate::Element::hash_commitments`]).
-//!
-//! Each is one batch inversion (Montgomery's trick: three products per element and one exponentiation
-//! per block of [`BLOCK`] elements, the chain split four ways so the products overlap) and a few products
-//! per element, all on eight elements per register. Ark's Montgomery words (`R = 2^256`) are read as the
-//! lane form (`R = 2^260`) of `v / 16` without conversion, as the lane committer does: `X/Z`, `X/Y` are
-//! ratios, so the common factor cancels and the affine coordinates come out exact; the canonical bytes
-//! are the plain integers (one product by 1) with the sign rule of the scalar path (`y` positive), and
-//! the scalar-field image is the scalar path's `Fr::from_le_bytes_mod_order` of those bytes. A zero
-//! denominator (which ark's batch inversion leaves at zero) is masked out of the chain and yields zero,
-//! as the scalar path's does. The tests check every output byte and scalar against the scalar path on
-//! random points, the identity, points with a negative `y`, and batches of every length modulo eight.
+//! Eight-lane AVX-512 IFMA normalization, scalar-field hashing, and fused commitment delta updates.
 #![allow(clippy::needless_range_loop)]
 use crate::ifma::*;
-use crate::ifma_msm::transpose8;
 use ark_ed_on_bls12_381_bandersnatch::{EdwardsAffine, EdwardsProjective, Fq, Fr};
 use ark_ff::{BigInt, Field, PrimeField};
 use core::arch::x86_64::*;
 use std::sync::OnceLock;
 
-/// Elements per exponentiation: 256 lane groups, four interleaved product chains of 64 steps.
 const BLOCK: usize = 2048;
-const GROUPS: usize = BLOCK / 8;
 const CHAINS: usize = 4;
 
-/// Byte offsets of the projective coordinates inside an [`EdwardsProjective`] (ark's
-/// `Projective { x, y, t, z }`, 32-byte `Fq` each; the layout is read, not assumed).
-const OX: usize = core::mem::offset_of!(EdwardsProjective, x);
-const OY: usize = core::mem::offset_of!(EdwardsProjective, y);
-const OZ: usize = core::mem::offset_of!(EdwardsProjective, z);
 const _: () = assert!(
     core::mem::size_of::<EdwardsProjective>() == 128
-        && core::mem::size_of::<Fq>() == 32
-        && OX.is_multiple_of(8)
-        && OY.is_multiple_of(8)
-        && OZ.is_multiple_of(8)
-);
-/// An [`EdwardsAffine`] is the 64-byte record `x` then `y` (ark's `Affine { x, y }`; the layout is
-/// read, not assumed): the lanes load it as they load a 64-byte commitment.
-const _: () = assert!(
-    core::mem::size_of::<EdwardsAffine>() == 64
+        && core::mem::size_of::<EdwardsAffine>() == 64
+        && core::mem::size_of::<Fr>() == 32
         && core::mem::offset_of!(EdwardsAffine, x) == 0
         && core::mem::offset_of!(EdwardsAffine, y) == 32
 );
 
-/// Word `w` (0..16) of every point after the two transposes of eight 128-byte points.
-#[inline]
-fn word(a: &[__m512i; 8], b: &[__m512i; 8], w: usize) -> __m512i {
-    if w < 8 {
-        a[w]
-    } else {
-        b[w - 8]
-    }
-}
-
-/// Loads eight consecutive points' `x`, `y`, `z` words as lane limbs of `x/16`, `y/16`, `z/16`.
-///
-/// # Safety
-/// `pts` must point to eight consecutive [`EdwardsProjective`]s that are valid to read.
-#[inline]
-#[target_feature(enable = "avx512f,avx512ifma")]
-unsafe fn load_xyz(c: &Ctx, pts: *const EdwardsProjective) -> (L5, L5, L5) {
-    let base = pts as *const u8;
-    let mut lo = [_mm512_setzero_si512(); 8];
-    let mut hi = [_mm512_setzero_si512(); 8];
-    for i in 0..8 {
-        // SAFETY: an `EdwardsProjective` is 128 bytes (asserted above), so these are the two
-        // halves of point `i` of the eight the caller vouches for.
-        unsafe {
-            lo[i] = _mm512_loadu_si512(base.add(128 * i) as *const _);
-            hi[i] = _mm512_loadu_si512(base.add(128 * i + 64) as *const _);
-        }
-    }
-    let a = transpose8(&lo); // words 0..8 of every point
-    let b = transpose8(&hi); // words 8..16
-    let coord = |o: usize| {
-        let w = o / 8;
-        [
-            word(&a, &b, w),
-            word(&a, &b, w + 1),
-            word(&a, &b, w + 2),
-            word(&a, &b, w + 3),
-        ]
-    };
-    let x = words_to_limbs(c, &coord(OX));
-    let y = words_to_limbs(c, &coord(OY));
-    let z = words_to_limbs(c, &coord(OZ));
-    (x, y, z)
-}
-
-/// Loads eight consecutive 64-byte commitments (`x` then `y`, little-endian canonical integers) as plain
-/// lane limbs.
-///
-/// # Safety
-/// `recs` must point to eight consecutive records that are valid to read.
-#[inline]
-#[target_feature(enable = "avx512f,avx512ifma")]
-unsafe fn load_xy_bytes(c: &Ctx, recs: *const [u8; 64]) -> (L5, L5) {
-    let base = recs as *const u8;
-    let mut r = [_mm512_setzero_si512(); 8];
-    for i in 0..8 {
-        // SAFETY: record `i` of the eight the caller vouches for, 64 bytes each.
-        r[i] = unsafe { _mm512_loadu_si512(base.add(64 * i) as *const _) };
-    }
-    let a = transpose8(&r);
-    let x = words_to_limbs(c, &[a[0], a[1], a[2], a[3]]);
-    let y = words_to_limbs(c, &[a[4], a[5], a[6], a[7]]);
-    (x, y)
-}
-
-/// Stores eight points' canonical `(x, y)` plain limbs as 64-byte commitments.
-///
-/// # Safety
-/// `out` must point to eight consecutive records that are valid to write.
-#[inline]
-#[target_feature(enable = "avx512f,avx512ifma")]
-unsafe fn store_xy_bytes(x: &L5, y: &L5, out: *mut [u8; 64]) {
-    let xw = limbs_to_words(x);
-    let yw = limbs_to_words(y);
-    let r = transpose8(&[xw[0], xw[1], xw[2], xw[3], yw[0], yw[1], yw[2], yw[3]]);
-    let base = out as *mut u8;
-    for i in 0..8 {
-        // SAFETY: record `i` of the eight the caller vouches for, 64 bytes each.
-        unsafe { _mm512_storeu_si512(base.add(64 * i) as *mut _, r[i]) };
-    }
-}
-
-/// The scalar field `Fr` (253 bits) as a lane modulus: `mont_mul_r(a, b) = a·b·2^−260 mod r`. Used once per
-/// converted point to reinterpret the plain base-field integer `u` (< 2^255) into `Fr`'s Montgomery form
-/// (`R = 2^256`): `mont_mul_r(u, k) = u·2^256 mod r` with `k = 2^516 mod r`, which is `Fr::from_le_bytes_mod_order`
-/// of `u`'s bytes — the same element — without the byte round trip and its five scalar products.
-struct FrMod {
+pub(crate) struct FrMod {
     p: L5,
     n0: __m512i,
-    /// `2^516 mod r`, plain (`u · k / 2^260 = u · 2^256`).
     k: L5,
 }
 
-fn fr_mod() -> &'static FrMod {
+pub(crate) fn fr_mod() -> &'static FrMod {
     static M: OnceLock<FrMod> = OnceLock::new();
-    // SAFETY: callers check `available()` first; this only broadcasts constants.
-    M.get_or_init(|| unsafe { build_fr_mod() })
+    // SAFETY: callers verified `available()` first.
+    M.get_or_init(|| unsafe {
+        let r = to_limbs52(&Fr::MODULUS);
+        FrMod {
+            p: bcast(&r),
+            n0: _mm512_set1_epi64(mont_n0(r[0]) as i64),
+            k: bcast(&to_limbs52(&Fr::from(2u64).pow([516u64]).into_bigint())),
+        }
+    })
 }
 
-#[target_feature(enable = "avx512f,avx512ifma")]
-fn build_fr_mod() -> FrMod {
-    let r = to_limbs52(&Fr::MODULUS);
-    let mut inv = r[0];
-    for _ in 0..7 {
-        inv = inv.wrapping_mul(2u64.wrapping_sub(r[0].wrapping_mul(inv)));
-    }
-    let n0 = (0u64.wrapping_sub(inv)) & ((1u64 << 52) - 1);
-    let k = Fr::from(2u64).pow([516u64]).into_bigint();
-    FrMod {
-        p: bcast(&r),
-        n0: _mm512_set1_epi64(n0 as i64),
-        k: bcast(&to_limbs52(&k)),
-    }
+#[inline]
+#[target_feature(enable = "avx512f")]
+pub(crate) unsafe fn load_xy(c: &Ctx, recs: *const [u8; 64]) -> (L5, L5) {
+    // SAFETY: caller vouches for 8 consecutive 64-byte records.
+    let r = core::array::from_fn(|i| unsafe {
+        _mm512_loadu_si512((recs as *const u8).add(64 * i) as *const _)
+    });
+    let a = transpose8(&r);
+    (
+        words_to_limbs(c, &[a[0], a[1], a[2], a[3]]),
+        words_to_limbs(c, &[a[4], a[5], a[6], a[7]]),
+    )
 }
 
-/// `mont_mul` with `Fr`'s modulus (the same schoolbook loop as [`crate::ifma::mont_mul`]); inputs with normalized
-/// limbs and `a·b < r·2^260`, output `< 2r`.
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
-fn mont_mul_r(c: &Ctx, m: &FrMod, a: &L5, b: &L5) -> L5 {
-    let zero = _mm512_setzero_si512();
-    let mut t = [zero; 6];
-    for i in 0..5 {
-        let bi = b[i];
-        for j in 0..5 {
-            t[j] = _mm512_madd52lo_epu64(t[j], a[j], bi);
-            t[j + 1] = _mm512_madd52hi_epu64(t[j + 1], a[j], bi);
-        }
-        let q = _mm512_madd52lo_epu64(zero, t[0], m.n0);
-        for j in 0..5 {
-            t[j] = _mm512_madd52lo_epu64(t[j], q, m.p[j]);
-            t[j + 1] = _mm512_madd52hi_epu64(t[j + 1], q, m.p[j]);
-        }
-        let carry = _mm512_srli_epi64(t[0], 52);
-        t[1] = _mm512_add_epi64(t[1], carry);
-        t[0] = t[1];
-        t[1] = t[2];
-        t[2] = t[3];
-        t[3] = t[4];
-        t[4] = t[5];
-        t[5] = zero;
+pub(crate) unsafe fn store_canonical_xy(c: &Ctx, x: &L5, y: &L5, inv: &L5, out: *mut [u8; 64]) {
+    let (x, y) = (
+        canon(c, &mont_mul(c, x, inv)),
+        canon(c, &mont_mul(c, y, inv)),
+    );
+    let flip = !is_positive(c, &y);
+    let (xw, yw) = (
+        limbs_to_words(&sel(flip, &x, &neg_canon(c, &x))),
+        limbs_to_words(&sel(flip, &y, &neg_canon(c, &y))),
+    );
+    let r = transpose8(&[xw[0], xw[1], xw[2], xw[3], yw[0], yw[1], yw[2], yw[3]]);
+    for i in 0..8 {
+        // SAFETY: caller vouches for 8 consecutive 64-byte output records.
+        unsafe { _mm512_storeu_si512((out as *mut u8).add(64 * i) as *mut _, r[i]) };
     }
-    let mut r = [zero; 5];
-    let mut carry = zero;
-    for j in 0..5 {
-        let v = _mm512_add_epi64(t[j], carry);
-        r[j] = _mm512_and_si512(v, c.mask);
-        carry = _mm512_srli_epi64(v, 52);
-    }
-    r
 }
 
-/// Canonical representative (< r) of a value < 2r.
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
-fn canon_r(c: &Ctx, m: &FrMod, a: &L5) -> L5 {
-    let mut ge: __mmask8 = 0;
-    let mut decided: __mmask8 = 0;
-    for j in (0..5).rev() {
-        let gt = _mm512_cmpgt_epu64_mask(a[j], m.p[j]);
-        let lt = _mm512_cmplt_epu64_mask(a[j], m.p[j]);
-        ge |= gt & !decided;
-        decided |= gt | lt;
+pub(crate) fn store_fr8(c: &Ctx, m: &FrMod, u_plain: &L5, out: &mut [Fr]) {
+    let w = store_limbs4(&canon_mod(
+        c.mask,
+        &m.p,
+        &mont_mul_mod(c.mask, &m.p, m.n0, u_plain, &m.k),
+    ));
+    for l in 0..8 {
+        out[l] = Fr::new_unchecked(BigInt([w[0][l], w[1][l], w[2][l], w[3][l]]));
     }
-    ge |= !decided;
-    let mut r = *a;
-    let mut borrow = _mm512_setzero_si512();
-    for j in 0..5 {
-        let d = _mm512_sub_epi64(_mm512_sub_epi64(a[j], m.p[j]), borrow);
-        borrow = _mm512_srli_epi64(d, 63);
-        let fixed = _mm512_and_si512(d, c.mask);
-        r[j] = _mm512_mask_blend_epi64(ge, a[j], fixed);
-    }
-    r
 }
 
-/// Per-call scratch: a block's denominators (zero lanes replaced by one), the prefix products, the
-/// inverses, and the zero masks.
-struct Scratch {
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+pub(crate) fn store_affine8(c: &Ctx, x: &L5, y: &L5, inv: &L5, out: &mut [EdwardsAffine]) {
+    let zero = [_mm512_setzero_si512(); 5];
+    let (zm, inv_ark) = (is_zero(inv), mont_mul(c, inv, &c.k256));
+    let xw = store_limbs4(&canon(c, &sel(zm, &mont_mul(c, x, &inv_ark), &zero)));
+    let yw = store_limbs4(&canon(c, &sel(zm, &mont_mul(c, y, &inv_ark), &c.k256)));
+    for (l, dst) in out.iter_mut().enumerate() {
+        *dst = EdwardsAffine::new_unchecked(
+            Fq::new_unchecked(BigInt([xw[0][l], xw[1][l], xw[2][l], xw[3][l]])),
+            Fq::new_unchecked(BigInt([yw[0][l], yw[1][l], yw[2][l], yw[3][l]])),
+        );
+    }
+}
+
+pub(crate) struct InvScratch {
     dd: Vec<L5>,
     prefix: Vec<L5>,
-    inv: Vec<L5>,
+    pub(crate) inv: Vec<L5>,
     zero: Vec<u8>,
 }
-
-impl Scratch {
-    /// Sized to the call's largest block: `groups` lane groups (≤ [`GROUPS`]).
-    fn new(c: &Ctx, groups: usize) -> Self {
-        let g = groups.min(GROUPS);
-        Scratch {
-            dd: vec![c.one; g],
-            prefix: vec![c.one; g],
-            inv: vec![c.one; g],
-            zero: vec![0; g],
+impl InvScratch {
+    pub(crate) fn new(c: &Ctx, n: usize) -> Self {
+        Self {
+            dd: vec![c.one; n],
+            prefix: vec![c.one; n],
+            inv: vec![c.one; n],
+            zero: vec![0; n],
         }
     }
 }
 
-/// The lane groups of a call: eight elements each, at most a block's worth live at once.
-fn groups_of(n: usize) -> usize {
-    (n / 8).min(GROUPS)
-}
-
-/// The plain (non-Montgomery) inverses of every group's lanes in `d` (zero lanes give zero) into
-/// `s.inv`, one exponentiation for the block: `mont_mul(v, inv_plain)` of a lane value `v` is then the
-/// plain quotient `v / d` directly.
+/// Computes `d[g]^-1` in lane form (or plain form when `PLAIN == true`), zero where `d == 0`.
 #[target_feature(enable = "avx512f,avx512ifma")]
-fn invert_block(c: &Ctx, d: &[L5], s: &mut Scratch) {
+pub(crate) fn invert_block<const PLAIN: bool>(c: &Ctx, d: &[L5], s: &mut InvScratch) {
     let n = d.len();
-    debug_assert!(n <= GROUPS);
     for g in 0..n {
         let cd = canon(c, &d[g]);
         s.zero[g] = is_zero(&cd);
         s.dd[g] = sel(s.zero[g], &cd, &c.one);
-    }
-    // four interleaved prefix-product chains: chain k holds the groups g ≡ k (mod 4)
-    for g in 0..n {
         s.prefix[g] = if g < CHAINS {
             s.dd[g]
         } else {
@@ -271,401 +130,333 @@ fn invert_block(c: &Ctx, d: &[L5], s: &mut Scratch) {
     }
     let mut ends = [c.one; CHAINS];
     for k in 0..CHAINS.min(n) {
-        let last = (n - 1 - k) / CHAINS * CHAINS + k; // the largest g ≡ k (mod 4) below n
-        ends[k] = s.prefix[last];
+        ends[k] = s.prefix[(n - 1 - k) / CHAINS * CHAINS + k];
     }
-    let mut inv = ends;
-    batch_inverse(c, &mut inv);
+    batch_inverse_4(c, &mut ends);
     let zero = [_mm512_setzero_si512(); 5];
     for g in (0..n).rev() {
         let k = g % CHAINS;
         let o = if g < CHAINS {
-            inv[k]
+            ends[k]
         } else {
-            let o = mont_mul(c, &inv[k], &s.prefix[g - CHAINS]);
-            inv[k] = mont_mul(c, &inv[k], &s.dd[g]);
+            let o = mont_mul(c, &ends[k], &s.prefix[g - CHAINS]);
+            ends[k] = mont_mul(c, &ends[k], &s.dd[g]);
             o
         };
-        s.inv[g] = sel(s.zero[g], &to_plain(c, &o), &zero);
+        s.inv[g] = sel(s.zero[g], &if PLAIN { to_plain(c, &o) } else { o }, &zero);
     }
 }
 
-/// `Element::batch_to_commitments` on the lanes.
-///
-/// # Panics
-///
-/// If `elements.len()` is not a multiple of eight or `out` is not as long: the stores write whole
-/// groups of eight records through raw pointers.
+#[target_feature(enable = "avx512f,avx512ifma")]
+fn proj_blocks<O, const PLAIN: bool>(
+    elements: &[EdwardsProjective],
+    out: &mut [O],
+    mut store: impl FnMut(&Ctx, &L5, &L5, &L5, &mut [O]),
+) {
+    assert!(elements.len().is_multiple_of(8) && out.len() == elements.len());
+    let (c, cap) = (context(), (elements.len() / 8).min(BLOCK / 8));
+    let (mut s, mut xs, mut ys, mut zs) = (
+        InvScratch::new(c, cap),
+        vec![c.one; cap],
+        vec![c.one; cap],
+        vec![c.one; cap],
+    );
+    for (blk, ob) in elements.chunks(BLOCK).zip(out.chunks_mut(BLOCK)) {
+        let n = blk.len() / 8;
+        for g in 0..n {
+            // SAFETY: `8*g + 8 <= blk.len()`.
+            (xs[g], ys[g], _, zs[g]) =
+                unsafe { load_proj_ptrs(c, core::array::from_fn(|i| blk.as_ptr().add(8 * g + i))) };
+        }
+        invert_block::<PLAIN>(c, &zs[..n], &mut s);
+        for g in 0..n {
+            store(c, &xs[g], &ys[g], &s.inv[g], &mut ob[8 * g..8 * g + 8]);
+        }
+    }
+}
+
 #[target_feature(enable = "avx512f,avx512ifma")]
 pub(crate) fn batch_to_commitments(elements: &[EdwardsProjective], out: &mut [[u8; 64]]) {
-    assert!(elements.len().is_multiple_of(8) && out.len() == elements.len());
-    let c = context();
-    let g = groups_of(elements.len());
-    let mut s = Scratch::new(c, g);
-    let mut xs = vec![c.one; g];
-    let mut ys = vec![c.one; g];
-    let mut zs = vec![c.one; g];
-    for (blk, out_blk) in elements.chunks(BLOCK).zip(out.chunks_mut(BLOCK)) {
-        let n = blk.len() / 8;
-        for g in 0..n {
-            // SAFETY: `g` is below `blk.len() / 8`, so the eight points from `8 * g` are in `blk`.
-            let (x, y, z) = unsafe { load_xyz(c, blk.as_ptr().add(8 * g)) };
-            xs[g] = x;
-            ys[g] = y;
-            zs[g] = z;
-        }
-        invert_block(c, &zs[..n], &mut s);
-        for g in 0..n {
-            // (X/16)·(16/Z) = X/Z: the affine coordinates exactly, as plain canonical integers
-            let x = canon(c, &mont_mul(c, &xs[g], &s.inv[g]));
-            let y = canon(c, &mont_mul(c, &ys[g], &s.inv[g]));
-            // the representative with positive y: negate both where y is not
-            let flip = !is_positive(c, &y);
-            let x = sel(flip, &x, &neg_canon(c, &x));
-            let y = sel(flip, &y, &neg_canon(c, &y));
-            // SAFETY: `out` is as long as `elements` (asserted above) and chunked alike, so
-            // `out_blk` is as long as `blk` and holds the eight records from `8 * g`.
-            unsafe { store_xy_bytes(&x, &y, out_blk.as_mut_ptr().add(8 * g)) };
-        }
-    }
+    proj_blocks::<[u8; 64], true>(elements, out, |c, x, y, inv, dst| {
+        // SAFETY: `dst.len() == 8`.
+        unsafe { store_canonical_xy(c, x, y, inv, dst.as_mut_ptr()) };
+    });
 }
 
-/// The plain integers of `num / den` for every group (zero where `den` is zero), reinterpreted into the scalar
-/// field as the scalar path does (`Fr::from_le_bytes_mod_order` of the little-endian bytes: `u mod r`, in
-/// Montgomery form), on the lanes.
 #[target_feature(enable = "avx512f,avx512ifma")]
-fn ratios_to_scalars(c: &Ctx, nums: &[L5], dens: &[L5], s: &mut Scratch, out: &mut [Fr]) {
-    let m = fr_mod();
-    let n = nums.len();
-    invert_block(c, dens, s);
-    for g in 0..n {
-        let u = canon(c, &mont_mul(c, &nums[g], &s.inv[g])); // plain, < p < 2^255
-        let f = canon_r(c, m, &mont_mul_r(c, m, &u, &m.k)); // u · 2^256 mod r: Fr's representation
-        let w = limbs_to_words(&f);
-        let mut words = [[0u64; 8]; 4];
-        for j in 0..4 {
-            store_words(&mut words[j], w[j]);
-        }
-        for l in 0..8 {
-            out[8 * g + l] =
-                Fr::new_unchecked(BigInt([words[0][l], words[1][l], words[2][l], words[3][l]]));
+fn map_blocks<T>(
+    input: &[T],
+    out: &mut [Fr],
+    mut load: impl FnMut(&Ctx, &[T], &mut [L5], &mut [L5]),
+) {
+    assert!(input.len().is_multiple_of(8) && out.len() == input.len());
+    let (c, m, cap) = (context(), fr_mod(), (input.len() / 8).min(BLOCK / 8));
+    let (mut s, mut xs, mut ys) = (InvScratch::new(c, cap), vec![c.one; cap], vec![c.one; cap]);
+    for (blk, ob) in input.chunks(BLOCK).zip(out.chunks_mut(BLOCK)) {
+        let n = blk.len() / 8;
+        load(c, blk, &mut xs[..n], &mut ys[..n]);
+        invert_block::<true>(c, &ys[..n], &mut s);
+        for g in 0..n {
+            store_fr8(
+                c,
+                m,
+                &canon(c, &mont_mul(c, &xs[g], &s.inv[g])),
+                &mut ob[8 * g..8 * g + 8],
+            );
         }
     }
 }
 
-/// `Element::batch_map_to_scalar_field` on the lanes.
-///
-/// # Panics
-///
-/// If `elements.len()` is not a multiple of eight or `out` is not as long.
 #[target_feature(enable = "avx512f,avx512ifma")]
 pub(crate) fn batch_map_to_scalar_field(elements: &[EdwardsProjective], out: &mut [Fr]) {
+    map_blocks(elements, out, |c, blk, xs, ys| {
+        for g in 0..xs.len() {
+            // SAFETY: `8*g + 8 <= blk.len()`.
+            (xs[g], ys[g], _, _) =
+                unsafe { load_proj_ptrs(c, core::array::from_fn(|i| blk.as_ptr().add(8 * g + i))) };
+        }
+    });
+}
+
+#[target_feature(enable = "avx512f,avx512ifma")]
+pub(crate) fn batch_map_to_scalar_field_affine(elements: &[EdwardsAffine], out: &mut [Fr]) {
+    // SAFETY: `EdwardsAffine` is 64-byte `(x, y)` (asserted above).
+    let recs = unsafe {
+        core::slice::from_raw_parts(elements.as_ptr().cast::<[u8; 64]>(), elements.len())
+    };
+    map_blocks(recs, out, |c, blk, xs, ys| {
+        for g in 0..xs.len() {
+            // SAFETY: `8*g + 8 <= blk.len()`.
+            (xs[g], ys[g]) = unsafe { load_xy(c, blk.as_ptr().add(8 * g)) };
+        }
+    });
+}
+
+#[target_feature(enable = "avx512f,avx512ifma")]
+pub(crate) fn hash_commitments(records: &[[u8; 64]], out: &mut [Fr]) {
+    map_blocks(records, out, |c, blk, xs, ys| {
+        for bytes in blk {
+            for coord in bytes.chunks_exact(32) {
+                let w = core::array::from_fn(|i| {
+                    u64::from_le_bytes(coord[i * 8..i * 8 + 8].try_into().unwrap())
+                });
+                assert!(
+                    BigInt::<4>(w) < Fq::MODULUS,
+                    "noncanonical commitment coordinate"
+                );
+            }
+            #[cfg(debug_assertions)]
+            let _ = crate::decoder_arithmetic::decode_uncompressed_unchecked(bytes);
+        }
+        for g in 0..xs.len() {
+            // SAFETY: `8*g + 8 <= blk.len()`.
+            (xs[g], ys[g]) = unsafe { load_xy(c, blk.as_ptr().add(8 * g)) };
+        }
+    });
+}
+
+/// Encodes affine points to canonical 32-byte big-endian compressed form, 8 lanes at a time.
+#[target_feature(enable = "avx512f,avx512ifma")]
+pub(crate) fn batch_to_bytes(elements: &[EdwardsAffine], out: &mut [[u8; 32]]) {
     assert!(elements.len().is_multiple_of(8) && out.len() == elements.len());
     let c = context();
-    let g = groups_of(elements.len());
-    let mut s = Scratch::new(c, g);
-    let mut xs = vec![c.one; g];
-    let mut ys = vec![c.one; g];
-    for (blk, out_blk) in elements.chunks(BLOCK).zip(out.chunks_mut(BLOCK)) {
-        let n = blk.len() / 8;
-        for g in 0..n {
-            // x/y = (X/Z)/(Y/Z) = X/Y: the projective coordinates directly, Z unused
-            // SAFETY: `g` is below `blk.len() / 8`, so the eight points from `8 * g` are in `blk`.
-            let (x, y, _) = unsafe { load_xyz(c, blk.as_ptr().add(8 * g)) };
-            xs[g] = x;
-            ys[g] = y;
+    // SAFETY: `EdwardsAffine` is 64-byte `(x, y)` (asserted above).
+    let recs = unsafe {
+        core::slice::from_raw_parts(elements.as_ptr().cast::<[u8; 64]>(), elements.len())
+    };
+    let ark_to_plain = |a: &L5| -> L5 {
+        let mut s = [_mm512_setzero_si512(); 10];
+        s[0] = _mm512_and_si512(_mm512_slli_epi64::<4>(a[0]), c.mask);
+        for j in 1..5 {
+            s[j] = _mm512_and_si512(
+                _mm512_or_si512(
+                    _mm512_slli_epi64::<4>(a[j]),
+                    _mm512_srli_epi64::<48>(a[j - 1]),
+                ),
+                c.mask,
+            );
         }
-        ratios_to_scalars(c, &xs[..n], &ys[..n], &mut s, out_blk);
+        s[5] = _mm512_srli_epi64::<48>(a[4]);
+        canon(c, &mont_reduce(c.mask, &c.p, c.n0, s))
+    };
+    for g in 0..elements.len() / 8 {
+        // SAFETY: `8 * g + 8 <= recs.len()`.
+        let (x_ark, y_ark) = unsafe { load_xy(c, recs.as_ptr().add(8 * g)) };
+        let (xp, yp) = (ark_to_plain(&x_ark), ark_to_plain(&y_ark));
+        let words = store_limbs4(&sel(!is_positive(c, &yp), &xp, &neg_canon(c, &xp)));
+        for l in 0..8 {
+            let dst = &mut out[8 * g + l];
+            for i in 0..4 {
+                dst[i * 8..(i + 1) * 8].copy_from_slice(&words[3 - i][l].to_be_bytes());
+            }
+        }
     }
 }
 
-/// `AffineElement::batch_map_to_scalar_field` on the lanes: [`records_to_scalars`] on the points'
-/// 64-byte records (`x` then `y`, Montgomery words), read as `hash_commitments` reads plain bytes:
-/// `x/y` is a ratio, the common factor cancels. They are not checked: every word is below the
-/// modulus, and the records are points already.
-///
-/// # Panics
-///
-/// If `elements.len()` is not a multiple of eight or `out` is not as long.
+/// Normalizes projective points to affine in 8-lane IFMA (matching `EdwardsProjective::normalize_batch`).
 #[target_feature(enable = "avx512f,avx512ifma")]
-pub(crate) fn batch_map_to_scalar_field_affine(elements: &[EdwardsAffine], out: &mut [Fr]) {
-    // SAFETY: an `EdwardsAffine` is the 64-byte record `x` then `y` (asserted above), and a
-    // `[u8; 64]` has no alignment to keep.
-    let records = unsafe {
-        core::slice::from_raw_parts(elements.as_ptr().cast::<[u8; 64]>(), elements.len())
+pub(crate) fn batch_normalize_affine(elements: &[EdwardsProjective], out: &mut [EdwardsAffine]) {
+    proj_blocks::<EdwardsAffine, false>(elements, out, |c, x, y, inv, dst| {
+        store_affine8(c, x, y, inv, dst);
+    });
+}
+
+/// Computes `acc[j] += sum_k terms[k].0 * terms[k].1[j]` using L2-chunked register-resident IFMA `Fr` ops.
+#[target_feature(enable = "avx512f,avx512ifma")]
+pub(crate) fn fr_lincomb_into(acc: &mut [Fr], terms: &[(Fr, &[Fr])]) {
+    const CHUNK_POLYS: usize = 32; // 32 * 8 KiB = 256 KiB per thread -> fits in 1 MiB L2 with SMT
+    let (c, m, n, head) = (context(), fr_mod(), acc.len(), acc.len() & !7);
+    let mut scaled: Vec<([u64; 5], *const Fr)> = Vec::with_capacity(terms.len());
+    for &(s, poly) in terms {
+        assert_eq!(poly.len(), n);
+        if s != Fr::from(0u64) {
+            scaled.push((to_limbs52(&(s * Fr::from(16u64)).0), poly.as_ptr()));
+        }
+    }
+    if scaled.is_empty() {
+        return;
+    }
+    let load_fr8 = |ptr: *const Fr| -> L5 {
+        // SAFETY: callers guarantee 8 readable `Fr` elements (32 bytes each) at `ptr`.
+        let halves =
+            core::array::from_fn(|l| unsafe { _mm256_loadu_si256(ptr.add(l) as *const _) });
+        words_to_limbs(c, &transpose4(&halves))
     };
-    records_to_scalars::<false>(records, out)
-}
-
-/// `Element::hash_commitments` on the lanes: [`records_to_scalars`] on the commitments, each
-/// coordinate checked to be canonical first, as the scalar path's unchecked decoding checks it.
-///
-/// # Panics
-///
-/// If `commitments.len()` is not a multiple of eight or `out` is not as long, or a coordinate is
-/// not below the modulus.
-#[target_feature(enable = "avx512f,avx512ifma")]
-pub(crate) fn hash_commitments(commitments: &[[u8; 64]], out: &mut [Fr]) {
-    records_to_scalars::<true>(commitments, out)
-}
-
-/// `x/y` in the scalar field for every 64-byte record (`x` then `y`, little-endian), the plain
-/// words read as the lane form of `x/R` and `y/R`: the ratio is `x/y` all the same. With `CHECKED`,
-/// each record's coordinates are checked to be canonical before its block is loaded (and, in
-/// debug builds, the record decoded as a point, as the scalar path does).
-#[target_feature(enable = "avx512f,avx512ifma")]
-fn records_to_scalars<const CHECKED: bool>(records: &[[u8; 64]], out: &mut [Fr]) {
-    assert!(records.len().is_multiple_of(8) && out.len() == records.len());
-    let c = context();
-    let g = groups_of(records.len());
-    let mut s = Scratch::new(c, g);
-    let mut xs = vec![c.one; g];
-    let mut ys = vec![c.one; g];
-    for (blk, out_blk) in records.chunks(BLOCK).zip(out.chunks_mut(BLOCK)) {
-        if CHECKED {
-            for bytes in blk {
-                // Unchecked point decoding still rejects noncanonical field coordinates.
-                // Validate before raw lane loads, without a Montgomery conversion.
-                for coordinate in bytes.chunks_exact(32) {
-                    let words = core::array::from_fn(|i| {
-                        u64::from_le_bytes(coordinate[i * 8..i * 8 + 8].try_into().unwrap())
-                    });
-                    assert!(
-                        BigInt::<4>(words) < Fq::MODULUS,
-                        "noncanonical commitment coordinate"
-                    );
+    let zero = _mm512_setzero_si512();
+    let ng = head / 8;
+    let mut acc_l: Vec<L5> = (0..ng)
+        // SAFETY: `8*g + 8 <= head <= acc.len()`.
+        .map(|g| load_fr8(unsafe { acc.as_ptr().add(8 * g) }))
+        .collect();
+    for chunk in scaled.chunks(CHUNK_POLYS) {
+        let len = chunk.len();
+        for g in 0..ng {
+            let off = 8 * g;
+            let mut s = [zero; 10];
+            for k in 0..len {
+                if k + 2 < len {
+                    // SAFETY: `off + 8 <= poly.len()`.
+                    unsafe {
+                        let p = chunk[k + 2].1.add(off) as *const i8;
+                        _mm_prefetch(p, _MM_HINT_T0);
+                        _mm_prefetch(p.add(128), _MM_HINT_T0);
+                    }
                 }
-                #[cfg(debug_assertions)]
-                let _ = crate::decoder_arithmetic::decode_uncompressed_unchecked(bytes);
+                let (cl, ptr) = chunk[k];
+                // SAFETY: `off + 8 <= poly.len()`.
+                let b = load_fr8(unsafe { ptr.add(off) });
+                for i in 0..5 {
+                    let ai = _mm512_set1_epi64(cl[i] as i64);
+                    for j in 0..5 {
+                        s[i + j] = _mm512_madd52lo_epu64(s[i + j], b[j], ai);
+                        s[i + j + 1] = _mm512_madd52hi_epu64(s[i + j + 1], b[j], ai);
+                    }
+                }
             }
+            let red = canon_mod(c.mask, &m.p, &mont_reduce(c.mask, &m.p, m.n0, s));
+            acc_l[g] = canon_mod(c.mask, &m.p, &add(c, &acc_l[g], &red));
         }
-        let n = blk.len() / 8;
-        for g in 0..n {
-            // SAFETY: `g` is below `blk.len() / 8`, so the eight records from `8 * g` are in `blk`.
-            let (x, y) = unsafe { load_xy_bytes(c, blk.as_ptr().add(8 * g)) };
-            xs[g] = x;
-            ys[g] = y;
+    }
+    for (g, al) in acc_l.iter().enumerate() {
+        let w = store_limbs4(al);
+        for l in 0..8 {
+            acc[8 * g + l] = Fr::new_unchecked(BigInt([w[0][l], w[1][l], w[2][l], w[3][l]]));
         }
-        ratios_to_scalars(c, &xs[..n], &ys[..n], &mut s, out_blk);
+    }
+    for j in head..n {
+        let mut v = acc[j];
+        for &(s, poly) in terms {
+            v += s * poly[j];
+        }
+        acc[j] = v;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::element::tests::lanes_under_test;
-    use crate::{AffineElement, Element};
-    use ark_ec::CurveGroup;
-    use ark_ed_on_bls12_381_bandersnatch::{EdwardsAffine, EdwardsProjective, Fq};
+    use crate::{element::tests::lanes_under_test, AffineElement, Element};
     use ark_ff::{One, UniformRand, Zero};
     use rand_chacha::rand_core::SeedableRng;
 
-    /// The canonical little-endian bytes of a base field element: one coordinate of a 64-byte
-    /// commitment record.
-    fn fq_to_le_bytes(x: Fq) -> [u8; 32] {
-        use ark_serialize::CanonicalSerialize;
-        let mut bytes = [0u8; 32];
-        x.serialize_compressed(&mut bytes[..])
-            .expect("32 bytes hold a field element");
-        bytes
-    }
-
-    fn points(n: usize, seed: u64) -> Vec<Element> {
-        let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(seed);
-        let mut v: Vec<Element> = (0..n)
+    #[test]
+    fn normalize_and_hash_match_scalar() {
+        if !lanes_under_test() {
+            return;
+        }
+        let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(17);
+        let mut pts: Vec<_> = (0..BLOCK + 16)
             .map(|_| Element(EdwardsProjective::rand(&mut rng)))
             .collect();
-        if n > 0 {
-            v[0] = Element::zero();
-        }
-        if n > 1 {
-            // a point with negative y, projective with z ≠ 1 (a sum keeps z generic)
-            let g = Element::prime_subgroup_generator();
-            let a = EdwardsAffine::from(v[1].0);
-            let neg_y = if crate::element::is_positive(a.y) {
-                EdwardsAffine::new_unchecked(-a.x, -a.y)
-            } else {
-                a
-            };
-            v[1] = Element(EdwardsProjective::from(neg_y) + g.0 - g.0);
-        }
-        if n > 2 {
-            // an ark-projective with z = 0 (not a valid point; ark's batch inversion leaves its inverse 0)
-            v[2] = Element(EdwardsProjective::new_unchecked(
-                Fq::from(7u64),
-                Fq::from(9u64),
-                Fq::zero(),
-                Fq::zero(),
-            ));
-        }
-        v
-    }
-
-    #[test]
-    fn lane_batch_to_commitments_matches_scalar() {
-        if !lanes_under_test() {
-            return;
-        }
-        for n in [8usize, 16, 64, 2048, 2056, 4096 + 24] {
-            let pts = points(n, n as u64);
-            let want = Element::batch_to_commitments_scalar(&pts);
-            let mut got = vec![[0u8; 64]; n];
-            let raw: Vec<EdwardsProjective> = pts.iter().map(|e| e.0).collect();
-            // SAFETY: `lanes_under_test()` returned true, so the host has the extension.
-            unsafe { batch_to_commitments(&raw, &mut got) };
-            assert_eq!(got, want, "n = {n}");
-        }
-    }
-
-    /// The affine kernel reads the 64-byte Montgomery records and gives the projective kernel's and
-    /// the scalar path's values: the identity, a point with negative `y`, `y = 0` (masked, zero), random
-    /// points, at every batch length modulo the block.
-    #[test]
-    fn lane_batch_map_to_scalar_field_affine_matches_scalar() {
-        if !lanes_under_test() {
-            return;
-        }
-        for n in [8usize, 16, 64, 2048, 2056, 4096 + 24] {
-            let mut pts = points(n, n as u64 + 1);
-            if n > 2 {
-                pts[2] = Element(EdwardsProjective::new_unchecked(
-                    Fq::from(7u64),
-                    Fq::zero(),
-                    Fq::zero(),
-                    Fq::one(),
-                ));
-            }
-            let affine: Vec<AffineElement> = pts
-                .iter()
-                .map(|p| AffineElement(EdwardsAffine::new_unchecked(p.0.x / p.0.z, p.0.y / p.0.z)))
-                .collect();
-            let want = AffineElement::batch_map_to_scalar_field_scalar(&affine);
-            let mut got = vec![Fr::zero(); n];
-            let raw_affine: Vec<EdwardsAffine> = affine.iter().map(|a| a.0).collect();
-            // SAFETY: `lanes_under_test()` returned true, so the host has the extension.
-            unsafe { batch_map_to_scalar_field_affine(&raw_affine, &mut got) };
-            assert_eq!(got, want, "n = {n}");
-            // and the projective kernel on the same points
-            let mut proj = vec![Fr::zero(); n];
-            let as_elements: Vec<EdwardsProjective> =
-                affine.iter().map(|a| a.to_element().0).collect();
-            // SAFETY: `lanes_under_test()` returned true, so the host has the extension.
-            unsafe { batch_map_to_scalar_field(&as_elements, &mut proj) };
-            assert_eq!(proj, want, "n = {n} (projective)");
-        }
-    }
-
-    #[test]
-    fn lane_batch_map_to_scalar_field_matches_scalar() {
-        if !lanes_under_test() {
-            return;
-        }
-        for n in [8usize, 24, 2048, 2056, 4096 + 8] {
-            let pts = points(n, 100 + n as u64);
-            let want = Element::batch_map_to_scalar_field_scalar(&pts);
-            let mut got = vec![Fr::zero(); n];
-            let raw: Vec<EdwardsProjective> = pts.iter().map(|e| e.0).collect();
-            // SAFETY: `lanes_under_test()` returned true, so the host has the extension.
-            unsafe { batch_map_to_scalar_field(&raw, &mut got) };
-            assert_eq!(got, want, "n = {n}");
-        }
-    }
-
-    #[test]
-    fn lane_hash_commitments_matches_scalar() {
-        if !lanes_under_test() {
-            return;
-        }
-        for n in [8usize, 40, 2048, 2064] {
-            let mut pts = points(n, 200 + n as u64);
-            pts[2] = pts[3]; // the z = 0 record has no affine form; a zero `y` is tested below
-            let bytes: Vec<[u8; 64]> = pts
-                .iter()
-                .map(|e| {
-                    let a = e.0.into_affine();
-                    let mut b = [0u8; 64];
-                    b[..32].copy_from_slice(&fq_to_le_bytes(a.x));
-                    b[32..].copy_from_slice(&fq_to_le_bytes(a.y));
-                    b
-                })
-                .collect();
-            let want = Element::hash_commitments_scalar(&bytes);
-            let mut got = vec![Fr::zero(); n];
-            // SAFETY: `lanes_under_test()` returned true, so the host has the extension.
-            unsafe { hash_commitments(&bytes, &mut got) };
-            assert_eq!(got, want, "n = {n}");
-        }
-        // Unchecked release-mode parsing accepts canonical off-curve records; debug
-        // parsing rejects them, exactly as the scalar reference does. So this case, a zero `y`
-        // among valid records, runs only without debug assertions (`cargo test --release`), and
-        // the test profile keeps them on. The masking of a zero denominator it checks is
-        // `ratios_to_scalars`', which the affine kernel shares, and
-        // `lane_batch_map_to_scalar_field_affine_matches_scalar` feeds that a zero `y` in every
-        // profile.
-        #[cfg(not(debug_assertions))]
-        {
-            let mut recs = vec![[0u8; 64]; 8];
-            let g = Element::prime_subgroup_generator().0.into_affine();
-            for r in recs.iter_mut() {
-                r[..32].copy_from_slice(&fq_to_le_bytes(g.x));
-                r[32..].copy_from_slice(&fq_to_le_bytes(g.y));
-            }
-            recs[5][..32].copy_from_slice(&fq_to_le_bytes(Fq::from(7u64)));
-            recs[5][32..].fill(0);
-            let mut got = vec![Fr::zero(); 8];
-            // SAFETY: `lanes_under_test()` returned true, so the host has the extension.
-            unsafe { hash_commitments(&recs, &mut got) };
-            let g_scalar = Element::prime_subgroup_generator().map_to_scalar_field();
-            for (i, v) in got.iter().enumerate() {
-                assert_eq!(*v, if i == 5 { Fr::zero() } else { g_scalar }, "lane {i}");
-            }
-        }
-    }
-    /// The scalar path against the lanes on the trie update's shapes (a level's changed nodes).
-    /// `cargo test --release -p banderwagon bench_normalize -- --ignored --nocapture`
-    #[test]
-    #[ignore]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn bench_normalize() {
-        if !available() {
-            return;
-        }
-        for n in [64usize, 512, 4096, 32768] {
-            let pts = points(n, 7);
-            let bytes = Element::batch_to_commitments_scalar(&pts);
-            let reps = (1 << 18) / n;
-            let time = |f: &dyn Fn()| {
-                f();
-                let t0 = std::time::Instant::now();
-                for _ in 0..reps {
-                    f();
-                }
-                t0.elapsed().as_nanos() as f64 / (reps * n) as f64
-            };
-            let s1 = time(&|| {
-                std::hint::black_box(Element::batch_to_commitments_scalar(&pts));
-            });
-            let l1 = time(&|| {
-                std::hint::black_box(Element::batch_to_commitments(&pts));
-            });
-            let s2 = time(&|| {
-                std::hint::black_box(Element::batch_map_to_scalar_field_scalar(&pts));
-            });
-            let l2 = time(&|| {
-                std::hint::black_box(Element::batch_map_to_scalar_field(&pts));
-            });
-            let s3 = time(&|| {
-                std::hint::black_box(Element::hash_commitments_scalar(&bytes));
-            });
-            let l3 = time(&|| {
-                std::hint::black_box(Element::hash_commitments(&bytes));
-            });
-            println!(
-                "n={n}: to_commitments scalar {s1:.0} lanes {l1:.0} ns/pt x{:.1}; map_to_scalar scalar {s2:.0} lanes {l2:.0} x{:.1}; hash_commitments scalar {s3:.0} lanes {l3:.0} x{:.1}",
-                s1 / l1,
-                s2 / l2,
-                s3 / l3
+        pts[0] = Element::zero();
+        pts[7] = Element(EdwardsProjective::new_unchecked(
+            Fq::zero(),
+            -Fq::one(),
+            Fq::zero(),
+            Fq::one(),
+        ));
+        for &n in &[8, 24, 32, BLOCK + 16] {
+            let p = &pts[..n];
+            let a: Vec<AffineElement> = p.iter().map(|&e| e.into()).collect();
+            let r: Vec<[u8; 64]> = p.iter().map(|e| e.to_bytes_uncompressed()).collect();
+            let (rp, ra): (Vec<_>, Vec<_>) = (
+                p.iter().map(|e| e.0).collect(),
+                a.iter().map(|e| e.0).collect(),
             );
+            let (mut oc, mut ob, mut oa) = (
+                vec![[0u8; 64]; n],
+                vec![[0u8; 32]; n],
+                vec![EdwardsAffine::zero(); n],
+            );
+            let (mut f1, mut f2, mut f3) = (
+                vec![Fr::zero(); n],
+                vec![Fr::zero(); n],
+                vec![Fr::zero(); n],
+            );
+            // SAFETY: `lanes_under_test()` verified IFMA.
+            unsafe {
+                batch_to_commitments(&rp, &mut oc);
+                batch_to_bytes(&ra, &mut ob);
+                batch_normalize_affine(&rp, &mut oa);
+                batch_map_to_scalar_field(&rp, &mut f1);
+                batch_map_to_scalar_field_affine(&ra, &mut f2);
+                hash_commitments(&r, &mut f3);
+            }
+            let want = Element::batch_map_to_scalar_field_scalar(p);
+            assert_eq!(oa, ra);
+            assert_eq!(oc, Element::batch_to_commitments_scalar(p));
+            assert_eq!(
+                ob,
+                a.iter().map(AffineElement::to_bytes).collect::<Vec<_>>()
+            );
+            assert!(f1 == want && f2 == want && f3 == want);
         }
+        let polys: Vec<Vec<Fr>> = (0..140)
+            .map(|_| (0..261).map(|_| Fr::rand(&mut rng)).collect())
+            .collect();
+        let scs: Vec<Fr> = (0..140).map(|_| Fr::rand(&mut rng)).collect();
+        let mut got: Vec<Fr> = (0..261).map(|_| Fr::rand(&mut rng)).collect();
+        let mut exp = got.clone();
+        for (&s, p) in scs.iter().zip(&polys) {
+            for (d, x) in exp.iter_mut().zip(p) {
+                *d += s * x;
+            }
+        }
+        let terms: Vec<(Fr, &[Fr])> = scs
+            .iter()
+            .copied()
+            .zip(polys.iter().map(Vec::as_slice))
+            .collect();
+        // SAFETY: `lanes_under_test()` verified IFMA.
+        unsafe { fr_lincomb_into(&mut got, &terms) };
+        assert_eq!(got, exp);
+        let mut bad = pts[0].to_bytes_uncompressed();
+        bad[..32].fill(0xff);
+        let mut out = vec![Fr::zero(); 8];
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `lanes_under_test()` verified IFMA.
+            unsafe { hash_commitments(&[bad; 8], &mut out) };
+        }))
+        .is_err());
     }
 }
