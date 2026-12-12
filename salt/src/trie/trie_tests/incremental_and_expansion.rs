@@ -129,12 +129,15 @@ fn test_par_batch_size_scales_with_thread_count() {
         100_000usize.div_ceil(10 * 16)
     );
 }
+#[cfg(not(feature = "test-bucket-resize"))]
 type R<T> = Result<T, SaltError>;
+#[cfg(not(feature = "test-bucket-resize"))]
 #[derive(Debug)]
 struct StrictStore<'a> {
     inner: &'a MemStore,
     nodes: HashMap<NodeId, CommitmentBytes>,
 }
+#[cfg(not(feature = "test-bucket-resize"))]
 impl StateReader for StrictStore<'_> {
     type Error = SaltError;
     fn value(&self, k: SaltKey) -> R<Option<SaltValue>> {
@@ -153,6 +156,7 @@ impl StateReader for StrictStore<'_> {
         self.inner.plain_value_fast(k)
     }
 }
+#[cfg(not(feature = "test-bucket-resize"))]
 impl TrieReader for StrictStore<'_> {
     type Error = SaltError;
     fn commitment(&self, id: NodeId) -> R<CommitmentBytes> {

@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 
+[package.metadata.cargo-shear]
+# `salt-macros` expands `join!`, `chunks!`, `chunks_mut!`, and `num_threads!` to `rayon::...` at call sites.
+ignored = ["rayon"]
+
 [[bin]]
 name = "ipa-multipoint"
 path = "src/main.rs"
@@ -15,9 +19,7 @@ required-features = ["std"]
 banderwagon = { path = "../banderwagon", default-features = false }
 hashbrown = "0.16"
 hex = { version = "0.4.3", default-features = false, features = ["alloc"] }
-itertools = { version = "0.10.1", default-features = false, features = ["use_alloc"] }
 rayon = { version = "*", optional = true }
-rustc-hash = { version = "2.1.0", default-features = false }
 salt-macros = { path = "../salt-macros", default-features = false }
 sha2 = { version = "0.9.8", default-features = false }
 thiserror = { version = "2.0", default-features = false }
@@ -30,13 +32,7 @@ rand_chacha = { version = "0.3.0", default-features = false }
 
 [features]
 default = ["parallel"]
-std = [
-    "banderwagon/std",
-    "itertools/use_std",
-    "sha2/std",
-    "hex/std",
-    "rustc-hash/std",
-]
+std = ["banderwagon/std", "sha2/std", "hex/std"]
 parallel = [
     "std",
     "dep:rayon",
