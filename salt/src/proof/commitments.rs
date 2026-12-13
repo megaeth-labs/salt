@@ -202,61 +202,126 @@ impl<'de> Deserialize<'de> for PathCommitments {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let hint = map.size_hint().unwrap_or(0).min(65_536);
-                let (mut ids, mut sorted) = (Vec::with_capacity(hint), true);
-                let bad = |_| serde::de::Error::custom("invalid element bytes");
+                let (mut ids, mut sorted) = (Vec::with_capacity(hint.min(4096)), true);
+                let bad = || serde::de::Error::custom("invalid element bytes");
                 let commitments = {
                     #[cfg(feature = "parallel")]
                     {
+                        use core::sync::atomic::{AtomicBool, Ordering};
                         type Part = (usize, Result<Vec<AffineElement>, ()>);
-                        const PIPE_CHUNK: usize = 256;
-                        let (mut cur, mut n_ch, mut tail) =
-                            (Vec::with_capacity(PIPE_CHUNK), 0, None);
-                        let dec = std::sync::Mutex::new(Vec::<Part>::new());
-                        rayon::in_place_scope(|s| -> Result<(), A::Error> {
-                            while let Some((id, b)) = map.next_entry::<NodeId, [u8; 32]>()? {
-                                sorted &= ids.last().is_none_or(|last| *last < id);
-                                ids.push(id);
-                                cur.push(b);
-                                if cur.len() == PIPE_CHUNK {
-                                    let (idx, d) = (n_ch, &dec);
-                                    n_ch += 1;
+                        const PIPE_CHUNK: usize = 128;
+                        // Defer bulk allocation until the first full chunk arrives so hostile/truncated
+                        // length headers stay strictly bounded (< 4 MiB).
+                        let mut cur = Vec::with_capacity(PIPE_CHUNK);
+                        while cur.len() < PIPE_CHUNK {
+                            let Some((id, b)) = map.next_entry::<NodeId, [u8; 32]>()? else {
+                                let pts =
+                                    AffineElement::from_bytes_batch(&cur).map_err(|_| bad())?;
+                                let (ids, commitments) = if sorted {
+                                    (ids, pts)
+                                } else {
+                                    sorted_last_wins(ids.into_iter().zip(pts).collect())
+                                };
+                                return Ok(PathCommitments { ids, commitments });
+                            };
+                            sorted &= ids.last().is_none_or(|last| *last < id);
+                            ids.push(id);
+                            cur.push(b);
+                        }
+                        let cap = hint.max(PIPE_CHUNK);
+                        ids.reserve(cap.saturating_sub(ids.len()));
+                        let mut out = Vec::<AffineElement>::with_capacity(cap);
+                        let any_err = AtomicBool::new(false);
+                        let overflow = std::sync::Mutex::new(Vec::<Part>::new());
+                        let (mut direct_written, mut n_ovf, mut tail) = (0usize, 0usize, None);
+                        {
+                            let mut dst_rem = &mut out.spare_capacity_mut()[..cap];
+                            rayon::in_place_scope(|s| -> Result<(), A::Error> {
+                                loop {
                                     let ch = core::mem::replace(
                                         &mut cur,
                                         Vec::with_capacity(PIPE_CHUNK),
                                     );
-                                    s.spawn(move |_| {
-                                        let r = AffineElement::from_bytes_batch_serial(&ch)
-                                            .map_err(|_| ());
-                                        d.lock().unwrap().push((idx, r));
-                                    });
+                                    let len = ch.len();
+                                    if dst_rem.len() >= len {
+                                        let (d_ch, d_rest) =
+                                            core::mem::take(&mut dst_rem).split_at_mut(len);
+                                        dst_rem = d_rest;
+                                        direct_written += len;
+                                        let err = &any_err;
+                                        s.spawn(move |_| {
+                                            if AffineElement::decode_batch_serial_into(&ch, d_ch)
+                                                .is_err()
+                                            {
+                                                err.store(true, Ordering::Relaxed);
+                                            }
+                                        });
+                                    } else {
+                                        let (idx, d) = (n_ovf, &overflow);
+                                        n_ovf += 1;
+                                        s.spawn(move |_| {
+                                            let r = AffineElement::from_bytes_batch_serial(&ch)
+                                                .map_err(|_| ());
+                                            d.lock().unwrap().push((idx, r));
+                                        });
+                                    }
+                                    while cur.len() < PIPE_CHUNK {
+                                        let Some((id, b)) = map.next_entry::<NodeId, [u8; 32]>()?
+                                        else {
+                                            break;
+                                        };
+                                        sorted &= ids.last().is_none_or(|last| *last < id);
+                                        ids.push(id);
+                                        cur.push(b);
+                                    }
+                                    if cur.len() < PIPE_CHUNK {
+                                        break;
+                                    }
                                 }
+                                if !cur.is_empty() {
+                                    if n_ovf == 0 && dst_rem.len() >= cur.len() {
+                                        let len = cur.len();
+                                        let d_ch = &mut dst_rem[..len];
+                                        direct_written += len;
+                                        if AffineElement::decode_batch_serial_into(&cur, d_ch)
+                                            .is_err()
+                                        {
+                                            any_err.store(true, Ordering::Relaxed);
+                                        }
+                                    } else {
+                                        tail = Some(
+                                            AffineElement::from_bytes_batch_serial(&cur)
+                                                .map_err(|_| ()),
+                                        );
+                                    }
+                                }
+                                Ok(())
+                            })?;
+                        }
+                        if any_err.load(Ordering::Relaxed) {
+                            return Err(bad());
+                        }
+                        // SAFETY: every slot in `out[..direct_written]` was initialized with `Ok` above.
+                        unsafe { out.set_len(direct_written) };
+                        let mut parts = overflow.into_inner().unwrap();
+                        if !parts.is_empty() || tail.is_some() {
+                            parts.sort_unstable_by_key(|(i, _)| *i);
+                            out.reserve(ids.len().saturating_sub(out.len()));
+                            for r in parts.into_iter().map(|(_, r)| r).chain(tail) {
+                                out.extend(r.map_err(|_| bad())?);
                             }
-                            if !cur.is_empty() {
-                                tail = Some(if n_ch == 0 {
-                                    AffineElement::from_bytes_batch(&cur).map_err(|_| ())
-                                } else {
-                                    AffineElement::from_bytes_batch_serial(&cur).map_err(|_| ())
-                                });
-                            }
-                            Ok(())
-                        })?;
-                        let mut parts = dec.into_inner().unwrap();
-                        parts.sort_unstable_by_key(|(i, _)| *i);
-                        let mut out = Vec::with_capacity(ids.len());
-                        for r in parts.into_iter().map(|(_, r)| r).chain(tail) {
-                            out.extend(r.map_err(bad)?);
                         }
                         out
                     }
                     #[cfg(not(feature = "parallel"))]
                     {
-                        let mut bytes = Vec::with_capacity(hint);
+                        let mut bytes = Vec::with_capacity(hint.min(4096));
                         while let Some((id, b)) = map.next_entry::<NodeId, [u8; 32]>()? {
                             sorted &= ids.last().is_none_or(|last| *last < id);
                             ids.push(id);
                             bytes.push(b);
                         }
-                        AffineElement::from_bytes_batch(&bytes).map_err(bad)?
+                        AffineElement::from_bytes_batch(&bytes).map_err(|_| bad())?
                     }
                 };
                 let (ids, commitments) = if sorted {
@@ -342,7 +407,7 @@ mod tests {
         let pts: BTreeMap<_, _> = comms.iter().map(|(&id, c)| (id, c.0.to_bytes())).collect();
         assert_eq!(
             (enc_legacy(&pts), dec_m(&pts).unwrap()),
-            (enc_legacy(&comms), comms)
+            (enc_legacy(&comms), comms.clone())
         );
         let off = (2..u8::MAX)
             .map(|x| {
@@ -362,5 +427,13 @@ mod tests {
                     .contains("invalid element bytes"));
             }
         }
+        // Hostile truncated length header must fail cleanly without pre-allocating gigabytes.
+        assert!(dec_legacy::<PathCommitments>(&u64::MAX.to_le_bytes()).is_err());
+        // Deserializer without size_hint exercises direct + overflow + tail chunks.
+        let json = serde_json::to_string(&comms).unwrap();
+        assert_eq!(
+            serde_json::from_str::<PathCommitments>(&json).unwrap(),
+            comms
+        );
     }
 }

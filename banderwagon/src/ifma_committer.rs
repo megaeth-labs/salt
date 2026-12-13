@@ -259,6 +259,14 @@ impl PlanBuf {
         }
     }
 }
+struct CachedOld {
+    raw: [u8; 64],
+    ox: L5,
+    oy: L5,
+    oxy: L5,
+    odt: L5,
+    fr: Fr,
+}
 #[derive(Default)]
 struct SwTls {
     s: SwScratch,
@@ -269,6 +277,7 @@ struct SwTls {
     idx_v: Vec<usize>,
     sc_v: Vec<Fr>,
     inv_s: Option<InvScratch>,
+    old_cache: Vec<CachedOld>,
 }
 thread_local! { static SW_TLS: RefCell<SwTls> = RefCell::new(SwTls::default()); }
 #[cold]
@@ -569,12 +578,12 @@ fn flush_ed_with_old(
     out_new: &mut [[u8; 64]],
     mut out_dfr: Option<&mut [Fr]>,
     inv_opt: &mut Option<InvScratch>,
+    old_cache: &mut Vec<CachedOld>,
 ) {
-    struct OldEd {
-        ox: L5,
-        oy: L5,
-        zy: L5,
-        zm: u8,
+    enum OldKind {
+        Zero,
+        Const(Fr),
+        Mixed(u32),
     }
     let (ng, need_fr, m, zc) = (deltas.len(), out_dfr.is_some(), fr_mod(), ZERO_COMMITMENT);
     if ng == 0 {
@@ -582,12 +591,41 @@ fn flush_ed_with_old(
     }
     let (mut accs, mut dens) = (Vec::with_capacity(ng), Vec::with_capacity(ng));
     let mut old_ed = Vec::with_capacity(if need_fr { ng } else { 0 });
-    let (zero5, mut all_old_zero) = ([_mm512_setzero_si512(); 5], true);
+    let mut mixed_old: Vec<(L5, L5, L5, u8)> = Vec::new();
+    let zero5 = [_mm512_setzero_si512(); 5];
     for (g, nodes) in node_list.chunks(LANES).enumerate() {
-        let (acc, ox, oy, zm) = if nodes.iter().all(|&j| old[j as usize] == zc) {
-            (deltas[g], zero5, c.one, 0xff)
+        let first = old[nodes[0] as usize];
+        let all_same = nodes.iter().all(|&j| old[j as usize] == first);
+        let (acc, kind) = if all_same && first == zc {
+            (deltas[g], OldKind::Zero)
+        } else if all_same {
+            let ci = if let Some(pos) = old_cache.iter().position(|e| e.raw == first) {
+                pos
+            } else {
+                let rec = [first; LANES];
+                // SAFETY: `rec` holds 8 contiguous 64-byte commitments.
+                let (ox_p, oy_p) = unsafe { load_xy(c, rec.as_ptr()) };
+                let (ox, oy) = (mont_mul(c, &ox_p, &c.r2), mont_mul(c, &oy_p, &c.r2));
+                let oxy = add(c, &ox, &oy);
+                let odt = mont_mul(c, &mont_mul(c, &ox, &oy), &c.d);
+                let fr = crate::Element::hash_commitments_scalar(&[first])[0];
+                if old_cache.len() >= 8 {
+                    old_cache.remove(0);
+                }
+                old_cache.push(CachedOld {
+                    raw: first,
+                    ox,
+                    oy,
+                    oxy,
+                    odt,
+                    fr,
+                });
+                old_cache.len() - 1
+            };
+            let co = &old_cache[ci];
+            let acc = madd_8m(c, &deltas[g], &co.ox, &co.oy, &co.oxy, &co.odt);
+            (acc, OldKind::Const(co.fr))
         } else {
-            all_old_zero = false;
             let (mut rec, mut zm) = ([zc; LANES], 0u8);
             for (l, &j) in nodes.iter().enumerate() {
                 rec[l] = old[j as usize];
@@ -598,16 +636,25 @@ fn flush_ed_with_old(
             let (ox, oy) = (mont_mul(c, &ox_p, &c.r2), mont_mul(c, &oy_p, &c.r2));
             let odt = mont_mul(c, &mont_mul(c, &ox, &oy), &c.d);
             let acc = madd_8m(c, &deltas[g], &ox, &oy, &add(c, &ox, &oy), &odt);
-            (acc, ox, sel(is_zero(&oy), &oy, &c.one), zm)
+            let oy_safe = sel(is_zero(&oy), &oy, &c.one);
+            let mi = mixed_old.len() as u32;
+            mixed_old.push((ox, oy_safe, zero5, zm));
+            (acc, OldKind::Mixed(mi))
         };
         if need_fr {
             let zy = mont_mul(c, &acc.z, &acc.y);
-            dens.push(if all_old_zero {
-                zy
-            } else {
-                mont_mul(c, &zy, &oy)
-            });
-            old_ed.push(OldEd { ox, oy, zy, zm });
+            match kind {
+                OldKind::Mixed(mi) => {
+                    let (_, oy, ref mut slot_zy, _) = mixed_old[mi as usize];
+                    *slot_zy = zy;
+                    dens.push(mont_mul(c, &zy, &oy));
+                    old_ed.push(OldKind::Mixed(mi));
+                }
+                other => {
+                    dens.push(zy);
+                    old_ed.push(other);
+                }
+            }
         } else {
             dens.push(acc.z);
         }
@@ -618,23 +665,31 @@ fn flush_ed_with_old(
     let mut buf8 = [[0u8; 64]; LANES];
     for (g, nodes) in node_list.chunks(LANES).enumerate() {
         let (acc, inv) = (&accs[g], &inv_s.inv[g]);
-        let (inv_z, nfr_p, ofr_p) = if need_fr {
-            let o = &old_ed[g];
-            let izy = if all_old_zero {
-                *inv
-            } else {
-                mont_mul(c, inv, &o.oy)
-            };
-            let (iz, iy) = (mont_mul(c, &izy, &acc.y), mont_mul(c, &izy, &acc.z));
-            let ofp = if o.zm == 0xff {
-                zero5
-            } else {
-                let oz = mont_mul(c, &o.ox, &mont_mul(c, inv, &o.zy));
-                sel(o.zm, &canon(c, &oz), &zero5)
-            };
-            (iz, canon(c, &mont_mul(c, &acc.x, &iy)), ofp)
+        let (inv_z, nfr_p, ofr_arr) = if need_fr {
+            match old_ed[g] {
+                OldKind::Zero => {
+                    let (iz, iy) = (mont_mul(c, inv, &acc.y), mont_mul(c, inv, &acc.z));
+                    (iz, canon(c, &mont_mul(c, &acc.x, &iy)), [Fr::zero(); LANES])
+                }
+                OldKind::Const(fr) => {
+                    let (iz, iy) = (mont_mul(c, inv, &acc.y), mont_mul(c, inv, &acc.z));
+                    (iz, canon(c, &mont_mul(c, &acc.x, &iy)), [fr; LANES])
+                }
+                OldKind::Mixed(mi) => {
+                    let (ref ox, ref oy, ref zy, zm) = mixed_old[mi as usize];
+                    let izy = mont_mul(c, inv, oy);
+                    let (iz, iy) = (mont_mul(c, &izy, &acc.y), mont_mul(c, &izy, &acc.z));
+                    let mut ofr = [Fr::zero(); LANES];
+                    if zm != 0xff {
+                        let oz = mont_mul(c, ox, &mont_mul(c, inv, zy));
+                        let ofp = sel(zm, &canon(c, &oz), &zero5);
+                        store_fr8(c, m, &ofp, &mut ofr);
+                    }
+                    (iz, canon(c, &mont_mul(c, &acc.x, &iy)), ofr)
+                }
+            }
         } else {
-            (*inv, zero5, zero5)
+            (*inv, zero5, [Fr::zero(); LANES])
         };
         let (xp, yp) = (
             canon(c, &mont_mul(c, &acc.x, &inv_z)),
@@ -643,13 +698,10 @@ fn flush_ed_with_old(
         // SAFETY: `buf8` holds 8 contiguous 64-byte records.
         unsafe { store_canon_plain_xy(c, &xp, &yp, buf8.as_mut_ptr()) };
         if let Some(dfr) = out_dfr.as_deref_mut() {
-            let (mut nfr, mut ofr) = ([Fr::zero(); LANES], [Fr::zero(); LANES]);
+            let mut nfr = [Fr::zero(); LANES];
             store_fr8(c, m, &nfr_p, &mut nfr);
-            if old_ed[g].zm != 0xff {
-                store_fr8(c, m, &ofr_p, &mut ofr);
-            }
             for (l, &j) in nodes.iter().enumerate() {
-                (out_new[j as usize], dfr[j as usize]) = (buf8[l], nfr[l] - ofr[l]);
+                (out_new[j as usize], dfr[j as usize]) = (buf8[l], nfr[l] - ofr_arr[l]);
             }
         } else {
             nodes
@@ -718,7 +770,16 @@ pub(crate) unsafe fn commit_add_nodes(
                 .map(|g| sw_to_ed_proj(c, &tls.a.x[g], &tls.a.y[g], tls.a.inf[g]))
                 .collect();
             let dfr = out_dfr.as_deref_mut();
-            flush_ed_with_old(c, &deltas, blk, old, out_new, dfr, &mut tls.inv_s);
+            flush_ed_with_old(
+                c,
+                &deltas,
+                blk,
+                old,
+                out_new,
+                dfr,
+                &mut tls.inv_s,
+                &mut tls.old_cache,
+            );
         }
         multis.sort_unstable_by_key(|b| core::cmp::Reverse(b.0));
         for blk in multis.chunks(BLK_G * LANES) {
@@ -794,7 +855,16 @@ pub(crate) unsafe fn commit_add_nodes(
             }
             let m_nodes: Vec<u32> = blk.iter().map(|&(_, j)| j).collect();
             let dfr = out_dfr.as_deref_mut();
-            flush_ed_with_old(c, &deltas, &m_nodes, old, out_new, dfr, &mut tls.inv_s);
+            flush_ed_with_old(
+                c,
+                &deltas,
+                &m_nodes,
+                old,
+                out_new,
+                dfr,
+                &mut tls.inv_s,
+                &mut tls.old_cache,
+            );
         }
     });
 }
@@ -870,6 +940,36 @@ mod tests {
                 c.commit_add_nodes(&old, &offs, &ps, &scs, false),
                 (exp_c, Vec::new())
             );
+            // Exercise constant-old cache hit, eviction (>8 distinct values), and zero-old chunks.
+            for k in 0..10u64 {
+                let raw = if k == 0 {
+                    Element::zero_commitment()
+                } else {
+                    (g * Fr::from(100 + k)).to_bytes_uncompressed()
+                };
+                let old_c = vec![raw; 11];
+                let offs_c: Vec<u32> = (0..=11).collect();
+                let ps_c: Vec<u8> = (0..11).map(|i| (i % bases.len()) as u8).collect();
+                let scs_c: Vec<Fr> = (0..11).map(|_| Fr::rand(&mut rng)).collect();
+                let base_e = Element::from_bytes_unchecked_uncompressed(raw);
+                let exp_e: Vec<_> = (0..11)
+                    .map(|i| base_e + bases[ps_c[i] as usize] * scs_c[i])
+                    .collect();
+                let exp_c = Element::batch_to_commitments(&exp_e);
+                let exp_fr: Vec<_> = Element::hash_commitments(&exp_c)
+                    .into_iter()
+                    .zip(Element::hash_commitments(&old_c))
+                    .map(|(n, o)| n - o)
+                    .collect();
+                assert_eq!(
+                    c.commit_add_nodes(&old_c, &offs_c, &ps_c, &scs_c, true),
+                    (exp_c.clone(), exp_fr)
+                );
+                assert_eq!(
+                    c.commit_add_nodes(&old_c, &offs_c, &ps_c, &scs_c, false),
+                    (exp_c, Vec::new())
+                );
+            }
         }
     }
 }

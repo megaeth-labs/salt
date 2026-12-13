@@ -65,6 +65,7 @@ fn build_shared_committer() -> Committer {
 /// Records updates to trie node commitments as `(node_id, (old, new))`.
 pub type TrieUpdates = Vec<(NodeId, (CommitmentBytes, CommitmentBytes))>;
 type LevelOutput = (TrieUpdates, Vec<(NodeId, Fr)>);
+type LevelParts = (Vec<TrieUpdates>, Vec<(NodeId, Fr)>);
 type StateUpdateRef<'a> = (&'a SaltKey, &'a (Option<SaltValue>, Option<SaltValue>));
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LevelContractionOp {
@@ -156,10 +157,26 @@ where
             return self.finalize();
         }
         self.flush_pending_cache();
-        let (l3, deltas) = self.update_bucket_subtrees_with_deltas(state_updates, true)?;
-        let (root_hash, mut levels) = self.propagate_levels(deltas, MAIN_TRIE_LEVELS)?;
-        levels.insert(0, l3);
-        let all = parallel_concat(levels, 0);
+        let (mut all_parts, deltas) = self.update_bucket_subtrees_parts(state_updates, true)?;
+        let (root_hash, lvl_parts) = self.propagate_levels_parts(deltas, MAIN_TRIE_LEVELS)?;
+        all_parts.extend(lvl_parts);
+        all_parts.retain(|p| !p.is_empty());
+        let all = if all_parts.is_empty() {
+            Vec::new()
+        } else if all_parts.len() == 1 {
+            all_parts.pop().unwrap()
+        } else if num_threads!() <= 1 {
+            let mut it = all_parts.into_iter();
+            let mut out = it.next().unwrap();
+            let extra: usize = it.as_slice().iter().map(Vec::len).sum();
+            out.reserve(extra);
+            for p in it {
+                out.extend_from_slice(&p);
+            }
+            out
+        } else {
+            parallel_concat(all_parts, 0)
+        };
         if all.len() >= 4096 {
             let (cs, base) = (self.par_batch_size(all.len()), self.pending_cache.len());
             self.pending_cache.reserve(all.len());
@@ -180,22 +197,22 @@ where
         }
         Ok((root_hash, all))
     }
-    fn propagate_levels(
+    fn propagate_levels_parts(
         &self,
         mut deltas: Vec<(NodeId, Fr)>,
         start: usize,
     ) -> Result<(ScalarBytes, Vec<TrieUpdates>), <Store as TrieReader>::Error> {
-        let mut levels = Vec::with_capacity(start);
+        let mut parts = Vec::with_capacity(start * 4);
         for level in (0..start - 1).rev() {
-            let (lu, next) = self.update_internal_from_deltas(deltas, level > 0)?;
-            levels.push(lu);
+            let (lu_parts, next) = self.update_internal_from_deltas_parts(deltas, level > 0)?;
+            parts.extend(lu_parts);
             deltas = next;
         }
-        let root_c = match levels.last().and_then(|v| v.last()) {
+        let root_c = match parts.iter().rev().find_map(|v| v.last()) {
             Some(&(0, (_, c))) => c,
             _ => self.commitment(0)?,
         };
-        Ok((hash_commitment(root_c), levels))
+        Ok((hash_commitment(root_c), parts))
     }
     fn propagate_main_trie(
         &self,
@@ -203,9 +220,9 @@ where
         deltas: Vec<(NodeId, Fr)>,
         start: usize,
     ) -> Result<ScalarBytes, <Store as TrieReader>::Error> {
-        let (root_hash, levels) = self.propagate_levels(deltas, start)?;
-        acc.reserve(levels.iter().map(Vec::len).sum());
-        levels.into_iter().for_each(|lu| acc.extend(lu));
+        let (root_hash, parts) = self.propagate_levels_parts(deltas, start)?;
+        acc.reserve(parts.iter().map(Vec::len).sum());
+        parts.into_iter().for_each(|lu| acc.extend(lu));
         Ok(root_hash)
     }
     fn apply_updates_to_caches(&mut self, updates: TrieUpdates) {
@@ -233,6 +250,14 @@ where
         state_updates: &StateUpdates,
         need_l3: bool,
     ) -> Result<LevelOutput, <Store as TrieReader>::Error> {
+        let (parts, deltas) = self.update_bucket_subtrees_parts(state_updates, need_l3)?;
+        Ok((parallel_concat(parts, 0), deltas))
+    }
+    fn update_bucket_subtrees_parts(
+        &mut self,
+        state_updates: &StateUpdates,
+        need_l3: bool,
+    ) -> Result<LevelParts, <Store as TrieReader>::Error> {
         if state_updates.data.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -242,7 +267,7 @@ where
                 .expect("meta valid")
                 .capacity
         };
-        let mut sc_map: BTreeMap<BucketId, SubtrieChangeInfo> = state_updates
+        let sc_map: FxHashMap<BucketId, SubtrieChangeInfo> = state_updates
             .data
             .range(METADATA_KEYS_RANGE)
             .map(|(k, (o, n))| {
@@ -252,41 +277,56 @@ where
                 (bid, sc)
             })
             .collect();
+        let had_meta_changes = !sc_map.is_empty();
         let (mut entries, mut uncached, mut has_exp, mut last_bid) = (
             Vec::with_capacity(state_updates.data.len()),
             Vec::new(),
             false,
             u32::MAX,
         );
-        for (k, v) in &state_updates.data {
-            entries.push((k, v));
-            let bid = k.bucket_id();
-            if bid != last_bid && bid >= NUM_META_BUCKETS as BucketId {
-                last_bid = bid;
-                if !sc_map.contains_key(&bid) {
-                    if let Some(&cap) = self.bucket_capacity_cache.get(&bid) {
-                        has_exp |= cap > min_b;
-                    } else {
-                        uncached.push(bid);
+        if sc_map.is_empty() && self.bucket_capacity_cache.is_empty() {
+            for (k, v) in &state_updates.data {
+                entries.push((k, v));
+                let bid = k.bucket_id();
+                if bid != last_bid && bid >= NUM_META_BUCKETS as BucketId {
+                    last_bid = bid;
+                    uncached.push(bid);
+                }
+            }
+        } else {
+            for (k, v) in &state_updates.data {
+                entries.push((k, v));
+                let bid = k.bucket_id();
+                if bid != last_bid && bid >= NUM_META_BUCKETS as BucketId {
+                    last_bid = bid;
+                    if !sc_map.contains_key(&bid) {
+                        if let Some(&cap) = self.bucket_capacity_cache.get(&bid) {
+                            has_exp |= cap > min_b;
+                        } else {
+                            uncached.push(bid);
+                        }
                     }
                 }
             }
         }
-        let read_lvls = |c: &[BucketId]| {
-            c.iter()
-                .map(|&b| self.store.get_subtree_levels(b).map(|l| l as u8))
-                .collect::<Result<Vec<_>, _>>()
-        };
-        let ulevels: Vec<u8> = if uncached.len() >= 256 {
-            let parts = chunks!(uncached, self.par_batch_size(uncached.len()))
-                .map(read_lvls)
-                .collect::<Result<Vec<_>, _>>()?;
-            parallel_concat(parts, 0)
+        let mut ulevels = vec![0u8; uncached.len()];
+        if uncached.len() >= 256 && num_threads!() > 1 {
+            let bs = self.par_batch_size(uncached.len());
+            chunks!(uncached, bs)
+                .zip(chunks_mut!(ulevels, bs))
+                .try_for_each(|(c, dst)| -> Result<(), <Store as TrieReader>::Error> {
+                    for (&b, d) in c.iter().zip(dst.iter_mut()) {
+                        *d = self.store.get_subtree_levels(b)? as u8;
+                    }
+                    Ok(())
+                })?;
         } else {
-            read_lvls(&uncached)?
-        };
+            for (&b, d) in uncached.iter().zip(ulevels.iter_mut()) {
+                *d = self.store.get_subtree_levels(b)? as u8;
+            }
+        }
         if sc_map.is_empty() && !has_exp && ulevels.iter().all(|&l| l <= 1) {
-            return self.update_leaf_nodes(
+            return self.update_leaf_nodes_parts(
                 &entries,
                 |k| k.bucket_id() as NodeId + STARTING_NODE_ID[MAIN_TRIE_LEVELS - 1],
                 need_l3,
@@ -295,16 +335,18 @@ where
         let (mut uncomputed, mut extra): (TrieUpdates, [TrieUpdates; MAX_SUBTREE_LEVELS]) =
             Default::default();
         let (mut exp_kvs, mut non_exp_kvs) = (
-            Vec::with_capacity(entries.len()),
+            Vec::with_capacity(entries.len() / 8),
             Vec::with_capacity(entries.len()),
         );
-        let (mut need_handle, mut last_bid, mut is_exp, mut cur_cap, mut cur_u) =
-            (FxHashSet::default(), u32::MAX, false, min_b, 0usize);
+        let mut triggers: [FxHashMap<BucketId, SubtrieChangeInfo>; MAX_SUBTREE_LEVELS] =
+            Default::default();
+        let (mut need_handle, mut has_exp_work, mut last_bid, mut is_exp, mut cur_cap, mut cur_u) =
+            (FxHashSet::default(), false, u32::MAX, false, min_b, 0usize);
         for (k, v) in entries {
             let bid = k.bucket_id();
             if last_bid != bid && bid >= NUM_META_BUCKETS as BucketId {
                 last_bid = bid;
-                if let Some(&sc) = sc_map.get(&bid) {
+                if let Some(&sc) = had_meta_changes.then(|| sc_map.get(&bid)).flatten() {
                     self.cache.insert(sc.old_id, self.commitment(sc.root_id)?);
                     (is_exp, cur_cap) = (true, sc.new_cap);
                     if sc.new_cap > sc.old_cap {
@@ -342,10 +384,10 @@ where
                         });
                     is_exp = cur_cap > min_b;
                     if is_exp {
-                        need_handle.insert(bid);
+                        has_exp_work = true;
                         let sc = SubtrieChangeInfo::new(bid, cur_cap, cur_cap);
                         self.cache.insert(sc.old_id, self.commitment(sc.root_id)?);
-                        sc_map.insert(bid, sc);
+                        triggers[sc.new_lvl].insert(bid, sc);
                     }
                 }
             }
@@ -355,14 +397,12 @@ where
                 exp_kvs.push((k, v));
             }
         }
-        let mut triggers: [FxHashMap<BucketId, SubtrieChangeInfo>; MAX_SUBTREE_LEVELS] =
-            Default::default();
-        let (mut trie_u, mut l3_d) = self.update_leaf_nodes(
+        let (mut non_exp_parts, mut l3_d) = self.update_leaf_nodes_parts(
             &non_exp_kvs,
             |k| k.bucket_id() as NodeId + STARTING_NODE_ID[MAIN_TRIE_LEVELS - 1],
             need_l3,
         )?;
-        let non_exp_len = trie_u.len();
+        let mut trie_u = Vec::new();
         for (&bid, &sc) in &sc_map {
             if sc.new_cap < sc.old_cap {
                 let base = (bid as NodeId) << BUCKET_SLOT_BITS;
@@ -391,6 +431,7 @@ where
                 need_handle.insert(bid);
             }
             if need_handle.contains(&bid) {
+                has_exp_work = true;
                 triggers[sc.new_lvl].insert(bid, sc);
                 if sc.old_lvl > sc.new_lvl {
                     triggers[sc.old_lvl].insert(bid, sc);
@@ -402,24 +443,31 @@ where
                 ));
             }
         }
-        let mut sub_c = if need_handle.is_empty() {
-            vec![]
+        let leaf_lvl = MAX_SUBTREE_LEVELS - 1;
+        let want_leaf_fr = triggers[leaf_lvl].is_empty()
+            && extra[leaf_lvl].is_empty()
+            && triggers[..leaf_lvl].iter().any(|t| !t.is_empty());
+        let (mut sub_c, mut sub_d) = if !has_exp_work {
+            (vec![], vec![])
         } else {
             self.update_leaf_nodes(
                 &exp_kvs,
                 |k| {
                     ((k.bucket_id() as NodeId) << BUCKET_SLOT_BITS)
                         + (k.slot_id() >> 8)
-                        + STARTING_NODE_ID[MAX_SUBTREE_LEVELS - 1]
+                        + STARTING_NODE_ID[leaf_lvl]
                 },
-                false,
+                want_leaf_fr,
             )?
-            .0
         };
+        let mut fused_l3_d = Vec::new();
         for level in (0..MAX_SUBTREE_LEVELS).rev() {
+            let direct_fr = !sub_d.is_empty() && extra[level].is_empty();
             if !triggers[level].is_empty() {
                 let mut next = Vec::with_capacity(sub_c.len());
+                let mut d_it = sub_d.into_iter();
                 for (nid, (o, n)) in sub_c {
+                    let df = direct_fr.then(|| d_it.next().unwrap().1);
                     match triggers[level].get(&((nid >> BUCKET_SLOT_BITS) as BucketId)) {
                         Some(sc) if sc.new_lvl == level => {
                             assert_eq!(sc.new_id, nid);
@@ -427,55 +475,110 @@ where
                                 sc.root_id,
                                 (self.commitment(sc.root_id).expect("root exists"), n),
                             ));
+                            if let Some(f) = df {
+                                if need_l3 && sc.old_lvl == sc.new_lvl {
+                                    fused_l3_d.push((sc.root_id, f));
+                                }
+                            }
                         }
                         Some(sc) => next.push((nid, (default_commitment(sc.old_id), n))),
                         None => next.push((nid, (o, n))),
                     }
                 }
                 sub_c = next;
+                sub_d = Vec::new();
             }
             sub_c.extend(&extra[level]);
             trie_u.extend(&sub_c);
             if level == 0 || triggers[..level].iter().all(|t| t.is_empty()) {
                 break;
             }
-            let d = self.updates_to_deltas(&sub_c);
-            sub_c = self
-                .update_internal_from_deltas(d, false)
-                .expect("subtrie internal")
-                .0;
+            let d = if direct_fr && !sub_d.is_empty() {
+                core::mem::take(&mut sub_d)
+            } else {
+                self.updates_to_deltas(&sub_c)
+            };
+            let next_lvl = level - 1;
+            let want_next_fr = extra[next_lvl].is_empty()
+                && ((need_l3 && !had_meta_changes && !triggers[next_lvl].is_empty())
+                    || (triggers[next_lvl].is_empty()
+                        && triggers[..next_lvl].iter().any(|t| !t.is_empty())));
+            (sub_c, sub_d) = self
+                .update_internal_from_deltas(d, want_next_fr)
+                .expect("subtrie internal");
         }
         trie_u.extend(uncomputed);
-        if need_l3 && trie_u.len() > non_exp_len {
-            let extra_l3 = Self::drop_updates_below_level(&trie_u[non_exp_len..], MAIN_TRIE_LEVELS);
-            l3_d.extend(self.updates_to_deltas(&extra_l3));
+        if need_l3 && !trie_u.is_empty() {
+            if !had_meta_changes
+                && fused_l3_d.len()
+                    == Self::drop_updates_below_level(&trie_u, MAIN_TRIE_LEVELS).len()
+            {
+                l3_d.extend(fused_l3_d);
+            } else {
+                let extra_l3 = Self::drop_updates_below_level(&trie_u, MAIN_TRIE_LEVELS);
+                l3_d.extend(self.updates_to_deltas(&extra_l3));
+            }
         }
-        Ok((trie_u, l3_d))
+        if !trie_u.is_empty() {
+            non_exp_parts.push(trie_u);
+        }
+        Ok((non_exp_parts, l3_d))
     }
-    /// Runs `run_chunk` over `target_id`-aligned chunks of `items` in parallel and concatenates results.
-    fn eval_chunks<T: Sync>(
+    /// Runs `run_chunk` over `target_id`-aligned chunks of `items` in parallel, keeping update parts un-concatenated.
+    fn eval_chunks_parts<T: Sync>(
         &self,
         items: &[T],
         target_id: impl Fn(&T) -> NodeId + Sync,
         need_fr: bool,
+        many_nodes: bool,
         run_chunk: impl Fn(&[T]) -> Result<LevelOutput, <Store as TrieReader>::Error> + Sync,
-    ) -> Result<LevelOutput, <Store as TrieReader>::Error> {
+    ) -> Result<LevelParts, <Store as TrieReader>::Error> {
         if items.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
+        let nt = num_threads!();
+        if nt <= 1 {
+            if items.len() < 32_768 {
+                let (u, f) = run_chunk(items)?;
+                return Ok((vec![u], f));
+            }
+            // Split large single-thread batches into L3-resident chunks (avoids 40 MiB working-set spill).
+            let chunks = aligned_chunks_by(items, items.len().div_ceil(4), &target_id);
+            let (mut us, mut fs) = (Vec::with_capacity(chunks.len()), Vec::new());
+            for r in chunks {
+                let (u, f) = run_chunk(&items[r])?;
+                us.push(u);
+                if need_fr {
+                    fs.extend(f);
+                }
+            }
+            return Ok((us, fs));
+        }
+        if items.len() <= self.min_par_batch_size {
+            let (u, f) = run_chunk(items)?;
+            return Ok((vec![u], f));
+        }
+        let target_chunks = if !many_nodes && items.len() < 131_072 {
+            nt
+        } else if many_nodes && items.len() >= 16_384 {
+            (4 * nt).min(64)
+        } else {
+            (2 * nt).min(64)
+        };
         let bs = self
-            .par_batch_size(items.len())
-            .max(items.len().div_ceil(2 * num_threads!()));
+            .min_par_batch_size
+            .max(items.len().div_ceil(target_chunks));
         let chunks = aligned_chunks_by(items, bs, &target_id);
         if chunks.len() == 1 {
-            return run_chunk(&items[chunks[0].clone()]);
+            let (u, f) = run_chunk(&items[chunks[0].clone()])?;
+            return Ok((vec![u], f));
         }
         let parts = iter!(chunks)
             .map(|r| run_chunk(&items[r.clone()]))
             .collect::<Result<Vec<_>, _>>()?;
         let (us, fs): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
         Ok((
-            parallel_concat(us, 0),
+            us,
             if need_fr {
                 parallel_concat(fs, 0)
             } else {
@@ -489,11 +592,21 @@ where
         to_id: N,
         need_fr: bool,
     ) -> Result<LevelOutput, <Store as TrieReader>::Error> {
+        let (us, fs) = self.update_leaf_nodes_parts(su, to_id, need_fr)?;
+        Ok((parallel_concat(us, 0), fs))
+    }
+    fn update_leaf_nodes_parts<N: Fn(&SaltKey) -> NodeId + Sync + Send>(
+        &self,
+        su: &[StateUpdateRef],
+        to_id: N,
+        need_fr: bool,
+    ) -> Result<LevelParts, <Store as TrieReader>::Error> {
         let empty = *EMPTY_SLOT_FR;
-        self.eval_chunks(
+        self.eval_chunks_parts(
             su,
             |(k, _)| to_id(k),
             need_fr,
+            true,
             |slice| {
                 let mut vals = Vec::with_capacity(slice.len() * 2);
                 for &(_, (o, n)) in slice {
@@ -535,20 +648,49 @@ where
     }
     fn update_internal_from_deltas(
         &self,
-        mut cd: Vec<(NodeId, Fr)>,
+        cd: Vec<(NodeId, Fr)>,
         need_fr: bool,
     ) -> Result<LevelOutput, <Store as TrieReader>::Error> {
-        if cd.windows(2).any(|w| w[0].0 > w[1].0) {
+        let (us, fs) = self.update_internal_from_deltas_parts(cd, need_fr)?;
+        Ok((parallel_concat(us, 0), fs))
+    }
+    fn update_internal_from_deltas_parts(
+        &self,
+        mut cd: Vec<(NodeId, Fr)>,
+        need_fr: bool,
+    ) -> Result<LevelParts, <Store as TrieReader>::Error> {
+        let unsorted = if cd.len() >= 65_536 && num_threads!() > 1 {
+            let cs = cd.len().div_ceil(num_threads!());
+            chunks!(cd, cs).enumerate().any(|(i, c)| {
+                c.windows(2).any(|w| w[0].0 > w[1].0) || (i > 0 && cd[i * cs - 1].0 > c[0].0)
+            })
+        } else {
+            cd.windows(2).any(|w| w[0].0 > w[1].0)
+        };
+        if unsorted {
             if cd.len() <= self.min_par_batch_size {
                 cd.sort_unstable_by_key(|&(id, _)| id);
             } else {
                 sort_unstable_by_key!(cd, |&(id, _)| id);
             }
         }
-        self.eval_chunks(
+        // Probe density of parent nodes: dense levels (~200-256 terms/node) benefit from 1 chunk/thread
+        // so `commit_add_nodes` keeps a larger group count (`g_cnt`) and smaller base stripe.
+        let probe = cd.len().min(512);
+        let (mut distinct, mut prev_p) = (0usize, NodeId::MAX);
+        for &(id, _) in &cd[..probe] {
+            let p = get_parent_node(&id);
+            if p != prev_p {
+                prev_p = p;
+                distinct += 1;
+            }
+        }
+        let many_nodes = distinct >= 16;
+        self.eval_chunks_parts(
             &cd,
             |(id, _)| get_parent_node(id),
             need_fr,
+            many_nodes,
             |slice| {
                 let mut csr = CsrBatch::with_capacity(slice.len());
                 for &(id, s) in slice {

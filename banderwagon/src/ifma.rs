@@ -58,7 +58,9 @@ impl PtL {
     }
 }
 pub(crate) fn available() -> bool {
-    std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512ifma")
+    std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512ifma")
+        && std::is_x86_feature_detected!("avx2")
 }
 pub(crate) fn decoder() -> Option<LaneDecoder> {
     fn checked(xs: &[[[u64; 4]; CHUNK]]) -> Vec<ChunkDecode> {

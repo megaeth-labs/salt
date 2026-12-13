@@ -261,6 +261,15 @@ impl AffineElement {
         b.reverse();
         b
     }
+    /// Decodes compressed points on the calling thread directly into uninitialized output slots.
+    #[doc(hidden)]
+    pub fn decode_batch_serial_into(
+        bytes: &[[u8; 32]],
+        out: &mut [core::mem::MaybeUninit<Self>],
+    ) -> Result<(), SerializationError> {
+        assert_eq!(bytes.len(), out.len());
+        Element::decode_task_into(bytes, out)
+    }
     /// Decodes compressed points on the calling thread using IFMA lanes without spawning Rayon tasks.
     pub fn from_bytes_batch_serial(bytes: &[[u8; 32]]) -> Result<Vec<Self>, SerializationError> {
         let mut pts = Vec::<Self>::with_capacity(bytes.len());

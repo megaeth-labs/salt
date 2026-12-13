@@ -68,17 +68,97 @@ pub(crate) unsafe fn store_canonical_xy(c: &Ctx, x: &L5, y: &L5, inv: &L5, out: 
     // SAFETY: caller vouches for 8 consecutive 64-byte output records.
     unsafe { store_canon_plain_xy(c, &xp, &yp, out) };
 }
+/// Transposes 4 ZMM word vectors (8 lanes) into 8 contiguous 32-byte little-endian AVX2 stores.
 #[inline]
-#[target_feature(enable = "avx512f,avx512ifma")]
-pub(crate) fn store_fr8(c: &Ctx, m: &FrMod, u_plain: &L5, out: &mut [Fr]) {
-    let w = store_limbs4(&canon_mod(
-        c.mask,
-        &m.p,
-        &mont_mul_mod(c.mask, &m.p, m.n0, u_plain, &m.k),
-    ));
+#[target_feature(enable = "avx512f,avx2")]
+unsafe fn store_words4_le(w: &[__m512i; 4], out: *mut u8) {
+    let t0 = _mm512_unpacklo_epi64(w[0], w[1]);
+    let t1 = _mm512_unpackhi_epi64(w[0], w[1]);
+    let t2 = _mm512_unpacklo_epi64(w[2], w[3]);
+    let t3 = _mm512_unpackhi_epi64(w[2], w[3]);
+    let (lo0, hi0) = (
+        _mm512_castsi512_si256(t0),
+        _mm512_extracti64x4_epi64::<1>(t0),
+    );
+    let (lo1, hi1) = (
+        _mm512_castsi512_si256(t1),
+        _mm512_extracti64x4_epi64::<1>(t1),
+    );
+    let (lo2, hi2) = (
+        _mm512_castsi512_si256(t2),
+        _mm512_extracti64x4_epi64::<1>(t2),
+    );
+    let (lo3, hi3) = (
+        _mm512_castsi512_si256(t3),
+        _mm512_extracti64x4_epi64::<1>(t3),
+    );
+    let rows = [
+        _mm256_permute2x128_si256::<0x20>(lo0, lo2),
+        _mm256_permute2x128_si256::<0x20>(lo1, lo3),
+        _mm256_permute2x128_si256::<0x31>(lo0, lo2),
+        _mm256_permute2x128_si256::<0x31>(lo1, lo3),
+        _mm256_permute2x128_si256::<0x20>(hi0, hi2),
+        _mm256_permute2x128_si256::<0x20>(hi1, hi3),
+        _mm256_permute2x128_si256::<0x31>(hi0, hi2),
+        _mm256_permute2x128_si256::<0x31>(hi1, hi3),
+    ];
     for l in 0..8 {
-        out[l] = Fr::new_unchecked(BigInt([w[0][l], w[1][l], w[2][l], w[3][l]]));
+        // SAFETY: caller guarantees `out` has `8 * 32 = 256` writable bytes.
+        unsafe { _mm256_storeu_si256(out.add(l * 32) as *mut _, rows[l]) };
     }
+}
+/// Transposes 4 ZMM word vectors (8 lanes) into 8 contiguous 32-byte big-endian AVX2 stores.
+#[inline]
+#[target_feature(enable = "avx512f,avx2")]
+unsafe fn store_words4_be(w: &[__m512i; 4], out: *mut u8) {
+    let shuf = _mm256_setr_epi8(
+        7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13,
+        12, 11, 10, 9, 8,
+    );
+    let t0 = _mm512_unpacklo_epi64(w[3], w[2]);
+    let t1 = _mm512_unpackhi_epi64(w[3], w[2]);
+    let t2 = _mm512_unpacklo_epi64(w[1], w[0]);
+    let t3 = _mm512_unpackhi_epi64(w[1], w[0]);
+    let (lo0, hi0) = (
+        _mm512_castsi512_si256(t0),
+        _mm512_extracti64x4_epi64::<1>(t0),
+    );
+    let (lo1, hi1) = (
+        _mm512_castsi512_si256(t1),
+        _mm512_extracti64x4_epi64::<1>(t1),
+    );
+    let (lo2, hi2) = (
+        _mm512_castsi512_si256(t2),
+        _mm512_extracti64x4_epi64::<1>(t2),
+    );
+    let (lo3, hi3) = (
+        _mm512_castsi512_si256(t3),
+        _mm512_extracti64x4_epi64::<1>(t3),
+    );
+    let rows = [
+        _mm256_permute2x128_si256::<0x20>(lo0, lo2),
+        _mm256_permute2x128_si256::<0x20>(lo1, lo3),
+        _mm256_permute2x128_si256::<0x31>(lo0, lo2),
+        _mm256_permute2x128_si256::<0x31>(lo1, lo3),
+        _mm256_permute2x128_si256::<0x20>(hi0, hi2),
+        _mm256_permute2x128_si256::<0x20>(hi1, hi3),
+        _mm256_permute2x128_si256::<0x31>(hi0, hi2),
+        _mm256_permute2x128_si256::<0x31>(hi1, hi3),
+    ];
+    for l in 0..8 {
+        let be = _mm256_shuffle_epi8(rows[l], shuf);
+        // SAFETY: caller guarantees `out` has `8 * 32 = 256` writable bytes.
+        unsafe { _mm256_storeu_si256(out.add(l * 32) as *mut _, be) };
+    }
+}
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma,avx2")]
+pub(crate) fn store_fr8(c: &Ctx, m: &FrMod, u_plain: &L5, out: &mut [Fr]) {
+    debug_assert!(out.len() >= 8);
+    let prod = mont_mul_mod(c.mask, &m.p, m.n0, u_plain, &m.k);
+    let w = limbs_to_words(&canon_mod(c.mask, &m.p, &prod));
+    // SAFETY: `Fr` is 32-byte `BigInt([u64; 4])` (asserted above) and `out.len() >= 8`.
+    unsafe { store_words4_le(&w, out.as_mut_ptr().cast()) };
 }
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
@@ -258,7 +338,7 @@ fn ark_to_plain_mod(mask: __m512i, p: &L5, n0: __m512i, a: &L5) -> L5 {
     canon_mod(mask, p, &mont_reduce(mask, p, n0, s))
 }
 /// Encodes affine points to canonical 32-byte big-endian compressed form, 8 lanes at a time.
-#[target_feature(enable = "avx512f,avx512ifma")]
+#[target_feature(enable = "avx512f,avx512ifma,avx2")]
 pub(crate) fn batch_to_bytes(elements: &[EdwardsAffine], out: &mut [[u8; 32]]) {
     assert!(elements.len().is_multiple_of(8) && out.len() == elements.len());
     let c = context();
@@ -273,13 +353,9 @@ pub(crate) fn batch_to_bytes(elements: &[EdwardsAffine], out: &mut [[u8; 32]]) {
             ark_to_plain_mod(c.mask, &c.p, c.n0, &x_ark),
             ark_to_plain_mod(c.mask, &c.p, c.n0, &y_ark),
         );
-        let words = store_limbs4(&sel(!is_positive(c, &yp), &xp, &neg_canon(c, &xp)));
-        for l in 0..8 {
-            let dst = &mut out[8 * g + l];
-            (0..4).for_each(|i| {
-                dst[i * 8..(i + 1) * 8].copy_from_slice(&words[3 - i][l].to_be_bytes())
-            });
-        }
+        let w = limbs_to_words(&sel(!is_positive(c, &yp), &xp, &neg_canon(c, &xp)));
+        // SAFETY: `8 * g + 8 <= out.len()`, each `[u8; 32]` is 32 bytes.
+        unsafe { store_words4_be(&w, out.as_mut_ptr().add(8 * g).cast()) };
     }
 }
 /// Normalizes projective points to affine in 8-lane IFMA (matching `EdwardsProjective::normalize_batch`).
@@ -399,7 +475,7 @@ pub(crate) fn fr_from_le_bytes_batch(bytes: &[[u8; 32]], out: &mut [Fr]) {
     }
 }
 /// Serializes `Fr` elements to canonical 32-byte little-endian form, 8 lanes at a time.
-#[target_feature(enable = "avx512f,avx512ifma")]
+#[target_feature(enable = "avx512f,avx512ifma,avx2")]
 pub(crate) fn fr_to_le_bytes_batch(scalars: &[Fr], out: &mut [[u8; 32]]) {
     assert_eq!(out.len(), scalars.len());
     let (c, m, bulk) = (context(), fr_mod(), scalars.len() & !7);
@@ -408,12 +484,14 @@ pub(crate) fn fr_to_le_bytes_batch(scalars: &[Fr], out: &mut [[u8; 32]]) {
         let h = core::array::from_fn(|l| unsafe {
             _mm256_loadu_si256(scalars.as_ptr().add(8 * g + l) as *const _)
         });
-        let v = words_to_limbs(c, &transpose4(&h));
-        let w = store_limbs4(&ark_to_plain_mod(c.mask, &m.p, m.n0, &v));
-        for l in 0..8 {
-            let dst = &mut out[8 * g + l];
-            (0..4).for_each(|i| dst[i * 8..(i + 1) * 8].copy_from_slice(&w[i][l].to_le_bytes()));
-        }
+        let w = limbs_to_words(&ark_to_plain_mod(
+            c.mask,
+            &m.p,
+            m.n0,
+            &words_to_limbs(c, &transpose4(&h)),
+        ));
+        // SAFETY: `8 * g + 8 <= bulk <= out.len()`, each `[u8; 32]` is 32 bytes.
+        unsafe { store_words4_le(&w, out.as_mut_ptr().add(8 * g).cast()) };
     }
     for i in bulk..scalars.len() {
         let w = scalars[i].into_bigint().0;
