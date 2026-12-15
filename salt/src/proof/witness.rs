@@ -7,7 +7,7 @@
 
 use crate::types::{bucket_id_from_metadata_key, METADATA_KEYS_RANGE};
 use crate::{
-    constant::MIN_BUCKET_SIZE,
+    constant::{MIN_BUCKET_SIZE, NUM_META_BUCKETS},
     proof::salt_witness::SaltWitness,
     proof::ProofError,
     state::{hasher, state::EphemeralSaltState},
@@ -16,7 +16,7 @@ use crate::{
 };
 use core::ops::{Range, RangeInclusive};
 use hashbrown::HashMap;
-use std::{collections::BTreeMap, format, string::String, vec, vec::Vec};
+use std::{collections::BTreeMap, format, vec, vec::Vec};
 
 /// A cryptographic witness enabling stateless validation and execution.
 ///
@@ -156,8 +156,10 @@ impl From<SaltWitness> for Witness {
             counter.observe(*salt_key, value.is_some());
 
             if let Some(salt_value) = value {
-                let plain_key = salt_value.key().to_vec();
-                direct_lookup_tbl.insert(plain_key, *salt_key);
+                if salt_value.data_len() <= MAX_SALT_VALUE_BYTES {
+                    let plain_key = salt_value.key().to_vec();
+                    direct_lookup_tbl.insert(plain_key, *salt_key);
+                }
             }
         }
         let used_slots = counter.finish();
@@ -216,7 +218,6 @@ impl Witness {
         Store: StateReader + TrieReader,
     {
         let mut witnessed_keys = vec![];
-        let mut direct_lookup_tbl = HashMap::new();
 
         witnessed_keys.extend(bucket_ids.into_iter().map(bucket_metadata_key));
 
@@ -235,10 +236,8 @@ impl Witness {
                 if let Some((slot_id, _)) =
                     state.shi_find(bucket_id, metadata.nonce, metadata.capacity, plain_key)?
                 {
-                    // Key exists: Record the mapping in the lookup table and
-                    // directly witness the salt key for inclusion proof
+                    // Key exists: directly witness the salt key for inclusion proof
                     let salt_key = SaltKey::from((bucket_id, slot_id));
-                    direct_lookup_tbl.insert(plain_key.clone(), salt_key);
                     witnessed_keys.push(salt_key);
                 } else {
                     // Key doesn't exist: Perform a full search to capture all
@@ -262,7 +261,6 @@ impl Witness {
                         Some((slot_id, _)) if new_value.is_some() => {
                             // Update operation: witness the old state (same as lookups)
                             let salt_key = SaltKey::from((bucket_id, slot_id));
-                            direct_lookup_tbl.insert(plain_key.clone(), salt_key);
                             witnessed_keys.push(salt_key);
                             None
                         }
@@ -298,9 +296,16 @@ impl Witness {
             reason: format!("{e:?}"),
         })?;
 
+        let salt_witness = SaltWitness::create(&witnessed_keys, store)?;
+        let direct_lookup_tbl = salt_witness
+            .kvs
+            .range(SaltKey::from((NUM_META_BUCKETS as BucketId, 0))..)
+            .filter_map(|(&salt_key, val)| val.as_ref().map(|v| (v.key().to_vec(), salt_key)))
+            .collect();
+
         Ok(Witness {
             direct_lookup_tbl,
-            salt_witness: SaltWitness::create(&witnessed_keys, store)?,
+            salt_witness,
             used_slots: HashMap::new(),
         })
     }
@@ -316,51 +321,77 @@ impl Witness {
 
     /// Verifies the proof's integrity and validates key locations.
     ///
-    /// This method performs a two-phase verification process:
+    /// 1. Verifies the underlying [`SaltWitness`] proof, key/level bounds, metadata validity, and
+    ///    capacity binding.
+    /// 2. Verifies that every non-meta occupied slot holds a plain key hashing to that bucket and
+    ///    forms a strict bijection with `direct_lookup_tbl` (rejecting wrong buckets, duplicate
+    ///    plain keys, and missing/extra lookup entries).
     ///
-    /// 1. **Cryptographic Proof Verification**: Validates the underlying SALT
-    ///    witness proof against the [`state_root()`](Self::state_root) to ensure the proof is
-    ///    cryptographically sound and the claimed key-value pairs are authentic.
+    /// # Security Warning
     ///
-    /// 2. **Key Location Verification**: For each plain key in the proof, verifies
-    ///    that it can be found exactly at the claimed salt key location.
+    /// Leaf commitments hash `key || value` without a length delimiter (`kv_hash = blake3(key ||
+    /// value)`). If an adversarial witness provider finds a re-split `SaltValue(key', rem || val)`
+    /// with `bucket_id(key') == bucket_id(key)` (a 24-bit collision), it passes this method while
+    /// hiding `key` or fabricating a prefix entry.
     ///
-    /// # Returns
-    ///
-    /// * `Ok(())` - If both cryptographic proof and key locations are valid
-    /// * `Err(ProofError)` - If verification fails due to:
-    ///   - Invalid cryptographic proof
-    ///   - Incorrect lookup table
-    ///   - Missing root commitment in witness
+    /// Security-sensitive callers **must** use [`Witness::verify_with`] with a split-unambiguous
+    /// `(key_len, value_len)` policy — for example, EVM's
+    /// `matches!((k.len(), v.len()), (20, 40 | 72) | (52, 32))` — or enforce an equivalent check
+    /// before consuming the witness.
     pub fn verify(&self) -> Result<(), ProofError> {
+        self.verify_with(|_, _| true)
+    }
+
+    /// Verifies the proof's integrity, key locations, and a caller-supplied plain key/value policy.
+    ///
+    /// Performs the same checks as [`Witness::verify`] and additionally invokes
+    /// `plain_kv_policy(plain_key, plain_val)` for every occupied data slot, returning
+    /// [`ProofError::StateReadError`] if the policy returns `false`.
+    ///
+    /// Pass a split-unambiguous shape predicate (such as EVM's `(20, 40 | 72) | (52, 32)`) to
+    /// prevent `kv_hash = blake3(key || value)` re-splitting attacks.
+    pub fn verify_with<F>(&self, mut plain_kv_policy: F) -> Result<(), ProofError>
+    where
+        F: FnMut(&[u8], &[u8]) -> bool,
+    {
         self.salt_witness.verify_proof()?;
 
-        let mut state = EphemeralSaltState::new(self);
-
-        for (plain_key, expected_salt_key) in &self.direct_lookup_tbl {
-            // Verify lookup table consistency with underlying SaltWitness:
-            // direct_find -> Self::plain_value_fast -> Self::value -> SaltWitness::value
-            let found_key = state.direct_find(plain_key).ok().flatten().map(|(k, _)| k);
-
-            match found_key {
-                Some(k) if k == *expected_salt_key => {}
-                Some(_) => {
-                    return Err(ProofError::InvalidLookupTable {
-                        reason: format!(
-                            "Key found in wrong location: {:?}",
-                            String::from_utf8_lossy(plain_key)
-                        ),
-                    })
-                }
-                None => {
-                    return Err(ProofError::InvalidLookupTable {
-                        reason: format!(
-                            "Key claimed to exist but not found: {:?}",
-                            String::from_utf8_lossy(plain_key)
-                        ),
-                    })
-                }
+        let mut count = 0usize;
+        for (&salt_key, val) in self
+            .salt_witness
+            .kvs
+            .range(SaltKey::from((NUM_META_BUCKETS as BucketId, 0))..)
+        {
+            let Some(salt_val) = val else {
+                continue;
+            };
+            let plain_key = salt_val.key();
+            if hasher::bucket_id(plain_key) != salt_key.bucket_id()
+                || self.direct_lookup_tbl.get(plain_key) != Some(&salt_key)
+            {
+                return Err(ProofError::InvalidLookupTable {
+                    reason: format!("Invalid lookup table entry for {salt_key:?}"),
+                });
             }
+            let plain_val = salt_val.value();
+            if !plain_kv_policy(plain_key, plain_val) {
+                return Err(ProofError::StateReadError {
+                    reason: format!(
+                        "Plain key/value at {salt_key:?} (key_len={}, value_len={}) rejected by policy",
+                        plain_key.len(),
+                        plain_val.len()
+                    ),
+                });
+            }
+            count += 1;
+        }
+        if self.direct_lookup_tbl.len() != count {
+            return Err(ProofError::InvalidLookupTable {
+                reason: format!(
+                    "Direct lookup table has {} entries, expected {count}",
+                    self.direct_lookup_tbl.len()
+                ),
+            });
         }
 
         Ok(())
@@ -429,7 +460,6 @@ impl TrieReader for Witness {
 mod tests {
     use super::*;
     use crate::{
-        constant::*,
         empty_salt::EmptySalt,
         mem_store::MemStore,
         proof::{
@@ -1500,5 +1530,59 @@ mod tests {
         let second = encode_salt_witness(&build());
         assert_eq!(first, second, "a cache hit must not change the proof");
         build().verify().unwrap();
+    }
+
+    #[test]
+    fn test_verify_rejects_extra_and_missing_direct_lookup_entries() {
+        let store = MemStore::new();
+        let plain_key = test_keys_with_known_mappings()[0].clone();
+        setup_state_with_keys(vec![plain_key.clone()], &store);
+        let witness = Witness::create([], &[plain_key.clone()], &BTreeMap::new(), &store).unwrap();
+        let salt_key = witness.direct_lookup_tbl[&plain_key];
+        assert!(witness.verify().is_ok());
+
+        let mut with_extra = witness.clone();
+        with_extra
+            .direct_lookup_tbl
+            .insert(b"phantom".to_vec(), salt_key);
+        assert!(matches!(
+            with_extra.verify(),
+            Err(ProofError::InvalidLookupTable { .. })
+        ));
+
+        let mut with_missing = witness;
+        with_missing.direct_lookup_tbl.remove(&plain_key);
+        assert!(matches!(
+            with_missing.verify(),
+            Err(ProofError::InvalidLookupTable { .. })
+        ));
+    }
+
+    #[test]
+    fn test_from_handles_malformed_salt_values_without_panic() {
+        let bucket_id = 100_000;
+        let max_val = SaltValue::new(&[1u8; 20], &[2u8; MAX_SALT_VALUE_BYTES - 22]);
+        let mut key_len_overrun = SaltValue::new(&[3u8; 20], &[]);
+        key_len_overrun.data[0] = u8::MAX;
+        let mut value_len_overrun = SaltValue::new(&[2u8; 20], &[3u8; MAX_SALT_VALUE_BYTES - 22]);
+        value_len_overrun.data[1] = 73;
+        let mut overrun_meta = SaltValue::from(BucketMeta::default());
+        overrun_meta.data[0] = (MAX_SALT_VALUE_BYTES - 1) as u8;
+
+        let mut kvs: BTreeMap<SaltKey, Option<SaltValue>> = (0..MIN_BUCKET_SIZE as u64)
+            .map(|slot| (SaltKey::from((bucket_id, slot)), None))
+            .collect();
+        kvs.insert(bucket_metadata_key(bucket_id), Some(overrun_meta));
+        kvs.insert(SaltKey::from((bucket_id, 0)), Some(max_val.clone()));
+        kvs.insert(SaltKey::from((bucket_id, 1)), Some(key_len_overrun));
+        kvs.insert(SaltKey::from((bucket_id, 2)), Some(value_len_overrun));
+
+        let witness = witness_of(kvs);
+        assert_eq!(witness.direct_lookup_tbl.len(), 1);
+        assert_eq!(
+            witness.direct_lookup_tbl.get(max_val.key()),
+            Some(&SaltKey::from((bucket_id, 0)))
+        );
+        assert!(witness.used_slots.is_empty());
     }
 }
