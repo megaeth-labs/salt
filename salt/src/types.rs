@@ -715,20 +715,24 @@ pub fn bucket_metadata_key(bucket_id: BucketId) -> SaltKey {
     ))
 }
 
-/// Fallibly extract the original bucket ID from a metadata storage key.
+/// Fallibly extract the original data bucket ID from a metadata storage key.
 ///
-/// This is the non-panicking counterpart to [`bucket_id_from_metadata_key`] and should be
-/// preferred for untrusted or unverified inputs. Returns `None` if `key` is not in a
-/// metadata bucket (`!key.is_in_meta_bucket()`) or if `key.slot_id() >= META_BUCKET_SIZE`.
-///
-/// Note that reserved metadata buckets `0..256` decode to `< NUM_META_BUCKETS` (not valid data
-/// buckets); callers that require a data bucket ID must also check [`is_valid_data_bucket`].
+/// This is the non-panicking counterpart to [`bucket_id_from_metadata_key`] and the exact
+/// fallible inverse of [`bucket_metadata_key`]. It should be preferred for untrusted or
+/// unverified inputs. Returns `None` if `key` is not in a metadata bucket
+/// (`!key.is_in_meta_bucket()`), if `key.slot_id() >= META_BUCKET_SIZE`, or if the
+/// reconstructed bucket ID falls in the reserved metadata range (`< NUM_META_BUCKETS`, i.e.,
+/// metadata buckets `0..256`).
 #[inline]
 pub const fn try_bucket_id_from_metadata_key(key: SaltKey) -> Option<BucketId> {
     if !key.is_in_meta_bucket() || key.slot_id() >= META_BUCKET_SIZE as u64 {
         return None;
     }
-    Some((key.bucket_id() << MIN_BUCKET_SIZE_BITS) + key.slot_id() as BucketId)
+    let bucket_id = (key.bucket_id() << MIN_BUCKET_SIZE_BITS) + key.slot_id() as BucketId;
+    if bucket_id < NUM_META_BUCKETS as BucketId {
+        return None;
+    }
+    Some(bucket_id)
 }
 
 /// Extract the original bucket ID from an already-validated metadata storage key.
@@ -742,13 +746,15 @@ pub const fn try_bucket_id_from_metadata_key(key: SaltKey) -> Option<BucketId> {
 ///
 /// # Arguments
 /// * `key` - SaltKey pointing to a metadata storage location. Must be within
-///   [`METADATA_KEYS_RANGE`] with `key.slot_id() < META_BUCKET_SIZE`.
+///   [`METADATA_KEYS_RANGE`] with `key.slot_id() < META_BUCKET_SIZE` and correspond to a
+///   valid data bucket (`key.bucket_id() >= 256`, i.e., decoded bucket ID `>= NUM_META_BUCKETS`).
 ///
 /// # Returns
 /// The original bucket ID whose metadata is stored at this key
 ///
 /// # Panics
-/// Panics if the provided key is not in a metadata bucket or its slot ID is `>= META_BUCKET_SIZE`.
+/// Panics if the provided key is not in a metadata bucket, its slot ID is `>= META_BUCKET_SIZE`,
+/// or it falls in a reserved metadata bucket (`0..256`).
 #[inline]
 pub const fn bucket_id_from_metadata_key(key: SaltKey) -> BucketId {
     match try_bucket_id_from_metadata_key(key) {
@@ -1109,14 +1115,23 @@ mod tests {
             );
         }
 
+        // Lowest valid data-bucket metadata key `(256, 0)` maps to `NUM_META_BUCKETS`.
+        assert_eq!(
+            try_bucket_id_from_metadata_key(SaltKey::from((256u32, 0u64))),
+            Some(NUM_META_BUCKETS as BucketId)
+        );
+
         // Valid upper slot boundary inside a metadata bucket.
         assert_eq!(
             try_bucket_id_from_metadata_key(SaltKey::from((256u32, (META_BUCKET_SIZE - 1) as u64))),
             Some((256 << MIN_BUCKET_SIZE_BITS) + (META_BUCKET_SIZE - 1) as BucketId)
         );
 
-        // Reject data buckets and out-of-range metadata slots (including u32 truncation aliases).
+        // Reject reserved metadata buckets `0..256`, data buckets, and out-of-range metadata slots
+        // (including u32 truncation aliases).
         for bad_key in [
+            SaltKey::from((0u32, 0u64)),
+            SaltKey::from((255u32, (META_BUCKET_SIZE - 1) as u64)),
             SaltKey::from((NUM_META_BUCKETS as u32, 0)),
             SaltKey::from((256u32, META_BUCKET_SIZE as u64)),
             SaltKey::from((256u32, META_BUCKET_SIZE as u64 + 1)),
@@ -1124,6 +1139,12 @@ mod tests {
         ] {
             assert_eq!(try_bucket_id_from_metadata_key(bad_key), None);
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "SaltKey")]
+    fn bucket_id_from_metadata_key_rejects_reserved_meta_bucket() {
+        bucket_id_from_metadata_key(SaltKey::from((255u32, (META_BUCKET_SIZE - 1) as u64)));
     }
 
     #[test]

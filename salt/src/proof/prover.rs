@@ -715,7 +715,7 @@ mod tests {
     fn test_empty_trie_proof() {
         let salt = EmptySalt;
 
-        let salt_key: SaltKey = (0, 0).into();
+        let salt_key = bucket_metadata_key(NUM_META_BUCKETS as BucketId);
         let first_data_bucket_id = 131329;
         let default_fr = Fr::from_le_bytes_mod_order(&EMPTY_SLOT_HASH);
 
@@ -1319,7 +1319,7 @@ mod tests {
     /// must be rejected with `InvalidSaltKey` rather than aliased onto `slot_id & 0xFF` or
     /// silently dropped by `(node, position)` deduplication.
     #[test]
-    fn indexed_queries_read_the_slot_a_pair_names() {
+    fn indexed_queries_reject_out_of_range_slots() {
         let bucket_id: BucketId = 70_000;
         let far_key = SaltKey::from((bucket_id, 300));
         let near_key = SaltKey::from((bucket_id, 300 & 0xFF));
