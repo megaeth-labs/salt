@@ -15,8 +15,8 @@ use std::{
 };
 
 use crate::constant::{
-    BUCKET_SLOT_BITS, BUCKET_SLOT_ID_MASK, MAX_BUCKET_SIZE, MAX_SUBTREE_LEVELS, MIN_BUCKET_SIZE,
-    MIN_BUCKET_SIZE_BITS, NUM_BUCKETS, NUM_META_BUCKETS, TRIE_WIDTH,
+    BUCKET_SLOT_BITS, BUCKET_SLOT_ID_MASK, MAX_BUCKET_SIZE, MAX_SUBTREE_LEVELS, META_BUCKET_SIZE,
+    MIN_BUCKET_SIZE, MIN_BUCKET_SIZE_BITS, NUM_BUCKETS, NUM_META_BUCKETS, TRIE_WIDTH,
 };
 use derive_more::{Deref, DerefMut};
 
@@ -208,7 +208,12 @@ impl TryFrom<&[u8]> for BucketMeta {
 impl TryFrom<&SaltValue> for BucketMeta {
     type Error = SaltError;
     fn try_from(value: &SaltValue) -> Result<Self, Self::Error> {
-        Self::try_from(value.key())
+        if value.data[0] != 12 || value.data[1] != 0 {
+            return Err(SaltError::InvalidFormat {
+                message: "BucketMeta SaltValue must have 12-byte key and empty value",
+            });
+        }
+        Self::try_from(&value.data[2..14])
     }
 }
 
@@ -375,11 +380,15 @@ pub const MAX_SALT_VALUE_BYTES: usize = 94;
 /// Supports Account, Storage, and BucketMeta types.
 ///
 /// The encoded bytes are followed by zero padding out to `MAX_SALT_VALUE_BYTES`, so
-/// `2 + key_len + value_len` never exceeds `MAX_SALT_VALUE_BYTES`. Deserialization
-/// enforces that length bound (see `deserialize_checked_data`) so that a decoded
-/// value can be sliced by [`SaltValue::key`] and [`SaltValue::value`] without running
-/// past the buffer. The padding itself is not checked on decode: it never enters the
-/// slot hash, which covers only the trimmed key and value bytes.
+/// `2 + key_len + value_len` never exceeds `MAX_SALT_VALUE_BYTES`. Serde deserialization
+/// enforces both that length bound and zero trailing padding (see `deserialize_checked_data`)
+/// so that a decoded value can be sliced by [`SaltValue::key`] and [`SaltValue::value`] without
+/// running past the buffer and has canonical serialization padding for a given `(key, value)`.
+///
+/// Note: this only constrains wire/padding canonicality; it does **not** enforce commitment-level
+/// split uniqueness, because leaf commitments hash `key || value` without a length delimiter.
+/// Callers verifying untrusted witnesses should enforce a split-unambiguous `(key, value)` shape
+/// policy (e.g. via [`Witness::verify_with`](crate::proof::Witness::verify_with)).
 #[derive(Clone, Debug, Deref, DerefMut, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaltValue {
     /// Fixed-size array accommodating the largest possible encoded data (94 bytes).
@@ -394,7 +403,7 @@ pub struct SaltValue {
 
 /// Deserializes [`SaltValue::data`] through `serde_arrays`, the same wire shape a
 /// plain `#[serde(with = "serde_arrays")]` field has, and rejects a buffer whose
-/// declared lengths overrun it.
+/// declared lengths overrun it or whose trailing padding is non-zero.
 fn deserialize_checked_data<'de, D>(deserializer: D) -> Result<[u8; MAX_SALT_VALUE_BYTES], D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -402,9 +411,15 @@ where
     let value = SaltValue {
         data: serde_arrays::deserialize(deserializer)?,
     };
-    if value.data_len() > MAX_SALT_VALUE_BYTES {
+    let data_len = value.data_len();
+    if data_len > MAX_SALT_VALUE_BYTES {
         return Err(serde::de::Error::custom(
             "SaltValue key_len + value_len overruns MAX_SALT_VALUE_BYTES",
+        ));
+    }
+    if value.data[data_len..].iter().any(|&b| b != 0) {
+        return Err(serde::de::Error::custom(
+            "SaltValue trailing padding must be zero",
         ));
     }
     Ok(value.data)
@@ -462,7 +477,7 @@ impl From<BucketMeta> for SaltValue {
 impl TryFrom<SaltValue> for BucketMeta {
     type Error = SaltError;
     fn try_from(value: SaltValue) -> Result<Self, Self::Error> {
-        Self::try_from(value.key())
+        Self::try_from(&value)
     }
 }
 
@@ -700,32 +715,52 @@ pub fn bucket_metadata_key(bucket_id: BucketId) -> SaltKey {
     ))
 }
 
-/// Extract the original bucket ID from a metadata storage key.
+/// Fallibly extract the original data bucket ID from a metadata storage key.
+///
+/// This is the non-panicking counterpart to [`bucket_id_from_metadata_key`] and the exact
+/// fallible inverse of [`bucket_metadata_key`]. It should be preferred for untrusted or
+/// unverified inputs. Returns `None` if `key` is not in a metadata bucket
+/// (`!key.is_in_meta_bucket()`), if `key.slot_id() >= META_BUCKET_SIZE`, or if the
+/// reconstructed bucket ID falls in the reserved metadata range (`< NUM_META_BUCKETS`, i.e.,
+/// metadata buckets `0..256`).
+#[inline]
+pub const fn try_bucket_id_from_metadata_key(key: SaltKey) -> Option<BucketId> {
+    if !key.is_in_meta_bucket() || key.slot_id() >= META_BUCKET_SIZE as u64 {
+        return None;
+    }
+    let bucket_id = (key.bucket_id() << MIN_BUCKET_SIZE_BITS) + key.slot_id() as BucketId;
+    if bucket_id < NUM_META_BUCKETS as BucketId {
+        return None;
+    }
+    Some(bucket_id)
+}
+
+/// Extract the original bucket ID from an already-validated metadata storage key.
 ///
 /// This is the inverse operation of [`bucket_metadata_key`]. Given a SaltKey that points
 /// to a metadata storage location, reconstructs the original bucket ID whose metadata
 /// is stored there.
 ///
-/// The reconstruction works by:
-/// 1. Taking the metadata bucket ID and shifting left by 8 bits (multiply by 256)
-/// 2. Adding the slot ID (which represents the offset within the 256-bucket group)
+/// Only call this on keys that have already been validated (e.g. after proof verification
+/// or when constructed locally); for unverified inputs use [`try_bucket_id_from_metadata_key`].
 ///
 /// # Arguments
 /// * `key` - SaltKey pointing to a metadata storage location. Must be within
-///   [`METADATA_KEYS_RANGE`] (i.e., a valid metadata key for a data bucket).
+///   [`METADATA_KEYS_RANGE`] with `key.slot_id() < META_BUCKET_SIZE` and correspond to a
+///   valid data bucket (`key.bucket_id() >= 256`, i.e., decoded bucket ID `>= NUM_META_BUCKETS`).
 ///
 /// # Returns
 /// The original bucket ID whose metadata is stored at this key
 ///
 /// # Panics
-/// Panics if the provided key is not within the valid metadata key range.
+/// Panics if the provided key is not in a metadata bucket, its slot ID is `>= META_BUCKET_SIZE`,
+/// or it falls in a reserved metadata bucket (`0..256`).
 #[inline]
-pub fn bucket_id_from_metadata_key(key: SaltKey) -> BucketId {
-    assert!(
-        METADATA_KEYS_RANGE.contains(&key),
-        "SaltKey {key:?} is not in valid metadata key range"
-    );
-    (key.bucket_id() << MIN_BUCKET_SIZE_BITS) + key.slot_id() as BucketId
+pub const fn bucket_id_from_metadata_key(key: SaltKey) -> BucketId {
+    match try_bucket_id_from_metadata_key(key) {
+        Some(bucket_id) => bucket_id,
+        None => panic!("SaltKey is not in valid metadata key range"),
+    }
 }
 
 #[cfg(test)]
@@ -835,7 +870,11 @@ mod tests {
         }
 
         // The same bound applies when the metadata arrives inside a SaltValue.
-        assert!(BucketMeta::try_from(SaltValue::from(meta(0))).is_err());
+        for capacity in [0, MAX_BUCKET_SIZE + 1, u64::MAX] {
+            let sv = SaltValue::from(meta(capacity));
+            assert!(BucketMeta::try_from(&sv).is_err());
+            assert!(BucketMeta::try_from(sv).is_err());
+        }
     }
 
     /// Tests BucketMeta default constructor. Verifies that default values match
@@ -916,6 +955,19 @@ mod tests {
             bincode::serde::decode_from_slice(&overrun, bincode::config::legacy());
         assert!(result.is_err(), "key_len overrun must be rejected");
 
+        // Non-zero trailing padding must be rejected (both immediately after payload and at the tail).
+        let padded_base = SaltValue::new(&[0x11; 20], &[0x22; 40]);
+        for idx in [padded_base.data_len(), MAX_SALT_VALUE_BYTES - 1] {
+            let mut non_canonical = padded_base.data;
+            non_canonical[idx] = 0xFF;
+            let result: Result<(SaltValue, _), _> =
+                bincode::serde::decode_from_slice(&non_canonical, bincode::config::legacy());
+            assert!(
+                result.is_err(),
+                "non-zero trailing padding at byte {idx} must be rejected"
+            );
+        }
+
         // An all-zero buffer (key_len = value_len = 0) is still a valid encoding.
         let (decoded, _): (SaltValue, _) = bincode::serde::decode_from_slice(
             &[0u8; MAX_SALT_VALUE_BYTES],
@@ -927,7 +979,8 @@ mod tests {
 
     /// Tests conversion between BucketMeta and SaltValue. For metadata, the key
     /// contains the 12-byte serialized BucketMeta and the value is empty. Verifies
-    /// bidirectional conversion preserves nonce and capacity correctly.
+    /// both borrowed (`&SaltValue`) and owned (`SaltValue`) conversions on valid
+    /// inputs, trailing value bytes, exact-max buffers, and overrunning headers.
     #[test]
     fn salt_value_bucket_meta_conversion() {
         let meta = BucketMeta {
@@ -935,15 +988,34 @@ mod tests {
             capacity: 1024,
             used: Some(100), // This value is not serialized
         };
+        let expected_meta = BucketMeta {
+            nonce: meta.nonce,
+            capacity: meta.capacity,
+            used: None, // Used field is not serialized
+        };
         let salt_value = SaltValue::from(meta);
 
         assert_eq!(salt_value.data[0], 12); // key length (BucketMeta serialized size)
         assert_eq!(salt_value.data[1], 0); // value length (empty for metadata)
 
-        let recovered_meta = BucketMeta::try_from(salt_value).unwrap();
-        assert_eq!(recovered_meta.nonce, meta.nonce);
-        assert_eq!(recovered_meta.capacity, meta.capacity);
-        assert_eq!(recovered_meta.used, None); // Used field is not serialized
+        assert_eq!(BucketMeta::try_from(&salt_value), Ok(expected_meta));
+        assert_eq!(BucketMeta::try_from(salt_value), Ok(expected_meta));
+
+        // Reject trailing value bytes, wrong key_len, and overrunning headers without panicking.
+        let mut bad_cases = [
+            SaltValue::new(&meta.to_bytes(), b"extra"),
+            SaltValue::from(meta),
+            SaltValue::from(meta),
+            SaltValue::from(meta),
+        ];
+        bad_cases[1].data[0] = (MAX_SALT_VALUE_BYTES - 1) as u8;
+        bad_cases[2].data[0] = u8::MAX;
+        bad_cases[2].data[1] = 1;
+        bad_cases[3].data[0] = 11;
+        for bad in bad_cases {
+            assert!(BucketMeta::try_from(&bad).is_err());
+            assert!(BucketMeta::try_from(bad).is_err());
+        }
     }
 
     /// Tests the metadata storage mapping scheme. Each metadata bucket (0-65535) stores
@@ -1021,6 +1093,64 @@ mod tests {
         // Use a key from a bucket beyond NUM_META_BUCKETS-1, which is outside metadata buckets
         let invalid_key = SaltKey::from((NUM_META_BUCKETS as u32, 0u64));
         bucket_id_from_metadata_key(invalid_key);
+    }
+
+    #[test]
+    #[should_panic(expected = "SaltKey")]
+    fn bucket_id_from_metadata_key_rejects_slot_ge_meta_bucket_size() {
+        bucket_id_from_metadata_key(SaltKey::from((256u32, META_BUCKET_SIZE as u64)));
+    }
+
+    #[test]
+    fn try_bucket_id_from_metadata_key_valid_and_invalid() {
+        for bucket_id in [
+            NUM_META_BUCKETS as BucketId,
+            NUM_META_BUCKETS as BucketId + 1,
+            100_000,
+            NUM_BUCKETS as BucketId - 1,
+        ] {
+            assert_eq!(
+                try_bucket_id_from_metadata_key(bucket_metadata_key(bucket_id)),
+                Some(bucket_id)
+            );
+        }
+
+        // Lowest valid data-bucket metadata key `(256, 0)` maps to `NUM_META_BUCKETS`.
+        assert_eq!(
+            try_bucket_id_from_metadata_key(SaltKey::from((256u32, 0u64))),
+            Some(NUM_META_BUCKETS as BucketId)
+        );
+
+        // Valid upper slot boundary inside a metadata bucket.
+        assert_eq!(
+            try_bucket_id_from_metadata_key(SaltKey::from((256u32, (META_BUCKET_SIZE - 1) as u64))),
+            Some((256 << MIN_BUCKET_SIZE_BITS) + (META_BUCKET_SIZE - 1) as BucketId)
+        );
+
+        // Reject reserved metadata buckets `0..256`, data buckets, and out-of-range metadata slots
+        // (including u32 truncation aliases).
+        for bad_key in [
+            SaltKey::from((0u32, 0u64)),
+            SaltKey::from((255u32, (META_BUCKET_SIZE - 1) as u64)),
+            SaltKey::from((NUM_META_BUCKETS as u32, 0)),
+            SaltKey::from((256u32, META_BUCKET_SIZE as u64)),
+            SaltKey::from((256u32, META_BUCKET_SIZE as u64 + 1)),
+            SaltKey::from((256u32, (1u64 << 32) | 5)),
+        ] {
+            assert_eq!(try_bucket_id_from_metadata_key(bad_key), None);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "SaltKey")]
+    fn bucket_id_from_metadata_key_rejects_reserved_meta_bucket() {
+        bucket_id_from_metadata_key(SaltKey::from((255u32, (META_BUCKET_SIZE - 1) as u64)));
+    }
+
+    #[test]
+    #[should_panic(expected = "SaltKey")]
+    fn bucket_id_from_metadata_key_rejects_u32_truncation_alias() {
+        bucket_id_from_metadata_key(SaltKey::from((256u32, (1u64 << 32) | 5)));
     }
 
     /// Tests BucketMeta deserialization error handling. The try_from implementation

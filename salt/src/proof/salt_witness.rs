@@ -4,7 +4,7 @@
 //! of state data along with cryptographic proofs for stateless validation. The witness
 //! enforces critical security properties to prevent state manipulation attacks.
 use crate::{
-    constant::ROOT_NODE_ID,
+    constant::{MAX_SUBTREE_LEVELS, META_BUCKET_SIZE, ROOT_NODE_ID},
     proof::{ProofError, SaltProof},
     traits::{StateReader, TrieReader},
     types::*,
@@ -84,14 +84,18 @@ impl SaltWitness {
     {
         let kvs = iter!(keys)
             .map(|&salt_key| {
-                let value = (if salt_key.is_in_meta_bucket() {
-                    // Handle metadata keys
-                    let bucket_id = bucket_id_from_metadata_key(salt_key);
+                let value = if salt_key.is_in_meta_bucket() {
+                    let bucket_id = try_bucket_id_from_metadata_key(salt_key).ok_or(
+                        ProofError::InvalidSaltKey {
+                            key: salt_key,
+                            capacity: META_BUCKET_SIZE as u64,
+                        },
+                    )?;
                     store.metadata(bucket_id).map(|meta| Some(meta.into()))
                 } else {
                     // Handle regular data keys
                     store.value(salt_key)
-                })
+                }
                 .map_err(|e| ProofError::StateReadError {
                     reason: format!("Failed to read key: {e:?}"),
                 })?;
@@ -129,7 +133,46 @@ impl SaltWitness {
     /// - The proof cannot be manipulated to hide or fabricate state
     pub fn verify_proof(&self) -> Result<(), ProofError> {
         let root = self.state_root()?;
-        self.proof.check(&self.kvs, root)
+        self.proof.check(&self.kvs, root)?;
+
+        // Validate every witnessed metadata entry and bind it to `proof.levels` and slot bounds.
+        for (&salt_key, opt_val) in self.kvs.range(METADATA_KEYS_RANGE) {
+            let bucket_id =
+                try_bucket_id_from_metadata_key(salt_key).ok_or(ProofError::InvalidSaltKey {
+                    key: salt_key,
+                    capacity: META_BUCKET_SIZE as u64,
+                })?;
+            let Some(meta) = opt_val.as_ref().and_then(|v| BucketMeta::try_from(v).ok()) else {
+                return Err(ProofError::StateReadError {
+                    reason: format!("Invalid metadata entry for key {salt_key:?}"),
+                });
+            };
+            if let Some(&level) = self.proof.levels.get(&bucket_id) {
+                let expected = (MAX_SUBTREE_LEVELS - subtree_root_level(meta.capacity)) as u8;
+                if level != expected {
+                    return Err(ProofError::StateReadError {
+                        reason: format!(
+                            "Bucket {bucket_id} level {level} != expected {expected} \
+                             for capacity {}",
+                            meta.capacity
+                        ),
+                    });
+                }
+                let (&key, _) = self
+                    .kvs
+                    .range(SaltKey::bucket_range(bucket_id, bucket_id))
+                    .next_back()
+                    .expect("verified proof.levels only contains buckets present in kvs");
+                if key.slot_id() >= meta.capacity {
+                    return Err(ProofError::InvalidSaltKey {
+                        key,
+                        capacity: meta.capacity,
+                    });
+                }
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -198,11 +241,13 @@ impl StateReader for SaltWitness {
         let metadata_key = bucket_metadata_key(bucket_id);
         match self.kvs.get(&metadata_key) {
             Some(Some(salt_value)) => {
-                BucketMeta::try_from(salt_value.clone()).map_err(|_| SaltError::InvalidFormat {
+                BucketMeta::try_from(salt_value).map_err(|_| SaltError::InvalidFormat {
                     message: "Failed to decode metadata from SaltValue",
                 })
             }
-            Some(None) => unreachable!("Metadata should never be stored as None in witness"),
+            Some(None) => Err(SaltError::InvalidFormat {
+                message: "Metadata entry in witness cannot be None",
+            }),
             None => Err(SaltError::NotInWitness { what: "Metadata" }),
         }
     }
@@ -735,8 +780,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "Metadata should never be stored as None")]
-    fn test_metadata_none_entry_panics() {
+    fn test_metadata_none_entry_returns_error() {
         let bucket_id = NUM_META_BUCKETS as BucketId;
         let mut kvs = BTreeMap::new();
         kvs.insert(bucket_metadata_key(bucket_id), None);
@@ -745,7 +789,12 @@ mod tests {
             proof: create_mock_proof(),
         };
 
-        let _ = witness.metadata(bucket_id);
+        assert_eq!(
+            witness.metadata(bucket_id),
+            Err(SaltError::InvalidFormat {
+                message: "Metadata entry in witness cannot be None",
+            })
+        );
     }
 
     #[test]
@@ -905,5 +954,25 @@ mod tests {
         let witness = SaltWitness::create(&[salt_key], &mem_store).unwrap();
         assert_eq!(root, witness.state_root().unwrap());
         assert!(witness.verify_proof().is_ok());
+    }
+
+    #[test]
+    fn test_salt_witness_create_rejects_invalid_metadata_keys() {
+        let store = MemStore::new();
+        for bad_key in [
+            SaltKey::from((0u32, 0u64)),
+            SaltKey::from((255u32, (META_BUCKET_SIZE - 1) as u64)),
+            SaltKey::from((256u32, META_BUCKET_SIZE as u64)),
+            SaltKey::from((256u32, (1u64 << 32) | 7)),
+        ] {
+            assert!(matches!(
+                SaltWitness::create(&[bad_key], &store),
+                Err(ProofError::InvalidSaltKey { key, capacity })
+                    if key == bad_key && capacity == META_BUCKET_SIZE as u64
+            ));
+        }
+
+        let first_valid_meta = SaltKey::from((256u32, 0u64));
+        assert!(SaltWitness::create(&[first_valid_meta], &store).is_ok());
     }
 }

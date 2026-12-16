@@ -365,8 +365,10 @@ fn trie_update_leaf_nodes() {
         Some(SaltValue::new(&key[1], &value)),
     );
     // Add the bucket meta state updates
+    let meta_key =
+        bucket_metadata_key(KV_BUCKET_OFFSET as BucketId + 4 * MIN_BUCKET_SIZE as BucketId + 1);
     state_updates.add(
-        (4, 1).into(),
+        meta_key,
         Some(SaltValue::from(BucketMeta::default())),
         Some(SaltValue::from(bucket_meta(5, MIN_BUCKET_SIZE as SlotId))),
     );
@@ -402,7 +404,10 @@ fn trie_update_leaf_nodes() {
     assert_eq!(
         salt_updates,
         vec![
-            (4 + bottom_level_start, (bottom_meta_c, c1)),
+            (
+                meta_key.bucket_id() as NodeId + bottom_level_start,
+                (bottom_meta_c, c1)
+            ),
             (
                 bottom_level_start + KV_BUCKET_OFFSET + 1,
                 (bottom_data_c, c2)

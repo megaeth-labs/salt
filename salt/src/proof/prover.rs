@@ -1,8 +1,7 @@
 //! Prover for the Salt proof
 use crate::{
     constant::{
-        BUCKET_SLOT_ID_MASK, DOMAIN_SIZE, MAX_SUBTREE_LEVELS, METADATA_BUCKET_LEVEL,
-        NUM_META_BUCKETS, STARTING_NODE_ID,
+        DOMAIN_SIZE, MAX_SUBTREE_LEVELS, METADATA_BUCKET_LEVEL, NUM_META_BUCKETS, TRIE_WIDTH_BITS,
     },
     proof::{
         shape::{connect_parent_id, logic_parent_id, sorted_parents_and_points},
@@ -11,10 +10,10 @@ use crate::{
     },
     traits::{StateReader, TrieReader},
     trie::{
-        node_utils::{get_child_node, subtree_leaf_start_key},
+        node_utils::get_child_node,
         trie::{shared_committer, DEFAULT_CRS},
     },
-    types::{hash_commitment, CommitmentBytes, NodeId, SaltKey, SaltValue},
+    types::{hash_commitment, CommitmentBytes, NodeId, SaltKey, SaltValue, MAX_SALT_VALUE_BYTES},
     BucketId, ScalarBytes,
 };
 use banderwagon::AffineElement;
@@ -263,21 +262,56 @@ impl SaltProof {
             });
         }
 
-        // Validates that bucket level information in the proof matches the queried keys: the keys
-        // ascend, so their bucket ids do, and the two sets are equal when every distinct bucket
-        // id of the keys has a level and there are as many as the proof's levels.
+        // Validates that `self.levels` matches the buckets in `kvs`, every level is in range
+        // (1 for metadata buckets, 1..=MAX_SUBTREE_LEVELS for data buckets), every key's slot
+        // lies within `256^level`, and every SaltValue fits within `MAX_SALT_VALUE_BYTES` with
+        // zero trailing padding (serialization hygiene only; `kv_hash` does not delimit `key`
+        // from `value`, so split-ambiguity checks belong in `Witness::verify_with`).
         let mut key_buckets = 0usize;
-        let mut unknown_bucket = false;
         let mut previous_bucket = None;
-        for key in kvs.keys() {
+        let mut current_max_slots = 0u64;
+        for (&key, value) in kvs {
             let bucket_id = key.bucket_id();
             if previous_bucket != Some(bucket_id) {
+                let &level =
+                    self.levels
+                        .get(&bucket_id)
+                        .ok_or_else(|| ProofError::StateReadError {
+                            reason: "buckets_top_level in proof contains unknown bucket level info"
+                                .to_string(),
+                        })?;
+                let max_level = if key.is_in_meta_bucket() {
+                    METADATA_BUCKET_LEVEL
+                } else {
+                    MAX_SUBTREE_LEVELS as u8
+                };
+                if !(1..=max_level).contains(&level) {
+                    return Err(ProofError::StateReadError {
+                        reason: format!(
+                            "level {level} for BucketId {bucket_id} is outside 1..={max_level}"
+                        ),
+                    });
+                }
                 previous_bucket = Some(bucket_id);
                 key_buckets += 1;
-                unknown_bucket |= !self.levels.contains_key(&bucket_id);
+                current_max_slots = 1u64 << (usize::from(level) * TRIE_WIDTH_BITS);
+            }
+            if key.slot_id() >= current_max_slots {
+                return Err(ProofError::InvalidSaltKey {
+                    key,
+                    capacity: current_max_slots,
+                });
+            }
+            if value.as_ref().is_some_and(|val| {
+                val.data_len() > MAX_SALT_VALUE_BYTES
+                    || val.data[val.data_len()..].iter().any(|&b| b != 0)
+            }) {
+                return Err(ProofError::StateReadError {
+                    reason: format!("Malformed SaltValue for salt_key: {key:?}"),
+                });
             }
         }
-        if unknown_bucket || key_buckets != self.levels.len() {
+        if key_buckets != self.levels.len() {
             return Err(ProofError::StateReadError {
                 reason: "buckets_top_level in proof contains unknown bucket level info".to_string(),
             });
@@ -288,6 +322,11 @@ impl SaltProof {
         // (node, position) pairs, the order the maps of `parents_and_points` are walked in.
         let (keys_to_verify, values): (Vec<SaltKey>, Vec<&Option<SaltValue>>) = kvs.iter().unzip();
         let (internal_nodes, leaf_nodes) = sorted_parents_and_points(&keys_to_verify, &self.levels);
+        debug_assert_eq!(
+            leaf_nodes.len(),
+            keys_to_verify.len(),
+            "validated keys map bijectively to leaf queries"
+        );
 
         // Convert logical parent IDs to their commitment storage IDs and validate that the proof
         // contains and ONLY contains commitments for all required nodes.
@@ -336,31 +375,15 @@ impl SaltProof {
             }
         }
 
-        // Leaf nodes: the slot's key is the one that produced the pair when the segment's start
-        // plus the position gives it back, and otherwise is looked up, as before.
+        // Leaf nodes: every validated key satisfies `slot_id < 256^level`, so each key maps
+        // bijectively to its `(parent_node, point)` slot without collisions or drops.
         for run in leaf_runs() {
-            let parent_node = run[0].0;
-            let commitment = path_commitments.index_of(connect_parent_id(parent_node))?;
-            let salt_key_start = if parent_node < BUCKET_SLOT_ID_MASK as NodeId {
-                let bucket_id = (parent_node - STARTING_NODE_ID[3] as NodeId) as BucketId;
-                SaltKey::from((bucket_id, 0))
-            } else {
-                subtree_leaf_start_key(&parent_node)
-            };
+            let commitment = path_commitments.index_of(connect_parent_id(run[0].0))?;
             for &(_, point, key_index) in run {
-                let salt_key = SaltKey(salt_key_start.0 + point as u64);
-                let salt_val = if keys_to_verify[key_index as usize] == salt_key {
-                    values[key_index as usize]
-                } else {
-                    kvs.get(&salt_key)
-                        .ok_or_else(|| ProofError::StateReadError {
-                            reason: format!("Missing key-value entry for salt_key: {salt_key:?}"),
-                        })?
-                };
                 queries.push(IndexedQuery {
                     commitment,
                     point: point as u32,
-                    result: slot_to_field(salt_val),
+                    result: slot_to_field(values[key_index as usize]),
                 });
             }
         }
@@ -377,14 +400,17 @@ mod tests {
     use crate::{
         bucket_id_from_metadata_key, bucket_metadata_key,
         constant::{
-            default_commitment, EMPTY_SLOT_HASH, MIN_BUCKET_SIZE, MIN_BUCKET_SIZE_BITS,
-            NUM_META_BUCKETS, STARTING_NODE_ID,
+            default_commitment, BUCKET_SLOT_ID_MASK, EMPTY_SLOT_HASH, META_BUCKET_SIZE,
+            MIN_BUCKET_SIZE, MIN_BUCKET_SIZE_BITS, NUM_META_BUCKETS, STARTING_NODE_ID,
         },
         empty_salt::EmptySalt,
         hasher::tests::get_same_bucket_test_keys,
         mem_store::MemStore,
         state::{state::EphemeralSaltState, updates::StateUpdates},
-        trie::{node_utils::subtree_leaf_for_key, trie::StateRoot},
+        trie::{
+            node_utils::{subtree_leaf_for_key, subtree_leaf_start_key},
+            trie::StateRoot,
+        },
         types::SlotId,
         BucketMeta,
     };
@@ -689,7 +715,7 @@ mod tests {
     fn test_empty_trie_proof() {
         let salt = EmptySalt;
 
-        let salt_key: SaltKey = (0, 0).into();
+        let salt_key = bucket_metadata_key(NUM_META_BUCKETS as BucketId);
         let first_data_bucket_id = 131329;
         let default_fr = Fr::from_le_bytes_mod_order(&EMPTY_SLOT_HASH);
 
@@ -1289,19 +1315,17 @@ mod tests {
         }
     }
 
-    /// A proof may declare one level for a bucket and be checked against a key beyond that
-    /// bucket's first segment. The pair such a key yields names the slot at the key's low byte
-    /// in the bucket root, which is another key's slot: the queries take that key's entry from
-    /// `kvs` and refuse when there is none, as the reference form does. They never fall back
-    /// to the value of the key that yielded the pair.
+    /// A key whose `slot_id` lies beyond the addressable range of its bucket's declared level
+    /// must be rejected with `InvalidSaltKey` rather than aliased onto `slot_id & 0xFF` or
+    /// silently dropped by `(node, position)` deduplication.
     #[test]
-    fn indexed_queries_read_the_slot_a_pair_names() {
+    fn indexed_queries_reject_out_of_range_slots() {
         let bucket_id: BucketId = 70_000;
         let far_key = SaltKey::from((bucket_id, 300));
         let near_key = SaltKey::from((bucket_id, 300 & 0xFF));
         let levels: FxHashMap<BucketId, u8> = [(bucket_id, 1)].into_iter().collect();
 
-        let (internal_nodes, leaf_nodes) = parents_and_points(&[far_key], &levels);
+        let (internal_nodes, leaf_nodes) = parents_and_points(&[near_key], &levels);
         let mut proof = crate::proof::salt_witness::create_mock_proof();
         proof.parents_commitments = internal_nodes
             .keys()
@@ -1310,28 +1334,35 @@ mod tests {
             .collect();
         proof.levels = levels;
 
-        // Only the far key: its pair names the near key's slot, which `kvs` does not hold.
+        // Far key alone must be rejected with InvalidSaltKey (capacity = 256 for level 1).
         let mut kvs = BTreeMap::from([(far_key, Some(mock_salt_value()))]);
-        let refused = proof
-            .create_indexed_queries(&kvs)
-            .map(|(_, queries)| queries);
+        let refused = proof.create_indexed_queries(&kvs);
         assert!(
             matches!(
-                &refused,
-                Err(ProofError::StateReadError { reason })
-                    if reason.contains("Missing key-value entry")
+                refused,
+                Err(ProofError::InvalidSaltKey {
+                    key,
+                    capacity: 256
+                }) if key == far_key
             ),
             "{refused:?}"
         );
-        let reference = reference_indexed_queries(&proof, &kvs);
-        assert_eq!(format!("{refused:?}"), format!("{reference:?}"));
 
-        // With the near key held too, the pair's query carries the near key's value.
+        // Even when the colliding near key is also present, far_key must NOT be silently
+        // dropped or aliased to near_key's slot — it must still be rejected.
         let near_value = Some(SaltValue::new(&[3u8; 32], &[4u8; 32]));
-        kvs.insert(near_key, near_value.clone());
-        let (_, queries) = proof.create_indexed_queries(&kvs).unwrap();
-        assert!(queries == reference_indexed_queries(&proof, &kvs).unwrap());
-        assert_eq!(queries.last().unwrap().result, slot_to_field(&near_value));
+        kvs.insert(near_key, near_value);
+        let refused_with_near = proof.create_indexed_queries(&kvs);
+        assert!(
+            matches!(
+                refused_with_near,
+                Err(ProofError::InvalidSaltKey {
+                    key,
+                    capacity: 256
+                }) if key == far_key
+            ),
+            "{refused_with_near:?}"
+        );
     }
 
     /// A proof whose root commitment (node 0) is swapped for another point is refused with
@@ -1825,5 +1856,114 @@ mod tests {
 
         // Should fail when trying to access missing key-value data
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_create_indexed_queries_validates_levels_bounds_and_values() {
+        let data_bucket: BucketId = NUM_META_BUCKETS as BucketId + 10;
+        let meta_bucket: BucketId = 256;
+
+        let mock_proof_for = |key: SaltKey, level: u8| {
+            let levels: FxHashMap<BucketId, u8> = [(key.bucket_id(), level)].into_iter().collect();
+            let mut proof = crate::proof::salt_witness::create_mock_proof();
+            if (1..=MAX_SUBTREE_LEVELS as u8).contains(&level)
+                && (!key.is_in_meta_bucket() || level == METADATA_BUCKET_LEVEL)
+            {
+                let (internal, leaves) = parents_and_points(&[key], &levels);
+                proof.parents_commitments = internal
+                    .keys()
+                    .chain(leaves.keys())
+                    .map(|n| (connect_parent_id(*n), mock_commitment()))
+                    .collect();
+            }
+            proof.levels = levels;
+            proof
+        };
+
+        // Invalid data/meta levels (including shift-overflow levels) are rejected before any shift.
+        for (bucket, bad_level) in [
+            (data_bucket, 0u8),
+            (data_bucket, MAX_SUBTREE_LEVELS as u8 + 1),
+            (data_bucket, 8),
+            (data_bucket, u8::MAX),
+            (meta_bucket, 0),
+            (meta_bucket, 2),
+            (meta_bucket, u8::MAX),
+        ] {
+            let key = SaltKey::from((bucket, 0));
+            let proof = mock_proof_for(key, bad_level);
+            assert!(matches!(
+                proof.create_indexed_queries(&BTreeMap::from([(key, None)])),
+                Err(ProofError::StateReadError { reason }) if reason.contains("outside 1..=")
+            ));
+        }
+
+        // Max valid level (5) with max 40-bit slot and max-size SaltValue (94B) succeeds,
+        // while an extra `levels` entry, a 95B overrun, or non-zero trailing padding is rejected.
+        let max_key = SaltKey::from((data_bucket, BUCKET_SLOT_ID_MASK));
+        let proof_l5 = mock_proof_for(max_key, MAX_SUBTREE_LEVELS as u8);
+        let max_val = SaltValue::new(&[1u8; 20], &[2u8; MAX_SALT_VALUE_BYTES - 22]);
+        assert_eq!(max_val.data_len(), MAX_SALT_VALUE_BYTES);
+        assert!(proof_l5
+            .create_indexed_queries(&BTreeMap::from([(max_key, Some(max_val.clone()))]))
+            .is_ok());
+
+        let mut extra_level = proof_l5.clone();
+        extra_level.levels.insert(data_bucket + 1, 1);
+        assert!(matches!(
+            extra_level.create_indexed_queries(&BTreeMap::from([(max_key, None)])),
+            Err(ProofError::StateReadError { reason })
+                if reason.contains("unknown bucket level info")
+        ));
+
+        let mut overrun = max_val;
+        overrun.data[1] += 1;
+        assert!(matches!(
+            proof_l5.create_indexed_queries(&BTreeMap::from([(max_key, Some(overrun))])),
+            Err(ProofError::StateReadError { reason }) if reason.contains("Malformed SaltValue")
+        ));
+
+        let padded_val = SaltValue::new(&[1u8; 20], &[2u8; 40]);
+        assert!(proof_l5
+            .create_indexed_queries(&BTreeMap::from([(max_key, Some(padded_val.clone()))]))
+            .is_ok());
+        for pad_idx in [padded_val.data_len(), MAX_SALT_VALUE_BYTES - 1] {
+            let mut non_zero_pad = padded_val.clone();
+            non_zero_pad.data[pad_idx] = 0xFF;
+            assert!(matches!(
+                proof_l5.create_indexed_queries(&BTreeMap::from([(max_key, Some(non_zero_pad))])),
+                Err(ProofError::StateReadError { reason }) if reason.contains("Malformed SaltValue")
+            ));
+        }
+
+        // Valid metadata key at the upper slot boundary succeeds.
+        let valid_meta_key = SaltKey::from((meta_bucket, (META_BUCKET_SIZE - 1) as u64));
+        let proof_meta = mock_proof_for(valid_meta_key, METADATA_BUCKET_LEVEL);
+        assert!(proof_meta
+            .create_indexed_queries(&BTreeMap::from([(
+                valid_meta_key,
+                Some(BucketMeta::default().into()),
+            )]))
+            .is_ok());
+
+        // Out-of-range meta slots and level 2..=4 data slots return InvalidSaltKey.
+        let cases = [
+            (meta_bucket, METADATA_BUCKET_LEVEL, META_BUCKET_SIZE as u64),
+            (meta_bucket, METADATA_BUCKET_LEVEL, (1u64 << 32) | 5),
+            (data_bucket, 2, 1u64 << (2 * TRIE_WIDTH_BITS)),
+            (data_bucket, 3, 1u64 << (3 * TRIE_WIDTH_BITS)),
+            (data_bucket, 4, 1u64 << (4 * TRIE_WIDTH_BITS)),
+        ];
+        for (bucket, level, bad_slot) in cases {
+            let bad_key = SaltKey::from((bucket, bad_slot));
+            let expected_cap = 1u64 << (usize::from(level) * TRIE_WIDTH_BITS);
+            let mut proof = crate::proof::salt_witness::create_mock_proof();
+            proof.levels = [(bucket, level)].into_iter().collect();
+            assert!(matches!(
+                proof.create_indexed_queries(&BTreeMap::from([(bad_key, None)])),
+                Err(ProofError::InvalidSaltKey { key, capacity })
+                    if key == bad_key && capacity == expected_cap
+            ));
+        }
     }
 }

@@ -817,6 +817,9 @@ impl<'a, Store: StateReader> EphemeralSaltState<'a, Store> {
     ) -> Result<Option<(SaltKey, SaltValue)>, Store::Error> {
         match self.store.plain_value_fast(plain_key) {
             Ok(salt_key) => {
+                if salt_key.bucket_id() != hasher::bucket_id(plain_key) {
+                    return Ok(None);
+                }
                 // Verify the plain key actually exists at this location
                 match self.value(salt_key)? {
                     Some(salt_val) if salt_val.key() == plain_key => Ok(Some((salt_key, salt_val))),
