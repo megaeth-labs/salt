@@ -577,3 +577,42 @@ fn rejects_kv_hash_resplit_under_policy() {
         Err(ProofError::StateReadError { .. })
     ));
 }
+
+#[test]
+fn rejects_reserved_metadata_buckets() {
+    let store = MemStore::new();
+    let empty_root = StateRoot::rebuild(&store).unwrap().0;
+
+    // The lowest valid data-bucket metadata slot `(256, 0)` succeeds and verifies.
+    let first_valid_meta = bucket_metadata_key(NUM_META_BUCKETS as BucketId);
+    assert_eq!(first_valid_meta, SaltKey::from((256u32, 0u64)));
+    let valid_sw = SaltWitness::create(&[first_valid_meta], &store).unwrap();
+    assert_eq!(valid_sw.state_root().unwrap(), empty_root);
+    assert!(valid_sw.verify_proof().is_ok());
+    assert!(Witness::from(valid_sw).verify().is_ok());
+
+    // Reserved metadata buckets `0..256` do not address any valid data bucket.
+    for reserved_key in [SaltKey::from((0u32, 0u64)), SaltKey::from((255u32, 255u64))] {
+        // Prover must return InvalidSaltKey cleanly instead of panicking in `store.metadata`.
+        assert!(matches!(
+            SaltWitness::create(&[reserved_key], &store),
+            Err(ProofError::InvalidSaltKey { key, capacity })
+                if key == reserved_key && capacity == META_BUCKET_SIZE as u64
+        ));
+
+        // Even with a valid raw IPA proof opening the reserved slot against the empty root,
+        // `SaltWitness::verify_proof` and `Witness::verify` must reject it explicitly.
+        let proof = SaltProof::create([reserved_key], &store).unwrap();
+        let kvs = BTreeMap::from([(reserved_key, Some(BucketMeta::default().into()))]);
+        assert!(proof.check(&kvs, empty_root).is_ok());
+
+        let sw = SaltWitness { kvs, proof };
+        for res in [sw.verify_proof(), Witness::from(sw).verify()] {
+            assert!(matches!(
+                res,
+                Err(ProofError::InvalidSaltKey { key, capacity })
+                    if key == reserved_key && capacity == META_BUCKET_SIZE as u64
+            ));
+        }
+    }
+}

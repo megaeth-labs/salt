@@ -149,16 +149,16 @@ impl From<SaltWitness> for Witness {
     fn from(salt_witness: SaltWitness) -> Self {
         let mut direct_lookup_tbl = HashMap::new();
         let mut counter = UsedSlotCounter::new(&salt_witness.kvs);
-        for (salt_key, value) in &salt_witness.kvs {
-            if salt_key.is_in_meta_bucket() {
-                continue;
-            }
-            counter.observe(*salt_key, value.is_some());
+        for (&salt_key, value) in salt_witness
+            .kvs
+            .range(SaltKey::from((NUM_META_BUCKETS as BucketId, 0))..)
+        {
+            counter.observe(salt_key, value.is_some());
 
             if let Some(salt_value) = value {
                 if salt_value.data_len() <= MAX_SALT_VALUE_BYTES {
                     let plain_key = salt_value.key().to_vec();
-                    direct_lookup_tbl.insert(plain_key, *salt_key);
+                    direct_lookup_tbl.insert(plain_key, salt_key);
                 }
             }
         }
@@ -1573,12 +1573,23 @@ mod tests {
             .map(|slot| (SaltKey::from((bucket_id, slot)), None))
             .collect();
         kvs.insert(bucket_metadata_key(bucket_id), Some(overrun_meta));
+        kvs.insert(
+            SaltKey::from((NUM_META_BUCKETS as BucketId - 1, 0)),
+            Some(SaltValue::new(&[9u8; 20], &[9u8; 32])),
+        );
+        let first_data_val = SaltValue::new(&[8u8; 20], &[8u8; 32]);
+        let first_data_key = SaltKey::from((NUM_META_BUCKETS as BucketId, 0));
+        kvs.insert(first_data_key, Some(first_data_val.clone()));
         kvs.insert(SaltKey::from((bucket_id, 0)), Some(max_val.clone()));
         kvs.insert(SaltKey::from((bucket_id, 1)), Some(key_len_overrun));
         kvs.insert(SaltKey::from((bucket_id, 2)), Some(value_len_overrun));
 
         let witness = witness_of(kvs);
-        assert_eq!(witness.direct_lookup_tbl.len(), 1);
+        assert_eq!(witness.direct_lookup_tbl.len(), 2);
+        assert_eq!(
+            witness.direct_lookup_tbl.get(first_data_val.key()),
+            Some(&first_data_key)
+        );
         assert_eq!(
             witness.direct_lookup_tbl.get(max_val.key()),
             Some(&SaltKey::from((bucket_id, 0)))

@@ -58,6 +58,18 @@ pub struct SaltWitness {
     pub proof: SaltProof,
 }
 
+/// Extracts the data bucket ID addressed by a metadata storage key, rejecting
+/// out-of-range metadata slots (`slot_id >= META_BUCKET_SIZE`) and reserved
+/// metadata buckets `0..256` whose decoded bucket ID is not a valid data bucket.
+fn metadata_data_bucket_id(salt_key: SaltKey) -> Result<BucketId, ProofError> {
+    try_bucket_id_from_metadata_key(salt_key)
+        .filter(|&bucket_id| is_valid_data_bucket(bucket_id))
+        .ok_or(ProofError::InvalidSaltKey {
+            key: salt_key,
+            capacity: META_BUCKET_SIZE as u64,
+        })
+}
+
 impl SaltWitness {
     /// Creates a salt witness for a given set of keys with their cryptographic proof.
     ///
@@ -85,12 +97,7 @@ impl SaltWitness {
         let kvs = iter!(keys)
             .map(|&salt_key| {
                 let value = if salt_key.is_in_meta_bucket() {
-                    let bucket_id = try_bucket_id_from_metadata_key(salt_key).ok_or(
-                        ProofError::InvalidSaltKey {
-                            key: salt_key,
-                            capacity: META_BUCKET_SIZE as u64,
-                        },
-                    )?;
+                    let bucket_id = metadata_data_bucket_id(salt_key)?;
                     store.metadata(bucket_id).map(|meta| Some(meta.into()))
                 } else {
                     // Handle regular data keys
@@ -137,16 +144,12 @@ impl SaltWitness {
 
         // Validate every witnessed metadata entry and bind it to `proof.levels` and slot bounds.
         for (&salt_key, opt_val) in self.kvs.range(METADATA_KEYS_RANGE) {
+            let bucket_id = metadata_data_bucket_id(salt_key)?;
             let Some(meta) = opt_val.as_ref().and_then(|v| BucketMeta::try_from(v).ok()) else {
                 return Err(ProofError::StateReadError {
                     reason: format!("Invalid metadata entry for key {salt_key:?}"),
                 });
             };
-            let bucket_id =
-                try_bucket_id_from_metadata_key(salt_key).ok_or(ProofError::InvalidSaltKey {
-                    key: salt_key,
-                    capacity: META_BUCKET_SIZE as u64,
-                })?;
             if let Some(&level) = self.proof.levels.get(&bucket_id) {
                 let expected = (MAX_SUBTREE_LEVELS - subtree_root_level(meta.capacity)) as u8;
                 if level != expected {
@@ -958,15 +961,22 @@ mod tests {
     }
 
     #[test]
-    fn test_salt_witness_create_rejects_out_of_range_metadata_slot() {
+    fn test_salt_witness_create_rejects_invalid_metadata_keys() {
         let store = MemStore::new();
-        for bad_slot in [META_BUCKET_SIZE as u64, (1u64 << 32) | 7] {
-            let bad_key = SaltKey::from((256u32, bad_slot));
+        for bad_key in [
+            SaltKey::from((0u32, 0u64)),
+            SaltKey::from((255u32, (META_BUCKET_SIZE - 1) as u64)),
+            SaltKey::from((256u32, META_BUCKET_SIZE as u64)),
+            SaltKey::from((256u32, (1u64 << 32) | 7)),
+        ] {
             assert!(matches!(
                 SaltWitness::create(&[bad_key], &store),
                 Err(ProofError::InvalidSaltKey { key, capacity })
                     if key == bad_key && capacity == META_BUCKET_SIZE as u64
             ));
         }
+
+        let first_valid_meta = SaltKey::from((256u32, 0u64));
+        assert!(SaltWitness::create(&[first_valid_meta], &store).is_ok());
     }
 }

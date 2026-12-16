@@ -322,15 +322,11 @@ impl SaltProof {
         // (node, position) pairs, the order the maps of `parents_and_points` are walked in.
         let (keys_to_verify, values): (Vec<SaltKey>, Vec<&Option<SaltValue>>) = kvs.iter().unzip();
         let (internal_nodes, leaf_nodes) = sorted_parents_and_points(&keys_to_verify, &self.levels);
-        if leaf_nodes.len() != keys_to_verify.len() {
-            return Err(ProofError::StateReadError {
-                reason: format!(
-                    "Leaf query count {} does not match key count {}",
-                    leaf_nodes.len(),
-                    keys_to_verify.len()
-                ),
-            });
-        }
+        debug_assert_eq!(
+            leaf_nodes.len(),
+            keys_to_verify.len(),
+            "validated keys map bijectively to leaf queries"
+        );
 
         // Convert logical parent IDs to their commitment storage IDs and validate that the proof
         // contains and ONLY contains commitments for all required nodes.
@@ -1939,6 +1935,16 @@ mod tests {
                 Err(ProofError::StateReadError { reason }) if reason.contains("Malformed SaltValue")
             ));
         }
+
+        // Valid metadata key at the upper slot boundary succeeds.
+        let valid_meta_key = SaltKey::from((meta_bucket, (META_BUCKET_SIZE - 1) as u64));
+        let proof_meta = mock_proof_for(valid_meta_key, METADATA_BUCKET_LEVEL);
+        assert!(proof_meta
+            .create_indexed_queries(&BTreeMap::from([(
+                valid_meta_key,
+                Some(BucketMeta::default().into()),
+            )]))
+            .is_ok());
 
         // Out-of-range meta slots and level 2..=4 data slots return InvalidSaltKey.
         let cases = [

@@ -720,6 +720,9 @@ pub fn bucket_metadata_key(bucket_id: BucketId) -> SaltKey {
 /// This is the non-panicking counterpart to [`bucket_id_from_metadata_key`] and should be
 /// preferred for untrusted or unverified inputs. Returns `None` if `key` is not in a
 /// metadata bucket (`!key.is_in_meta_bucket()`) or if `key.slot_id() >= META_BUCKET_SIZE`.
+///
+/// Note that reserved metadata buckets `0..256` decode to `< NUM_META_BUCKETS` (not valid data
+/// buckets); callers that require a data bucket ID must also check [`is_valid_data_bucket`].
 #[inline]
 pub const fn try_bucket_id_from_metadata_key(key: SaltKey) -> Option<BucketId> {
     if !key.is_in_meta_bucket() || key.slot_id() >= META_BUCKET_SIZE as u64 {
