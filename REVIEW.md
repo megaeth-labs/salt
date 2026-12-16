@@ -1,12 +1,7 @@
 # Code Review Guidelines
 
-The centralized `claude-pr-review` action already applies the baseline rubric (review mindset, priority order, generic correctness/test/observability checks, the "what not to flag" list, severity scale, and previous-thread triage). This file supplements it with rules **specific to salt** or stricter than it; defer to the baseline otherwise, and let these win on conflict.
+Supplements the centralized `claude-pr-review` baseline with rules specific to `salt` (defer to the baseline otherwise; these rules win on conflict):
 
-## Correctness and safety
-
-- **Serde round-trips must be exercised.** A hand-rolled (de)serializer needs a test that actually drives it end-to-end with representative data. An assertion that is true by construction (e.g. `keys.len() == levels.len()` for any map) exercises nothing and passes even on a broken encoder.
-- **No dead configuration.** A manifest/config key that is documented and set but never read is a silent no-op for operators — either honor it in code or remove it from the manifests and docs.
-
-## Tooling and scope
-
-- **Documented local flows must run on stock macOS bash 3.2.** The shell entry points people actually run can't assume bash ≥ 4: no `mapfile`, and guard possibly-empty array expansions with the nounset-safe `${arr[@]+"${arr[@]}"}` idiom — under `set -u`, bash ≤ 4.3 treats an empty `"${arr[@]}"` as unbound even when quoted (see `scripts/mutation_test.sh`).
+- **Non-tautological codec round-trips:** Hand-rolled `(de)serializers` and codecs need end-to-end tests with representative data and malformed-input rejection; flag assertions that hold by construction (e.g. `keys.len() == levels.len()`) and pass even on a broken encoder.
+- **No dead configuration knobs:** Every key added to a config or manifest format must be actively honored in code (not silently ignored); either wire it up or remove it.
+- **Stock macOS bash 3.2 in shell snippets:** Shell scripts and documented shell commands must work on bash 3.2 — no bash ≥ 4 features (e.g. `mapfile`, `declare -A`), and guard possibly-empty array expansions under `set -u` with `${arr[@]+"${arr[@]}"}`.

@@ -1,3 +1,5 @@
-## Bandwagon - WIP
+# banderwagon
 
-Bandwagon is a prime subgroup constructed over the bandersnatach group. It does not use the Decaf technique as that assumes that the Twisted edwards curve is complete, which bandersnatch is not. Note also that unlike Decaf, the 4-torsion subgroup is isomorphic to the Klein-4 group and not Z_4.
+Prime-order subgroup arithmetic over the Bandersnatch elliptic curve, multi-scalar multiplication (including x86_64 AVX-512 IFMA kernels), and the SALT commitment interface (`salt_committer`).
+
+Mathematical notes live in [`docs/`](docs/). Derived from `rust-verkle`; see [`../NOTICE.md`](../NOTICE.md) for attributions and modifications. Licensed under MIT OR Apache-2.0 ([`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICENSE-APACHE)).
