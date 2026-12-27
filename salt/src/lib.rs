@@ -50,7 +50,9 @@ mod codecs;
 pub mod constant;
 pub mod empty_salt;
 pub mod proof;
-pub use proof::{fx_hashmap_serde, NodePolyCache, ProofError, SaltProof, SaltWitness, Witness};
+pub use proof::{
+    fx_hashmap_serde, NodePolyCache, NodePolyRefresh, ProofError, SaltProof, SaltWitness, Witness,
+};
 pub mod state;
 pub use state::{
     hasher, state::EphemeralSaltState, state::PlainStateProvider, updates::StateUpdates,

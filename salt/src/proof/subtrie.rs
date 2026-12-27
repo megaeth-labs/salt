@@ -14,23 +14,30 @@
 //! 4. Read the commitment of every parent node
 //! 5. Resolve every parent's polynomial, from the process-wide node-polynomial cache or storage
 //! 6. Generate IPA prover queries for leaf nodes (bucket contents) and internal nodes (child commitments)
+//! 7. Optionally advance the process-wide node-polynomial cache to the witnessed block's
+//!    post-state from the block's own transition ([`NodePolyRefresh`])
 use crate::{
     constant::{
         default_commitment, BUCKET_SLOT_BITS, BUCKET_SLOT_ID_MASK, DOMAIN_SIZE, MAX_SUBTREE_LEVELS,
-        METADATA_BUCKET_LEVEL, META_BUCKET_SIZE, NUM_META_BUCKETS, STARTING_NODE_ID,
+        METADATA_BUCKET_LEVEL, META_BUCKET_SIZE, NUM_META_BUCKETS, ROOT_NODE_ID, STARTING_NODE_ID,
     },
     proof::{
         commitments::{PathCommitments, SerdeCommitment},
         shape::{connect_parent_id, logic_parent_id, parents_and_points, slot_position},
         ProofError, ProofResult,
     },
+    state::updates::StateUpdates,
     traits::{StateReader, TrieReader},
     trie::{
-        node_utils::{get_child_node, subtree_leaf_start_key},
+        node_utils::{
+            bucket_root_node_id, get_child_node, get_parent_node, subtree_leaf_for_key,
+            subtree_leaf_start_key, vc_position_in_parent,
+        },
         trie::{kv_hash, shared_committer},
     },
     types::{
-        subtree_root_level, BucketId, BucketMeta, CommitmentBytes, NodeId, SaltKey, SaltValue,
+        get_bfs_level, get_local_number, subtree_root_level, try_bucket_id_from_metadata_key,
+        BucketId, BucketMeta, CommitmentBytes, NodeId, SaltKey, SaltValue, METADATA_KEYS_RANGE,
     },
     SlotId,
 };
@@ -42,9 +49,10 @@ use salt_macros::{chunks, iter, reduce, thread_chunk_size};
 use std::collections::BTreeSet;
 use std::{format, string::ToString, sync::Arc, vec, vec::Vec};
 
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use rustc_hash::FxBuildHasher;
 type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+type FxHashSet<K> = HashSet<K, FxBuildHasher>;
 
 /// Process-wide cache of node polynomials, keyed by node id and validated by the node's
 /// commitment.
@@ -53,7 +61,7 @@ type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 /// polynomial was last built has the same 256 child scalars (internal node) or slot scalars
 /// (leaf node), and the store reads plus scalar conversions that produce them can be skipped.
 /// Consecutive blocks share most of their authentication paths, which is what makes the hit
-/// rate worth the memory: by default at most 32768 polynomials of 8 KiB each, 256 MiB
+/// rate worth the memory: by default at most 32,768 polynomials of 8 KiB each, 256 MiB
 /// ([`NodePolyCache::set_capacity`]). A full shard evicts one polynomial per new node and
 /// passes over those used since it last considered them, so the paths that proof after
 /// proof walks outlive the leaves a single proof touched.
@@ -66,6 +74,10 @@ type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 /// to the commitment it was read at: one check for all the polynomials a call rebuilds
 /// ([`batch_opens`]), and one per polynomial only when that fails. One that does not open is
 /// used for this proof and dropped.
+///
+/// Because [`batch_opens`] runs a variable-base MSM of size `misses.len()`, a single miss
+/// burst exceeding [`NodePolyCache::max_insert_batch`] skips both [`batch_opens`] and cache
+/// insertion and returns the rebuilt polynomials directly.
 mod node_poly_cache {
     use super::*;
     use crate::{Lazy, RwLock};
@@ -98,20 +110,60 @@ mod node_poly_cache {
     /// [`NodePolyCache::global`] for the one instance a process has.
     ///
     /// A cached polynomial saves the store reads and scalar conversions that rebuild it, and
-    /// costs 8 KiB while it is kept. The default bound suits a process that proves block
-    /// after block; one that creates a single proof, or cannot spare the memory, can lower it
-    /// or turn the cache off with [`set_capacity`](Self::set_capacity).
+    /// costs 8 KiB while it is kept.
+    ///
+    /// # Sizing Guidance
+    ///
+    /// SALT's static main trie has `1 + 256 + 65,536 = 65,793` internal nodes across levels
+    /// 0–2 (~514 MiB at 8 KiB per polynomial), above up to `16,777,216` bucket roots at
+    /// level 3.
+    ///
+    /// - [`DEFAULT_CAPACITY`](Self::DEFAULT_CAPACITY) (`32,768` polynomials, 256 MiB) is a
+    ///   conservative library default for tests, light tools, and memory-constrained hosts.
+    ///   Callers that build a single proof or cannot spare the memory can lower it or turn the
+    ///   cache off with [`set_capacity`](Self::set_capacity).
+    /// - Dedicated mainnet replayers and witness producers should size the cache to at least
+    ///   `262,144` entries (2 GiB) via `NodePolyCache::global().set_capacity(262_144)` so all
+    ///   65,793 main-trie internal nodes stay resident without L2 thrashing alongside ~196k
+    ///   hot bucket leaves, and pass [`NodePolyRefresh`] via `create_with_refresh` to keep
+    ///   modified paths warm across consecutive blocks.
+    ///
+    /// # Large-Miss Bypass Guard
+    ///
+    /// Every cache miss batch inserted during proof creation is validated against the store's
+    /// commitments using a variable-base MSM of size `misses.len()` (`batch_opens`), preventing
+    /// inconsistent stores from poisoning the cache. On monster stress blocks that miss tens of
+    /// thousands of parents in one pass, running that variable-base MSM only to immediately
+    /// evict the cache regresses witness throughput. When a single resolution pass misses more
+    /// than [`max_insert_batch`](Self::max_insert_batch) polynomials (defaulting to
+    /// `min(capacity / 2, DEFAULT_MAX_INSERT_BATCH)` = `8,192`), `batch_opens` and cache
+    /// insertion are skipped automatically and the rebuilt polynomials are used directly for
+    /// the proof.
     pub struct NodePolyCache {
         shards: Vec<RwLock<Shard>>,
         max_per_shard: AtomicUsize,
+        max_insert_batch: AtomicUsize,
     }
 
     static CACHE: Lazy<NodePolyCache> =
         Lazy::new(|| NodePolyCache::with_capacity(NodePolyCache::DEFAULT_CAPACITY));
 
     impl NodePolyCache {
-        /// The bound a cache starts with: 32768 polynomials, 256 MiB.
+        /// The conservative default bound a cache starts with: 32,768 polynomials (256 MiB).
+        ///
+        /// Dedicated mainnet replayers should raise this to at least `262,144` (2 GiB) via
+        /// [`set_capacity`](Self::set_capacity) so all 65,793 main-trie internal nodes
+        /// (levels 0–2) stay resident without L2 thrashing.
         pub const DEFAULT_CAPACITY: usize = SHARDS * 512;
+
+        /// Default upper bound on cache misses validated and inserted in a single resolution
+        /// pass: 8,192 polynomials (64 MiB).
+        ///
+        /// Normal warm-up and steady-state blocks miss tens to a few thousand parents per
+        /// pass and always populate the cache; monster stress blocks (20k–62k misses/block)
+        /// exceed this ceiling and automatically bypass the variable-base `batch_opens` MSM
+        /// and cache thrashing.
+        pub const DEFAULT_MAX_INSERT_BATCH: usize = 8_192;
 
         /// The cache every proof and witness creation in this process reads and fills.
         pub fn global() -> &'static Self {
@@ -121,6 +173,30 @@ mod node_poly_cache {
         /// The most polynomials the cache holds, at 8 KiB each.
         pub fn capacity(&self) -> usize {
             self.max_per_shard.load(Ordering::Relaxed) * SHARDS
+        }
+
+        /// Effective maximum number of misses validated (`batch_opens`) and inserted in a
+        /// single proof resolution pass.
+        ///
+        /// Always clamped to `self.capacity() / 2` so one pass (internal nodes or leaves)
+        /// cannot replace more than half the cache in a single shot, and returns `0` when
+        /// the cache is turned off (`capacity() == 0`).
+        pub fn max_insert_batch(&self) -> usize {
+            self.max_insert_batch
+                .load(Ordering::Relaxed)
+                .min(self.capacity() / 2)
+        }
+
+        /// Configures the upper bound on misses validated and inserted per resolution pass.
+        ///
+        /// The effective threshold returned by [`max_insert_batch`](Self::max_insert_batch)
+        /// is clamped to `self.capacity() / 2`. Setting `0` keeps the cache read-only on
+        /// misses (existing entries still serve hits and refreshes, while misses skip
+        /// `batch_opens` and are not inserted); passing
+        /// [`DEFAULT_MAX_INSERT_BATCH`](Self::DEFAULT_MAX_INSERT_BATCH) restores the default
+        /// ceiling.
+        pub fn set_max_insert_batch(&self, limit: usize) {
+            self.max_insert_batch.store(limit, Ordering::Relaxed);
         }
 
         /// Bounds the cache to `polynomials` entries, rounded up to a multiple of its 64
@@ -154,6 +230,7 @@ mod node_poly_cache {
             Self {
                 shards: (0..SHARDS).map(|_| RwLock::new(Shard::default())).collect(),
                 max_per_shard: AtomicUsize::new(polynomials.div_ceil(SHARDS)),
+                max_insert_batch: AtomicUsize::new(Self::DEFAULT_MAX_INSERT_BATCH),
             }
         }
 
@@ -241,6 +318,256 @@ mod node_poly_cache {
     }
 }
 pub use node_poly_cache::NodePolyCache;
+
+/// One block's header-verified trie transition, used to advance the node-polynomial cache to
+/// that block's post-state while the block's own witness is built.
+///
+/// The two fields are the pair [`StateRoot::update_fin`](crate::trie::trie::StateRoot::update_fin)
+/// produced for the block: every node whose commitment changed with its pre- and post-state
+/// commitment, and every slot that changed with its old and new value. The witness proves the
+/// pre-state, so the validated polynomials it resolves are exactly the bases this transition
+/// transforms; the refresh runs after the witness's own lookups, patches each changed node's
+/// polynomial at its changed positions and inserts the result under the node's new commitment,
+/// so the next block's witness hits instead of rebuilding from storage. Entries stay validated
+/// by commitment, so a stale or foreign entry is only ever a miss, never a wrong witness.
+///
+/// The store the witness reads must be the transition's pre-state, the view `update_fin` ran
+/// on; a parent the witness read at any other commitment is skipped. Applying one transition
+/// again (a retried witness) derives the same polynomial from a base validated at the same
+/// old commitment and inserts the same entry, so a refresh is idempotent.
+pub struct NodePolyRefresh<'a> {
+    /// The block's changed nodes as `(node, (old commitment, new commitment))`.
+    pub trie_updates: &'a [(NodeId, (CommitmentBytes, CommitmentBytes))],
+    /// The block's changed slots as `(key, (old value, new value))`.
+    pub state_updates: &'a StateUpdates,
+}
+
+/// The changed positions of one parent's polynomial, with the parent's pre- and post-state
+/// commitment.
+struct ParentPatch {
+    old: CommitmentBytes,
+    new: CommitmentBytes,
+    positions: Vec<(usize, Fr)>,
+}
+
+/// Returns the bucket id encoded in a subtree node's upper 24 bits, or `None` for main-trie
+/// nodes (whose upper 24 bits are zero).
+fn subtree_bucket_id(node: NodeId) -> Option<BucketId> {
+    let bucket = (node >> BUCKET_SLOT_BITS) as BucketId;
+    (bucket != 0).then_some(bucket)
+}
+
+/// Derives, from the block's outputs alone, which position of which cached polynomial takes
+/// which new scalar. Keys are physical node ids as the cache uses them
+/// ([`connect_parent_id`]): a bucket whose subtree top changed is keyed by its main-trie
+/// bucket root, like the witness keys it.
+///
+/// The plan is complete for every parent it emits: every node whose commitment
+/// changed is in `trie_updates`, so a parent's unchanged positions keep the base's values and
+/// its changed positions are exactly its changed children (internal node) or changed slots
+/// (leaf). Shapes where a per-position patch is wrong under a valid commitment are excluded
+/// whole: a bucket whose capacity changes is frozen and every patch inside it is dropped,
+/// while the bucket root's position in its main-trie parent is still patched, because that
+/// `(old, new)` pair is a true transition of the main-trie node.
+fn refresh_plan(refresh: &NodePolyRefresh<'_>) -> FxHashMap<NodeId, ParentPatch> {
+    // Fold duplicates to the first old and the last new commitment.
+    let mut changed: FxHashMap<NodeId, (CommitmentBytes, CommitmentBytes)> =
+        FxHashMap::with_capacity_and_hasher(refresh.trie_updates.len(), FxBuildHasher);
+    for &(node, (old, new)) in refresh.trie_updates {
+        changed
+            .entry(node)
+            .and_modify(|pair| pair.1 = new)
+            .or_insert((old, new));
+    }
+
+    // Buckets whose capacity changes: the trie emits their old top with a default old
+    // commitment and resets contracted nodes without their children, so nothing inside them
+    // is patched.
+    let capacity = |value: &Option<SaltValue>| {
+        value
+            .as_ref()
+            .and_then(|value| BucketMeta::try_from(value).ok())
+            .map(|meta| meta.capacity)
+    };
+    let frozen: FxHashSet<BucketId> = refresh
+        .state_updates
+        .data
+        .range(METADATA_KEYS_RANGE)
+        .filter(|(_, (old, new))| match (capacity(old), capacity(new)) {
+            (Some(old), Some(new)) => old != new,
+            _ => true,
+        })
+        .filter_map(|(key, _)| try_bucket_id_from_metadata_key(*key))
+        .collect();
+
+    // A bucket is expanded when any of its subtree nodes changed; its slots then live in
+    // subtree leaves rather than in the bucket root.
+    let expanded: FxHashSet<BucketId> = changed
+        .keys()
+        .filter_map(|&node| subtree_bucket_id(node))
+        .collect();
+
+    // Changed children, keyed by the physical id of the parent whose polynomial holds them.
+    // A changed subtree node is recorded under its own id unless it is the top, which
+    // the trie records under the bucket root; so a subtree child's parent is the top exactly
+    // when the parent is absent from the transition.
+    let mut child_patches: Vec<(NodeId, usize, CommitmentBytes)> =
+        Vec::with_capacity(changed.len());
+    for (&child, &(_, new)) in &changed {
+        if child == ROOT_NODE_ID {
+            continue;
+        }
+        let physical = if let Some(bucket) = subtree_bucket_id(child) {
+            if frozen.contains(&bucket) {
+                continue;
+            }
+            // A subtree node at local level 0 is always a top, never a child.
+            if get_bfs_level(get_local_number(child)) == 0 {
+                continue;
+            }
+            let logical = get_parent_node(&child);
+            if changed.contains_key(&logical) {
+                logical
+            } else {
+                debug_assert!(
+                    changed.contains_key(&bucket_root_node_id(bucket)),
+                    "subtree node {child} changed but neither its parent nor its bucket root did"
+                );
+                bucket_root_node_id(bucket)
+            }
+        } else {
+            get_parent_node(&child)
+        };
+        child_patches.push((physical, vc_position_in_parent(&child), new));
+    }
+
+    // Changed slots, keyed by their leaf. A key whose leaf is absent from the transition
+    // (a slot beyond the bucket's capacity, which the trie drops) is skipped, never
+    // re-attributed to the bucket root.
+    let mut leaf_patches: Vec<(NodeId, usize, Fr)> =
+        Vec::with_capacity(refresh.state_updates.data.len());
+    for (key, (_, new)) in &refresh.state_updates.data {
+        let leaf = if key.is_in_meta_bucket() {
+            bucket_root_node_id(key.bucket_id())
+        } else {
+            let bucket = key.bucket_id();
+            if frozen.contains(&bucket) {
+                continue;
+            }
+            if expanded.contains(&bucket) {
+                let leaf = subtree_leaf_for_key(key);
+                if !changed.contains_key(&leaf) {
+                    continue;
+                }
+                leaf
+            } else {
+                bucket_root_node_id(bucket)
+            }
+        };
+        // An emptied slot takes the bucket kind's default, as `leaf_polynomial` fills it.
+        let scalar = match new {
+            Some(_) => slot_to_field(new),
+            None => empty_slot_scalar(key.bucket_id()),
+        };
+        leaf_patches.push((leaf, slot_position(key), scalar));
+    }
+
+    // One batch maps every changed child commitment to its scalar; it is the same map the
+    // rebuild applies to a child read from storage.
+    let child_commitments: Vec<CommitmentBytes> = child_patches
+        .iter()
+        .map(|(_, _, commitment)| *commitment)
+        .collect();
+    let child_scalars = Element::hash_commitments(&child_commitments);
+
+    // Group by parent; a parent without an (old, new) pair of its own is not patched.
+    let mut plan: FxHashMap<NodeId, ParentPatch> = FxHashMap::default();
+    let patches = child_patches
+        .iter()
+        .zip(child_scalars)
+        .map(|(&(parent, position, _), scalar)| (parent, position, scalar))
+        .chain(leaf_patches);
+    for (parent, position, scalar) in patches {
+        let Some(&(old, new)) = changed.get(&parent) else {
+            continue;
+        };
+        plan.entry(parent)
+            .or_insert_with(|| ParentPatch {
+                old,
+                new,
+                positions: Vec::new(),
+            })
+            .positions
+            .push((position, scalar));
+    }
+    plan
+}
+
+/// Applies a [`refresh_plan`] to `cache`: for every planned parent, copies a base polynomial
+/// that is validated at the parent's old commitment, overwrites the changed positions and
+/// inserts the result under the new commitment. Returns the number of entries inserted.
+///
+/// The base is the witness's validated in-hand polynomial when the witness read the parent at
+/// exactly the old commitment, else the cached entry for the old commitment, else the parent
+/// is skipped (an entry is only ever derived from a base validated at `old`). Every insert
+/// goes through the shard write lock as a whole `(commitment, polynomial)` pair, so
+/// concurrent witnesses can only ever replace an entry with another valid one.
+fn apply_refresh(
+    cache: &NodePolyCache,
+    plan: FxHashMap<NodeId, ParentPatch>,
+    in_hand: &FxHashMap<NodeId, (CommitmentBytes, Arc<LagrangeBasis>)>,
+) -> usize {
+    let mut refreshed = 0;
+    for (physical, patch) in plan {
+        let base = match in_hand.get(&physical) {
+            Some((read, poly)) => {
+                // The witness resolved this polynomial against the commitment it read, so
+                // it is the pre-state base only if that commitment is the transition's old.
+                let read_at_old = *read == patch.old;
+                debug_assert!(
+                    read_at_old,
+                    "node {physical}: the witness read a commitment other than the refresh's pre-state"
+                );
+                if !read_at_old {
+                    continue;
+                }
+                Arc::clone(poly)
+            }
+            None => match cache.get(physical, &patch.old) {
+                Some(poly) => poly,
+                None => continue,
+            },
+        };
+        let mut values = base.values().to_vec();
+        #[cfg(debug_assertions)]
+        assert_patch_commits(physical, &patch, &values);
+        for &(position, scalar) in &patch.positions {
+            values[position] = scalar;
+        }
+        cache.insert(physical, patch.new, Arc::new(LagrangeBasis::new(values)));
+        refreshed += 1;
+    }
+    refreshed
+}
+
+/// Debug-build self-check of one refreshed entry: the patched positions must carry the
+/// parent's commitment from `old` to exactly `new`, `old + Σ G_i·(s_i − base_i) == new`,
+/// which is how the trie produced `new`. The check reads no store and fails on a wrong
+/// position, a wrong scalar, and a missing or extra position, which commitment validation
+/// alone cannot see.
+#[cfg(debug_assertions)]
+fn assert_patch_commits(physical: NodeId, patch: &ParentPatch, base: &[Fr]) {
+    let committer = shared_committer();
+    let mut acc = Element::from_bytes_unchecked_uncompressed(patch.old);
+    for &(position, scalar) in &patch.positions {
+        acc += committer.mul_index(&(scalar - base[position]), position);
+    }
+    let got = Element::batch_to_commitments(&[acc])[0];
+    assert_eq!(
+        got, patch.new,
+        "refreshed polynomial of node {physical} does not commit to its new commitment"
+    );
+}
 
 // Constants for improved code readability
 const ROOT_LEVEL_CHILD_START: NodeId = 1;
@@ -350,6 +677,15 @@ struct ParentNode {
     commitment: Element,
 }
 
+/// One resolved parent polynomial together with whether it has been validated against its
+/// parent's commitment (either from a cache hit or via [`batch_opens`] / [`opens_to`]).
+///
+/// Only validated polynomials are eligible to seed [`apply_refresh`] bases.
+struct ResolvedPoly {
+    poly: Arc<LagrangeBasis>,
+    validated: bool,
+}
+
 /// Creates IPA prover queries for a given commitment and evaluation points.
 ///
 /// This helper function generates the cryptographic queries needed for IPA (Inner Product Argument)
@@ -368,21 +704,21 @@ struct ParentNode {
 /// A vector of `ProverQuery` objects, one for each evaluation point
 fn create_prover_queries(
     commitment: Element,
-    poly: Arc<LagrangeBasis>,
+    poly: &Arc<LagrangeBasis>,
     points: &BTreeSet<usize>,
 ) -> Vec<ProverQuery> {
     points
         .iter()
         .map(|&i| ProverQuery {
             commitment,
-            poly: Arc::clone(&poly),
+            poly: Arc::clone(poly),
             point: i,
             result: poly.evaluate_in_domain(i),
         })
         .collect()
 }
 
-/// Creates a subtrie infomation for IPA proofs for the given salt keys.
+/// Creates subtrie information for IPA proofs for the given salt keys.
 ///
 /// This function is the core of SALT's proof generation system. It constructs a minimal
 /// subtrie containing all the authentication paths needed to prove the existence or
@@ -393,12 +729,15 @@ fn create_prover_queries(
 ///
 /// * `store` - Storage backend providing access to both trie commitments and bucket data
 /// * `salt_keys` - Pre-sorted and deduplicated keys to generate proofs for
+/// * `refresh` - The witnessed block's own transition, applied to the node-polynomial cache
+///   once this proof's polynomials are resolved (see [`NodePolyRefresh`]); `None` leaves the
+///   cache to the lookups and rebuild inserts alone
 ///
 /// # Returns
 ///
 /// Returns a tuple containing:
 /// * `Vec<ProverQuery>` - IPA prover queries for all nodes in the authentication paths
-/// * `BTreeMap<NodeId, CommitmentBytesW>` - Commitments for all parent nodes in the subtrie
+/// * `PathCommitments` - Commitments for all parent nodes in the subtrie
 /// * `FxHashMap<BucketId, u8>` - Mapping of bucket IDs to their trie levels
 ///
 /// # Errors
@@ -408,6 +747,21 @@ fn create_prover_queries(
 pub(crate) fn create_sub_trie<Store>(
     store: &Store,
     salt_keys: &[SaltKey],
+    refresh: Option<&NodePolyRefresh<'_>>,
+) -> ProofResult<SubTrieInfo>
+where
+    Store: StateReader + TrieReader,
+{
+    create_sub_trie_with_cache(store, salt_keys, refresh, NodePolyCache::global())
+}
+
+/// [`create_sub_trie`] parameterized by `cache` so tests can exercise cache behavior and
+/// refreshes in isolation from [`NodePolyCache::global`].
+fn create_sub_trie_with_cache<Store>(
+    store: &Store,
+    salt_keys: &[SaltKey],
+    refresh: Option<&NodePolyRefresh<'_>>,
+    cache: &NodePolyCache,
 ) -> ProofResult<SubTrieInfo>
 where
     Store: StateReader + TrieReader,
@@ -484,7 +838,6 @@ where
     // Step 5: Resolve the polynomial of every parent, internal nodes in parallel chunks and
     // leaves one per task.
     let (internal_parents, leaf_parents) = parents.split_at(internal_nodes.len());
-    let cache = NodePolyCache::global();
     let internal_polys = resolve_polys(cache, internal_parents, |missing| {
         let chunk_size = thread_chunk_size!(missing.len());
         let chunks = chunks!(missing, chunk_size)
@@ -499,11 +852,33 @@ where
     })?;
 
     // Step 6: One IPA prover query per proven point, in node order.
+    let polys: Vec<ResolvedPoly> = internal_polys.into_iter().chain(leaf_polys).collect();
     let points = internal_nodes.into_values().chain(leaf_nodes.into_values());
-    let polys = internal_polys.into_iter().chain(leaf_polys);
     let mut queries: Vec<ProverQuery> = Vec::new();
-    for ((parent, points), poly) in parents.iter().zip(points).zip(polys) {
-        queries.extend(create_prover_queries(parent.commitment, poly, &points));
+    for ((parent, points), resolved) in parents.iter().zip(points).zip(&polys) {
+        queries.extend(create_prover_queries(
+            parent.commitment,
+            &resolved.poly,
+            &points,
+        ));
+    }
+
+    // Step 7: Advance the cache to the witnessed block's post-state. The queries above are
+    // already built from the pre-state polynomials, so this proof is unaffected; it runs
+    // here rather than after the proof so the entries land before the next block's witness
+    // looks them up. Only validated polynomials seed `in_hand`, so unvalidated rebuilds
+    // (inconsistent stores or large-miss bypass bursts) can never enter the cache through
+    // refresh either.
+    if let Some(refresh) = refresh {
+        if cache.capacity() != 0 {
+            let in_hand: FxHashMap<NodeId, (CommitmentBytes, Arc<LagrangeBasis>)> = parents
+                .iter()
+                .zip(polys)
+                .filter(|(_, resolved)| resolved.validated)
+                .map(|(parent, resolved)| (parent.physical, (parent.bytes, resolved.poly)))
+                .collect();
+            apply_refresh(cache, refresh_plan(refresh), &in_hand);
+        }
     }
 
     Ok((queries, parents_commitments, buckets_level))
@@ -513,12 +888,13 @@ where
 /// the transcript hashes, so a cache hit must not reorder the proof. A parent whose polynomial
 /// `cache` holds for the commitment it was read at skips `rebuild`; the misses are rebuilt
 /// in one call (by logical id, one polynomial per miss) and cached under that commitment, but
-/// only if the polynomial opens to it.
+/// only if the miss batch is within [`NodePolyCache::max_insert_batch`] and the polynomial
+/// opens to its commitment.
 fn resolve_polys(
     cache: &NodePolyCache,
     parents: &[ParentNode],
     rebuild: impl FnOnce(&[NodeId]) -> ProofResult<Vec<LagrangeBasis>>,
-) -> ProofResult<Vec<Arc<LagrangeBasis>>> {
+) -> ProofResult<Vec<ResolvedPoly>> {
     let hits: Vec<Option<Arc<LagrangeBasis>>> = parents
         .iter()
         .map(|parent| cache.get(parent.physical, &parent.bytes))
@@ -529,15 +905,29 @@ fn resolve_polys(
         .filter(|(_, hit)| hit.is_none())
         .map(|(parent, _)| parent)
         .collect();
+    if misses.is_empty() {
+        return Ok(hits
+            .into_iter()
+            .map(|hit| ResolvedPoly {
+                poly: hit.expect("every parent hit when misses is empty"),
+                validated: true,
+            })
+            .collect());
+    }
+
     let missing: Vec<NodeId> = misses.iter().map(|parent| parent.logical).collect();
     let rebuilt: Vec<Arc<LagrangeBasis>> = rebuild(&missing)?.into_iter().map(Arc::new).collect();
 
     // A polynomial rebuilt from a store that does not match the commitment must not be cached
     // under it: the cache is process-wide, so every later proof reading that commitment would
     // reuse it. A consistent store passes the one check for the whole call; only a call that
-    // fails it is gone through node by node, to cache the polynomials that do open. A cache
-    // that is turned off takes nothing, so there is nothing to check.
-    if cache.capacity() != 0 {
+    // fails it is gone through node by node, to cache the polynomials that do open.
+    //
+    // When `misses.len()` exceeds `cache.max_insert_batch()` (which is also `0` when the
+    // cache is turned off), skip `batch_opens` and cache insertion: validating tens of
+    // thousands of cold misses with a variable-base MSM only to immediately thrash the cache
+    // regresses monster stress blocks without improving subsequent hit rates.
+    let validated: Vec<bool> = if misses.len() <= cache.max_insert_batch() {
         let consistent: Vec<bool> = if batch_opens(&misses, &rebuilt) {
             vec![true; misses.len()]
         } else {
@@ -546,17 +936,29 @@ fn resolve_polys(
                 .map(|(parent, poly)| opens_to(poly, &parent.commitment))
                 .collect()
         };
-        for ((parent, poly), consistent) in misses.iter().zip(&rebuilt).zip(consistent) {
+        for ((parent, poly), &consistent) in misses.iter().zip(&rebuilt).zip(&consistent) {
             if consistent {
                 cache.insert(parent.physical, parent.bytes, Arc::clone(poly));
             }
         }
-    }
+        consistent
+    } else {
+        vec![false; misses.len()]
+    };
 
-    let mut rebuilt = rebuilt.into_iter();
+    let mut rebuilt = rebuilt.into_iter().zip(validated);
     Ok(hits
         .into_iter()
-        .map(|hit| hit.unwrap_or_else(|| rebuilt.next().expect("one rebuilt polynomial per miss")))
+        .map(|hit| match hit {
+            Some(poly) => ResolvedPoly {
+                poly,
+                validated: true,
+            },
+            None => {
+                let (poly, validated) = rebuilt.next().expect("one rebuilt polynomial per miss");
+                ResolvedPoly { poly, validated }
+            }
+        })
         .collect())
 }
 
@@ -688,590 +1090,7 @@ fn empty_slot_scalar(bucket_id: BucketId) -> Fr {
     }
 }
 
+// An explicit path avoids the default `proof/subtrie/tests/` directory.
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::constant::{META_BUCKET_SIZE, ROOT_NODE_ID};
-    use crate::proof::test_utils::*;
-    use crate::{
-        mem_store::MemStore,
-        proof::prover::PRECOMPUTED_WEIGHTS,
-        state::state::EphemeralSaltState,
-        trie::trie::{StateRoot, DEFAULT_CRS},
-    };
-    use ark_ff::BigInt;
-    use banderwagon::{Fr, PrimeField, Zero};
-    use hashbrown::HashMap;
-    use ipa_multipoint::{crs::CRS, multiproof::MultiPoint, transcript::Transcript};
-    use rand::{rngs::StdRng, SeedableRng};
-
-    fn setup_test_store() -> (MemStore, SaltKey) {
-        let mut rng = StdRng::seed_from_u64(42);
-        let key = mock_data(&mut rng, 52);
-        let value = mock_data(&mut rng, 32);
-        let kvs: HashMap<_, _> = [(key, Some(value))].iter().cloned().collect();
-
-        let store = MemStore::new();
-        let mut state = EphemeralSaltState::new(&store);
-        let updates = state.update_fin(&kvs).unwrap();
-        store.update_state(updates.clone());
-
-        let mut trie = StateRoot::new(&store);
-        let (_, trie_updates) = trie.update_fin(&updates).unwrap();
-        store.update_trie(trie_updates);
-
-        (store, *updates.data.keys().next().unwrap())
-    }
-
-    fn verify_ipa_proof(queries: Vec<ProverQuery>) -> bool {
-        let crs = CRS::default();
-        let proof = MultiPoint::open(
-            crs.clone(),
-            &PRECOMPUTED_WEIGHTS,
-            &mut Transcript::new(b"st"),
-            queries.clone(),
-        );
-        proof.check(
-            &crs,
-            &PRECOMPUTED_WEIGHTS,
-            &queries.into_iter().map(Into::into).collect::<Vec<_>>(),
-            &mut Transcript::new(b"st"),
-        )
-    }
-
-    #[test]
-    fn create_sub_trie_generates_valid_proofs() {
-        let (store, salt_key) = setup_test_store();
-        let (prover_queries, _, _) = create_sub_trie(&store, &[salt_key]).unwrap();
-        assert!(verify_ipa_proof(prover_queries));
-    }
-
-    #[test]
-    fn lagrange_polynomial_proof_verification() {
-        let crs = CRS::default();
-        let mut coeffs = vec![Fr::zero(); 256];
-        coeffs[0] = Fr::from(BigInt([
-            14950088112150747174,
-            13253162737298189682,
-            10931921008236264693,
-            1309984686389044416,
-        ]));
-        coeffs[208] = Fr::from(BigInt([
-            9954869294274886320,
-            8441215309276124103,
-            16970925962995195932,
-            2055721457450359655,
-        ]));
-
-        let poly = LagrangeBasis::new(coeffs);
-        let query = ProverQuery {
-            commitment: crs.commit_lagrange_poly(&poly),
-            poly: poly.clone().into(),
-            point: 208,
-            result: poly.evaluate_in_domain(208),
-        };
-
-        let proof = MultiPoint::open(
-            crs.clone(),
-            &PRECOMPUTED_WEIGHTS,
-            &mut Transcript::new(b"st"),
-            vec![query.clone()],
-        );
-        assert!(proof.check(
-            &crs,
-            &PRECOMPUTED_WEIGHTS,
-            &[query.into()],
-            &mut Transcript::new(b"st")
-        ));
-    }
-
-    #[test]
-    fn create_sub_trie_scenarios() {
-        let (store, salt_key) = setup_test_store();
-
-        // Single key
-        let (q1, _, _) = create_sub_trie(&store, &[salt_key]).unwrap();
-        assert!(verify_ipa_proof(q1.clone()));
-
-        // Multiple keys
-        let (q2, _, _) = create_sub_trie(
-            &store,
-            &[
-                salt_key,
-                SaltKey::from((salt_key.bucket_id(), salt_key.slot_id() + 1)),
-            ],
-        )
-        .unwrap();
-        assert!(verify_ipa_proof(q2));
-
-        // Duplicate keys
-        let (q3, _, _) = create_sub_trie(&store, &[salt_key, salt_key]).unwrap();
-        assert_eq!(q1.len(), q3.len());
-
-        // Metadata bucket
-        let (q4, _, b4) = create_sub_trie(&store, &[SaltKey::from((0u32, 0u64))]).unwrap();
-        assert!(verify_ipa_proof(q4));
-        assert_eq!(b4[&0], 1);
-
-        // Empty input
-        let res = create_sub_trie(&store, &[]);
-        assert!(res.is_err());
-    }
-
-    #[test]
-    fn leaf_polynomial_with_real_commitment() {
-        let (store, salt_key) = setup_test_store();
-        let parent_node = STARTING_NODE_ID[3] + salt_key.bucket_id() as u64;
-        let commitment =
-            Element::from_bytes_unchecked_uncompressed(store.commitment(parent_node).unwrap());
-        let points = [0, slot_position(&salt_key)].into();
-
-        let poly = Arc::new(leaf_polynomial(&store, parent_node).unwrap());
-        let queries = create_prover_queries(commitment, poly, &points);
-        assert_eq!(queries.len(), 2);
-        assert!(verify_ipa_proof(queries));
-    }
-
-    #[test]
-    fn leaf_polynomial_uses_metadata_default_for_meta_bucket() {
-        let store = MemStore::new();
-        let parent_node = STARTING_NODE_ID[3];
-        let commitment =
-            Element::from_bytes_unchecked_uncompressed(default_commitment(parent_node));
-        let poly = Arc::new(leaf_polynomial(&store, parent_node).unwrap());
-        let queries = create_prover_queries(commitment, poly, &[0, 255].into());
-        let metadata_default = slot_to_field(&Some(BucketMeta::default().into()));
-
-        assert_eq!(
-            queries.iter().map(|q| q.point).collect::<Vec<_>>(),
-            vec![0, 255]
-        );
-        assert!(queries.iter().all(|q| q.result == metadata_default));
-    }
-
-    #[test]
-    fn leaf_polynomial_uses_empty_default_for_data_bucket() {
-        let store = MemStore::new();
-        let parent_node = STARTING_NODE_ID[3] + NUM_META_BUCKETS as NodeId;
-        let commitment =
-            Element::from_bytes_unchecked_uncompressed(default_commitment(parent_node));
-        let poly = Arc::new(leaf_polynomial(&store, parent_node).unwrap());
-        let queries = create_prover_queries(commitment, poly, &[0, 255].into());
-        let empty_default = slot_to_field(&None);
-
-        assert_eq!(
-            queries.iter().map(|q| q.point).collect::<Vec<_>>(),
-            vec![0, 255]
-        );
-        assert!(queries.iter().all(|q| q.result == empty_default));
-    }
-
-    /// A cache bounded to four polynomials per shard, with the pieces the cache tests share:
-    /// node `i` of one shard, a commitment made of one byte, and a polynomial to store.
-    fn small_cache() -> (
-        NodePolyCache,
-        impl Fn(usize) -> NodeId,
-        impl Fn(u8) -> CommitmentBytes,
-        Arc<LagrangeBasis>,
-    ) {
-        use node_poly_cache::SHARDS;
-        (
-            NodePolyCache::with_capacity(4 * SHARDS),
-            // Nodes `7 + i * SHARDS` share one shard.
-            |i| (7 + i * SHARDS) as NodeId,
-            |byte| [byte; 64],
-            Arc::new(LagrangeBasis::new(vec![Fr::zero(); DOMAIN_SIZE])),
-        )
-    }
-
-    /// A full shard evicts one polynomial per new node: the first the hand finds unused since
-    /// its last visit. A polynomial served, or a node cached again, counts as used; a lookup
-    /// at another commitment does not, and neither is a use that the hand has already passed.
-    #[test]
-    fn node_poly_cache_evicts_what_was_not_used_since_the_hand_passed() {
-        let (cache, node, commitment, poly) = small_cache();
-        let nodes = |held: &[usize]| held.iter().map(|&i| node(i)).collect::<Vec<_>>();
-        let insert = |i: usize, byte: u8| cache.insert(node(i), commitment(byte), poly.clone());
-        let hit = |i: usize, byte: u8| cache.get(node(i), &commitment(byte)).is_some();
-
-        // A node of another shard, which nothing below disturbs.
-        cache.insert(8, commitment(1), poly.clone());
-        let with_other_shard = |held: &[usize]| {
-            let mut all = nodes(held);
-            all.push(8);
-            all.sort_unstable();
-            all
-        };
-
-        (0..4).for_each(|i| insert(i, 1));
-        assert_eq!(cache.nodes(), with_other_shard(&[0, 1, 2, 3]));
-        assert!(hit(0, 1) && hit(2, 1));
-        assert!(!hit(1, 2), "another commitment is a miss");
-        assert!(!hit(9, 1), "a node the cache does not hold is a miss");
-
-        // The hand passes node 0 (used) and evicts node 1, then passes node 2 and evicts 3.
-        insert(4, 1);
-        assert_eq!(cache.nodes(), with_other_shard(&[0, 2, 3, 4]));
-        insert(5, 1);
-        assert_eq!(cache.nodes(), with_other_shard(&[0, 2, 4, 5]));
-        // Back at node 0, whose use it has already passed over once.
-        insert(6, 1);
-        assert_eq!(cache.nodes(), with_other_shard(&[2, 4, 5, 6]));
-
-        // Caching node 4 again replaces its polynomial in place and counts as a use, so the
-        // hand passes it and evicts node 2.
-        insert(4, 2);
-        assert_eq!(cache.nodes(), with_other_shard(&[2, 4, 5, 6]));
-        insert(7, 1);
-        assert_eq!(cache.nodes(), with_other_shard(&[4, 5, 6, 7]));
-        assert!(hit(4, 2) && !hit(4, 1));
-
-        // With every polynomial used, the hand makes a full turn and evicts where it began.
-        assert!(hit(5, 1) && hit(6, 1) && hit(7, 1));
-        insert(9, 1);
-        assert_eq!(cache.nodes(), with_other_shard(&[4, 6, 7, 9]));
-    }
-
-    /// The capacity is a bound per shard, rounded up. Lowering it empties the shards that hold
-    /// more than their new share and leaves the rest; zero turns the cache off, and raising
-    /// it again turns it back on. Clearing drops everything and changes no bound.
-    #[test]
-    fn node_poly_cache_capacity_bounds_trims_and_turns_the_cache_off() {
-        use node_poly_cache::SHARDS;
-
-        let (cache, node, commitment, poly) = small_cache();
-        assert_eq!(cache.capacity(), 4 * SHARDS);
-        assert_eq!(NodePolyCache::DEFAULT_CAPACITY, 32768);
-        assert_eq!(
-            NodePolyCache::global().capacity(),
-            NodePolyCache::DEFAULT_CAPACITY
-        );
-
-        // Three nodes in one shard, one in another.
-        (0..3).for_each(|i| cache.insert(node(i), commitment(1), poly.clone()));
-        cache.insert(8, commitment(1), poly.clone());
-        let everything = vec![node(0), 8, node(1), node(2)];
-        assert_eq!(cache.nodes(), everything);
-
-        cache.set_capacity(2 * SHARDS + 1);
-        assert_eq!(cache.capacity(), 3 * SHARDS);
-        assert_eq!(cache.nodes(), everything, "no shard is over three");
-        cache.set_capacity(2 * SHARDS);
-        assert_eq!(cache.nodes(), [8], "the shard holding three is emptied");
-
-        cache.set_capacity(0);
-        assert_eq!(cache.capacity(), 0);
-        assert!(cache.nodes().is_empty());
-        cache.insert(node(0), commitment(1), poly.clone());
-        assert!(
-            cache.nodes().is_empty(),
-            "a cache that is off takes nothing"
-        );
-
-        cache.set_capacity(1);
-        assert_eq!(cache.capacity(), SHARDS);
-        cache.insert(node(0), commitment(1), poly.clone());
-        cache.insert(8, commitment(1), poly.clone());
-        assert_eq!(cache.nodes(), [node(0), 8]);
-        // One polynomial per shard: a second node of a shard takes the first one's place.
-        cache.insert(node(1), commitment(1), poly.clone());
-        assert_eq!(cache.nodes(), [8, node(1)]);
-
-        cache.clear();
-        assert!(cache.nodes().is_empty());
-        assert_eq!(cache.capacity(), SHARDS);
-        cache.insert(node(0), commitment(1), poly);
-        assert_eq!(cache.nodes(), [node(0)]);
-    }
-
-    /// Regression test for PR #152 review comment r4080228453: a store whose trie and state
-    /// disagree must not poison the process-wide node-polynomial cache for consistent stores.
-    ///
-    /// The cache is keyed by (node id, commitment). On a miss, `resolve_polys` reads the
-    /// node's commitment and rebuilds its polynomial from the store's slots or children; it
-    /// files the result only if the polynomial opens to that commitment.
-    ///
-    /// Here `inconsistent` has block 2's state but block 1's trie (`update_state` without
-    /// `update_trie`), so the leaf holding `key` reports block 1's commitment while its slots
-    /// hold block 2's value. Without the check, creating a witness on it files block 2's leaf
-    /// polynomial under block 1's commitment, `consistent` (a correct store of block 1) is
-    /// then served that polynomial, and its witness no longer verifies.
-    ///
-    /// The `inconsistent` witness is created first on purpose: a cache entry for block 1's
-    /// commitment that `consistent` had already filed would hide the problem. The key and
-    /// values come from a seed no other test uses, so the only entries this test could poison
-    /// are ones no other test in the process reads.
-    #[test]
-    fn inconsistent_store_does_not_poison_witnesses_of_a_consistent_store() {
-        use crate::proof::salt_witness::SaltWitness;
-
-        let mut rng = StdRng::seed_from_u64(0x5A17_0152);
-        let key = mock_data(&mut rng, 52);
-        let (block_1_value, block_2_value) = (mock_data(&mut rng, 32), mock_data(&mut rng, 32));
-        let write = |value: &Vec<u8>| -> HashMap<Vec<u8>, Option<Vec<u8>>> {
-            [(key.clone(), Some(value.clone()))].into_iter().collect()
-        };
-
-        // Block 1, fully applied: state and trie agree.
-        let consistent = MemStore::new();
-        let block_1 = EphemeralSaltState::new(&consistent)
-            .update_fin(&write(&block_1_value))
-            .unwrap();
-        consistent.update_state(block_1.clone());
-        let (_, block_1_trie) = StateRoot::new(&consistent).update_fin(&block_1).unwrap();
-        consistent.update_trie(block_1_trie);
-        let salt_key = *block_1.data.keys().next().unwrap();
-
-        // Block 2 on top of it, with only its state applied: the commitments are block 1's.
-        let inconsistent = consistent.clone();
-        let block_2 = EphemeralSaltState::new(&inconsistent)
-            .update_fin(&write(&block_2_value))
-            .unwrap();
-        assert_eq!(*block_2.data.keys().next().unwrap(), salt_key);
-        inconsistent.update_state(block_2);
-
-        // A witness from the inconsistent store cannot verify: its value is block 2's, its
-        // commitments are block 1's. That is the expected cost of the bad store itself.
-        let bad = SaltWitness::create(&[salt_key], &inconsistent).unwrap();
-        assert!(bad.verify_proof().is_err());
-
-        // The consistent store must be unaffected by what the other store did.
-        let good = SaltWitness::create(&[salt_key], &consistent).unwrap();
-        good.verify_proof().expect(
-            "a witness from a consistent store must verify, \
-             whatever other stores the process has proven before",
-        );
-    }
-
-    /// `count` nodes with random polynomials, each read at the commitment its polynomial
-    /// opens to. The commitments come from the CRS directly, not from the committer the
-    /// checks under test use, and a node's physical id differs from its logical one.
-    fn committed_nodes(seed: u64, count: usize) -> (Vec<ParentNode>, Vec<Arc<LagrangeBasis>>) {
-        let mut rng = StdRng::seed_from_u64(seed);
-        (0..count as NodeId)
-            .map(|logical| {
-                let poly = LagrangeBasis::new(
-                    (0..DOMAIN_SIZE)
-                        .map(|_| Fr::from_le_bytes_mod_order(&mock_data(&mut rng, 32)))
-                        .collect(),
-                );
-                let bytes = DEFAULT_CRS
-                    .commit_lagrange_poly(&poly)
-                    .to_bytes_uncompressed();
-                let node = ParentNode {
-                    logical,
-                    physical: logical + 1000,
-                    bytes,
-                    commitment: Element::from_bytes_unchecked_uncompressed(bytes),
-                };
-                (node, Arc::new(poly))
-            })
-            .unzip()
-    }
-
-    /// `poly` with the evaluation at `index` zeroed, which no longer opens to `poly`'s
-    /// commitment: a random evaluation is not zero.
-    fn zeroed_at(poly: &LagrangeBasis, index: usize) -> LagrangeBasis {
-        let mut evaluations: Vec<Fr> = (0..DOMAIN_SIZE)
-            .map(|i| poly.evaluate_in_domain(i))
-            .collect();
-        assert!(!evaluations[index].is_zero());
-        evaluations[index] = Fr::zero();
-        LagrangeBasis::new(evaluations)
-    }
-
-    /// The batch check passes when every polynomial opens to its node's commitment, and fails
-    /// when any does not, however small the difference and wherever it sits in the batch.
-    #[test]
-    fn batch_check_passes_only_when_every_polynomial_opens_to_its_commitment() {
-        let (nodes, polys) = committed_nodes(0xBA7C, 5);
-        let misses: Vec<&ParentNode> = nodes.iter().collect();
-
-        assert!(batch_opens(&misses, &polys));
-        assert!(batch_opens(&misses[..1], &polys[..1]));
-        assert!(batch_opens(&[], &[]));
-
-        // One evaluation of one polynomial differs.
-        for (node, index) in [(0, 0), (3, DOMAIN_SIZE - 1), (4, 17)] {
-            let mut off = polys.clone();
-            off[node] = Arc::new(zeroed_at(&polys[node], index));
-            assert!(!batch_opens(&misses, &off), "node {node}, index {index}");
-            assert!(!batch_opens(&misses[node..=node], &off[node..=node]));
-        }
-
-        // Two polynomials trade places. Each still opens to a commitment of the batch, so
-        // the plain sums of the two sides agree; it is the per-node challenges that tell.
-        let mut swapped = polys.clone();
-        swapped.swap(1, 2);
-        assert!(!batch_opens(&misses, &swapped));
-    }
-
-    /// The challenges are drawn from the batch itself: one per node, 128 bits each, and any
-    /// change to a commitment, a polynomial or the node order moves every one of them.
-    #[test]
-    fn batch_challenges_depend_on_every_commitment_and_polynomial() {
-        let (nodes, polys) = committed_nodes(0xC4A1, 3);
-        let misses: Vec<&ParentNode> = nodes.iter().collect();
-        let challenges = batch_challenges(&misses, &polys);
-
-        assert_eq!(challenges.len(), 3);
-        assert_eq!(challenges, batch_challenges(&misses, &polys));
-        for (i, challenge) in challenges.iter().enumerate() {
-            assert!(!challenge.is_zero());
-            assert_eq!(challenge.into_bigint().0[2..], [0, 0], "128 bits");
-            assert!(!challenges[..i].contains(challenge));
-        }
-        let all_moved =
-            |other: Vec<Fr>| other.len() == 3 && other.iter().zip(&challenges).all(|(a, b)| a != b);
-
-        // The first and the last evaluation of a polynomial.
-        for (node, index) in [(0, 0), (2, DOMAIN_SIZE - 1)] {
-            let mut changed = polys.clone();
-            changed[node] = Arc::new(zeroed_at(&polys[node], index));
-            assert!(all_moved(batch_challenges(&misses, &changed)));
-        }
-
-        // One bit of a commitment's bytes.
-        let mut bytes = nodes[1].bytes;
-        bytes[63] ^= 1;
-        let rewritten = ParentNode {
-            logical: nodes[1].logical,
-            physical: nodes[1].physical,
-            bytes,
-            commitment: nodes[1].commitment,
-        };
-        assert!(all_moved(batch_challenges(
-            &[&nodes[0], &rewritten, &nodes[2]],
-            &polys
-        )));
-
-        // The order of the nodes.
-        let reversed: Vec<Arc<LagrangeBasis>> = polys.iter().rev().cloned().collect();
-        assert!(all_moved(batch_challenges(
-            &[&nodes[2], &nodes[1], &nodes[0]],
-            &reversed
-        )));
-    }
-
-    /// `resolve_polys` hands the proof every polynomial it rebuilt, but caches only those that
-    /// open to the commitment their node was read at: one that does not is rebuilt again by
-    /// the next call, and the ones that do are served from the cache from then on.
-    #[test]
-    fn resolve_polys_caches_only_the_rebuilds_that_open_to_their_commitment() {
-        let cache = NodePolyCache::with_capacity(NodePolyCache::DEFAULT_CAPACITY);
-        let (nodes, polys) = committed_nodes(0x0152, 4);
-        let rebuild = |poly: &Arc<LagrangeBasis>| LagrangeBasis::clone(poly);
-        // What an inconsistent store rebuilds for node 2.
-        let stale = zeroed_at(&polys[2], 0);
-
-        let logical_ids: Vec<NodeId> = nodes.iter().map(|node| node.logical).collect();
-        let first = resolve_polys(&cache, &nodes, |missing| {
-            assert_eq!(missing, logical_ids);
-            Ok(vec![
-                rebuild(&polys[0]),
-                rebuild(&polys[1]),
-                stale.clone(),
-                rebuild(&polys[3]),
-            ])
-        })
-        .unwrap();
-        assert_eq!(*first[2], stale);
-        for (i, node) in nodes.iter().enumerate() {
-            let cached = cache.get(node.physical, &node.bytes);
-            if i == 2 {
-                assert!(cached.is_none());
-            } else {
-                assert_eq!(first[i], polys[i]);
-                assert_eq!(cached.as_ref(), Some(&polys[i]));
-            }
-            assert!(cache.get(node.logical, &node.bytes).is_none());
-        }
-
-        // Node 2 alone is rebuilt again, this time from a consistent store.
-        let second = resolve_polys(&cache, &nodes, |missing| {
-            assert_eq!(missing, [nodes[2].logical]);
-            Ok(vec![rebuild(&polys[2])])
-        })
-        .unwrap();
-        assert_eq!(second, polys);
-
-        let third = resolve_polys(&cache, &nodes, |missing| {
-            assert!(missing.is_empty());
-            Ok(Vec::new())
-        })
-        .unwrap();
-        assert_eq!(third, polys);
-    }
-
-    /// A cache that is turned off serves and takes nothing: every call rebuilds every node.
-    #[test]
-    fn resolve_polys_rebuilds_everything_when_the_cache_is_off() {
-        let cache = NodePolyCache::with_capacity(0);
-        let (nodes, polys) = committed_nodes(0x0FF, 3);
-        let logical_ids: Vec<NodeId> = nodes.iter().map(|node| node.logical).collect();
-
-        for _ in 0..2 {
-            let resolved = resolve_polys(&cache, &nodes, |missing| {
-                assert_eq!(missing, logical_ids);
-                Ok(polys
-                    .iter()
-                    .map(|poly| LagrangeBasis::clone(poly))
-                    .collect())
-            })
-            .unwrap();
-            assert_eq!(resolved, polys);
-            assert!(cache.nodes().is_empty());
-        }
-    }
-
-    #[test]
-    fn internal_polynomials_empty_and_single_node() {
-        let store = MemStore::new();
-
-        // Empty input
-        assert!(internal_polynomials(&store, &[]).unwrap().is_empty());
-
-        // Single internal node
-        let polys = internal_polynomials(&store, &[STARTING_NODE_ID[2]]).unwrap();
-        assert_eq!(polys.len(), 1);
-    }
-
-    #[test]
-    fn internal_polynomials_root_defaults_are_pinned() {
-        let store = MemStore::new();
-        let polys = internal_polynomials(&store, &[ROOT_NODE_ID]).unwrap();
-        let scalars: Vec<Fr> = (0..DOMAIN_SIZE)
-            .map(|i| polys[0].evaluate_in_domain(i))
-            .collect();
-        let expected = Element::batch_map_to_scalar_field(&[
-            Element::from_bytes_unchecked_uncompressed(default_commitment(STARTING_NODE_ID[1])),
-            Element::from_bytes_unchecked_uncompressed(default_commitment(STARTING_NODE_ID[1] + 1)),
-        ]);
-
-        assert_eq!(scalars.len(), DOMAIN_SIZE);
-        assert_eq!(scalars[0], expected[0]);
-        assert!(scalars[1..].iter().all(|scalar| *scalar == expected[1]));
-        assert_ne!(scalars[0], scalars[1]);
-    }
-
-    #[test]
-    fn validate_salt_keys() {
-        let (store, _) = setup_test_store();
-
-        // Invalid meta bucket key (slot_id >= META_BUCKET_SIZE)
-        let invalid_meta_key = SaltKey::from((0u32, META_BUCKET_SIZE as u64));
-        let result = create_sub_trie(&store, &[invalid_meta_key]);
-        assert!(matches!(result, Err(ProofError::InvalidSaltKey { .. })));
-
-        // Invalid data bucket key (slot_id >= capacity)
-        let data_bucket_id = NUM_META_BUCKETS as u32;
-        let invalid_data_key = SaltKey::from((data_bucket_id, 1000u64));
-        let result = create_sub_trie(&store, &[invalid_data_key]);
-        assert!(matches!(result, Err(ProofError::InvalidSaltKey { .. })));
-
-        // Valid keys should work
-        let valid_meta_key = SaltKey::from((0u32, 0u64));
-        let result = create_sub_trie(&store, &[valid_meta_key]);
-        assert!(result.is_ok());
-    }
-}
+#[path = "subtrie_tests/mod.rs"]
+mod tests;

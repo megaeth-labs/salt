@@ -80,7 +80,7 @@ mod test_utils;
 pub use commitments::{PathCommitments, SerdeCommitment};
 pub use prover::{fx_hashmap_serde, SaltProof, SerdeMultiPointProof};
 pub use salt_witness::SaltWitness;
-pub use subtrie::NodePolyCache;
+pub use subtrie::{NodePolyCache, NodePolyRefresh};
 pub use witness::Witness;
 
 /// Error type for proof operations
