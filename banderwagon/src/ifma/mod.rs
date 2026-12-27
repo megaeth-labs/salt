@@ -26,13 +26,21 @@
 //! Compiled only for `x86_64` with `std` (runtime detection of `avx512ifma`); every other target and a host
 //! without the extension take the scalar path through [`crate::Element::from_bytes`].
 #![allow(clippy::needless_range_loop)]
+pub(crate) mod committer;
+pub(crate) mod fr;
+pub(crate) mod msm;
+pub(crate) mod normalize;
+
+use ark_ec::twisted_edwards::TECurveConfig;
+use ark_ed_on_bls12_381_bandersnatch::BandersnatchConfig;
 use ark_ff::{BigInt, BigInteger, FftField, Field, One, PrimeField, Zero};
 use core::arch::x86_64::*;
 use std::sync::OnceLock;
 
-use crate::decoder_arithmetic::{denominator, numerator};
 use crate::lanes::{ChunkDecode, LaneDecoder, CHUNK, TASK_CHUNKS};
 use crate::Fq;
+
+const _: () = assert!(core::mem::size_of::<Fq>() == 32 && core::mem::align_of::<Fq>() >= 8);
 
 const MASK52: u64 = (1u64 << 52) - 1;
 pub(crate) type L5 = [__m512i; 5];
@@ -82,41 +90,95 @@ pub(crate) fn decode_chunks(xs: &[[Fq; CHUNK]]) -> Vec<ChunkDecode> {
     decode_chunks_with(xs, JACOBI_BATCHES)
 }
 
+/// Loads 16 consecutive ark [`Fq`] elements (512 bytes, raw `R = 2^256` Montgomery words) as two
+/// 8-lane limb groups `(even, odd)` without scalar `into_bigint()` Montgomery reductions.
+///
+/// # Safety
+/// `ptr` must be valid for reads of 16 consecutive [`Fq`] elements (512 bytes).
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+unsafe fn load_ark_16(c: &Ctx, ptr: *const Fq) -> (L5, L5) {
+    let base = ptr as *const u8;
+    let mut rows = [_mm512_setzero_si512(); 8];
+    for i in 0..8 {
+        // SAFETY: caller guarantees 16 × 32 = 512 bytes readable at `ptr`.
+        rows[i] = unsafe { _mm512_loadu_si512(base.add(64 * i) as *const _) };
+    }
+    let t = transpose8(&rows);
+    let ev = words_to_limbs(c, &[t[0], t[1], t[2], t[3]]);
+    let od = words_to_limbs(c, &[t[4], t[5], t[6], t[7]]);
+    (ev, od)
+}
+
+/// Converts two 8-lane Montgomery (`R = 2^260`, `< 2p`) groups directly into arkworks [`Fq`]
+/// elements (`R = 2^256`, canonical `< p`) without scalar `Fq::from_bigint` Montgomery conversions.
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+fn store_ark_x2(c: &Ctx, v0: &L5, v1: &L5) -> ([Fq; 8], [Fq; 8]) {
+    let (a0, a1) = mont_mul_x2(c, v0, &c.k_to_ark, v1, &c.k_to_ark);
+    let c0 = canon(c, &a0);
+    let c1 = canon(c, &a1);
+    let w0 = limbs_to_words(&c0);
+    let w1 = limbs_to_words(&c1);
+    let mut s0 = [[0u64; 8]; 4];
+    let mut s1 = [[0u64; 8]; 4];
+    for j in 0..4 {
+        store_words(&mut s0[j], w0[j]);
+        store_words(&mut s1[j], w1[j]);
+    }
+    let mut out0 = [Fq::zero(); 8];
+    let mut out1 = [Fq::zero(); 8];
+    for l in 0..8 {
+        out0[l] = Fq::new_unchecked(BigInt([s0[0][l], s0[1][l], s0[2][l], s0[3][l]]));
+        out1[l] = Fq::new_unchecked(BigInt([s1[0][l], s1[1][l], s1[2][l], s1[3][l]]));
+    }
+    (out0, out1)
+}
+
 /// [`decode_chunks`] with the Jacobi batch count a parameter, so a test can force lanes through the
 /// exponentiation fallback.
 #[target_feature(enable = "avx512f,avx512ifma")]
 fn decode_chunks_with(xs: &[[Fq; CHUNK]], jacobi_batches: usize) -> Vec<ChunkDecode> {
     assert!(!xs.is_empty() && xs.len() <= TASK_CHUNKS);
+    const { assert!(CHUNK == 32 && GROUPS == 4) };
     let c = context();
     let n = xs.len();
     let mut nv = [[c.one; GROUPS]; TASK_CHUNKS];
     let mut dv = [c.one; GROUPS * TASK_CHUNKS];
     let mut qr_mask = [[0u8; GROUPS]; TASK_CHUNKS];
     for (k, chunk) in xs.iter().enumerate() {
-        let mut nn = [Fq::one(); CHUNK];
-        let mut den = [Fq::one(); CHUNK];
-        for i in 0..CHUNK {
-            let x2 = chunk[i].square();
-            nn[i] = numerator(x2);
-            den[i] = denominator(x2);
-            // a zero here would not stop the shared inversion: it would turn every inverse of the
-            // task into zero
-            assert!(!den[i].is_zero(), "d·x² − 1 is nonzero: d is not a square");
-        }
-        for g in 0..GROUPS {
-            nv[k][g] = load(c, nn[g * 8..g * 8 + 8].try_into().unwrap());
-            dv[k * GROUPS + g] = load(c, den[g * 8..g * 8 + 8].try_into().unwrap());
-        }
-        // subgroup check: 1 − a·x² is a nonzero quadratic residue. That is −n for the numerator
-        // n = a·x² − 1 already in lanes, and −1 is a square (p ≡ 1 mod 4), so the symbol taken is
-        // n's: its Jacobi symbol in lanes (two groups at a time keep the divstep state in
-        // registers); a lane the divsteps leave unsettled takes its group's Euler exponentiation,
-        // the same test as the scalar path's `legendre()`
+        // Load all 32 `x` coordinates directly in ark Montgomery form (2 × 16 via `transpose8`),
+        // scale into lane Montgomery form (`R = 2^260`), compute `x²`, `n = a·x² − 1`, and
+        // `d = COEFF_D·x² − 1` completely in 8-lane IFMA — zero scalar `Fq` math or `into_bigint()`.
+        // Group `2*pair` holds even indices `16*pair + 2*j`; group `2*pair + 1` holds odd indices.
         for pair in 0..GROUPS / 2 {
-            let (res, dec) =
-                jacobi_multi::<2>(c, &[nv[k][2 * pair], nv[k][2 * pair + 1]], jacobi_batches);
+            let g0 = 2 * pair;
+            let g1 = g0 + 1;
+            // SAFETY: `pair ∈ 0..2` and `chunk.len() == 32`, so 16 elements exist at `pair * 16`.
+            let (xa0, xa1) = unsafe { load_ark_16(c, chunk.as_ptr().add(pair * 16)) };
+            let (x0, x1) = mont_mul_x2(c, &xa0, &c.k264, &xa1, &c.k264);
+            let (x2_0, x2_1) = mont_sqr_x2(c, &x0, &x1);
+            let (ax2_0, dx2_0) = mont_mul_x2(c, &x2_0, &c.neg_five_lane, &x2_0, &c.d_lane);
+            let (ax2_1, dx2_1) = mont_mul_x2(c, &x2_1, &c.neg_five_lane, &x2_1, &c.d_lane);
+            // Canonicalizing before adding `c.neg_one` (< p) guarantees `nv, dv < 2p`.
+            let n0 = add(c, &canon(c, &ax2_0), &c.neg_one);
+            let d0 = add(c, &canon(c, &dx2_0), &c.neg_one);
+            let n1 = add(c, &canon(c, &ax2_1), &c.neg_one);
+            let d1 = add(c, &canon(c, &dx2_1), &c.neg_one);
+            assert_eq!(
+                is_zero(&canon(c, &d0)) | is_zero(&canon(c, &d1)),
+                0,
+                "d·x² − 1 is nonzero: d is not a square"
+            );
+            nv[k][g0] = n0;
+            nv[k][g1] = n1;
+            dv[k * GROUPS + g0] = d0;
+            dv[k * GROUPS + g1] = d1;
+
+            // Subgroup check: `1 − a·x² = −n` is a nonzero QR iff `n` is a nonzero QR (since −1 is QR).
+            let (res, dec) = jacobi_multi::<2>(c, &[n0, n1], jacobi_batches);
             for j in 0..2 {
-                let g = 2 * pair + j;
+                let g = g0 + j;
                 qr_mask[k][g] = res[j];
                 if dec[j] != 0xff {
                     let leg = pow_multi::<1>(c, &[nv[k][g]], &c.modulus_minus_one_div_two);
@@ -125,27 +187,32 @@ fn decode_chunks_with(xs: &[[Fq; CHUNK]], jacobi_batches: usize) -> Vec<ChunkDec
             }
         }
     }
-    // y² = n / d: the inversions of the task's `n` chunks share one d^(p-2)
+    // y² = n / d: the inversions of the task's `n` chunks share one 2-chain `d^(p-2)` (`pow_multi::<2>`).
     let dinv = &mut dv[..n * GROUPS];
     batch_inverse(c, dinv);
     let mut out = Vec::with_capacity(n);
     for k in 0..n {
-        let mut y2: [L5; GROUPS] = [c.one; GROUPS];
-        for g in 0..GROUPS {
-            y2[g] = mont_mul(c, &nv[k][g], &dinv[k * GROUPS + g]);
-        }
+        let base = k * GROUPS;
+        let (y2_0, y2_1) = mont_mul_x2(c, &nv[k][0], &dinv[base], &nv[k][1], &dinv[base + 1]);
+        let (y2_2, y2_3) = mont_mul_x2(c, &nv[k][2], &dinv[base + 2], &nv[k][3], &dinv[base + 3]);
+        let y2 = [y2_0, y2_1, y2_2, y2_3];
         let (y, ok) = sqrt_dlog::<GROUPS>(c, &y2);
         let mut roots = [None; CHUNK];
-        for g in 0..GROUPS {
-            let qr = qr_mask[k][g];
-            let ys = store(c, &y[g]);
+        for pair in 0..GROUPS / 2 {
+            let g0 = 2 * pair;
+            let g1 = g0 + 1;
+            let (ys0, ys1) = store_ark_x2(c, &y[g0], &y[g1]);
+            let qr0 = qr_mask[k][g0] & ok[g0];
+            let qr1 = qr_mask[k][g1] & ok[g1];
+            let base_idx = pair * 16;
             for j in 0..8 {
-                let i = g * 8 + j;
                 let bit = 1u8 << j;
-                if qr & bit == 0 || ok[g] & bit == 0 {
-                    continue;
+                if qr0 & bit != 0 {
+                    roots[base_idx + 2 * j] = Some(ys0[j]);
                 }
-                roots[i] = Some(ys[j]);
+                if qr1 & bit != 0 {
+                    roots[base_idx + 2 * j + 1] = Some(ys1[j]);
+                }
             }
         }
         out.push(roots);
@@ -185,11 +252,22 @@ fn from_limbs52(l: &[u64; 5]) -> BigInt<4> {
 pub(crate) struct Ctx {
     p: L5,
     two_p: L5,
+    pub(crate) three_p: L5,
     n0: __m512i,
     pub(crate) mask: __m512i,
     pub(crate) one: L5,
     one_p: L5,   // one + p: the other representative of 1 below 2p
     neg_one: L5, // −1, canonical (< p)
+    /// `2^516 mod p` (plain): `mont_mul(x_plain, k516) = x · 2^256 mod p` (ark Montgomery form).
+    pub(crate) k516: L5,
+    /// `2^264 mod p` (plain): `mont_mul(x_ark, k264) = x · 2^260 mod p` (lane Montgomery form).
+    k264: L5,
+    /// `2^256 mod p` (plain): `mont_mul(y_lane, k_to_ark) = y · 2^256 mod p` (ark Montgomery form).
+    k_to_ark: L5,
+    /// `COEFF_A = -5` in lane Montgomery form (`(-5) · 2^260 mod p`).
+    neg_five_lane: L5,
+    /// `COEFF_D` in lane Montgomery form (`d · 2^260 mod p`).
+    d_lane: L5,
     r2: [u64; 5],
     trace_minus_one_div_two: [u64; 4],
     modulus_minus_one_div_two: [u64; 4],
@@ -225,18 +303,28 @@ fn ctx() -> Ctx {
         one_p_l[i] = s & MASK52;
         carry = s >> 52;
     }
-    // 2p as 52-bit limbs: p has 255 bits, so the doubling carries nothing out
+    // 2p and 3p as 52-bit limbs: p has 255 bits, so both fit five 52-bit limbs with zero carry out
     let mut two_p_big = Fq::MODULUS;
     assert!(!two_p_big.mul2());
     let two_p_l = to_limbs52(&two_p_big);
+    let mut three_p_l = [0u64; 5];
+    let mut three_carry = 0u64;
+    for i in 0..5 {
+        let s = 3 * p_scalar[i] + three_carry;
+        three_p_l[i] = s & MASK52;
+        three_carry = s >> 52;
+    }
+    assert_eq!(three_carry, 0, "3p fits five limbs");
     let mut p = [_mm512_setzero_si512(); 5];
     let mut two_p = [_mm512_setzero_si512(); 5];
+    let mut three_p = [_mm512_setzero_si512(); 5];
     let mut one = [_mm512_setzero_si512(); 5];
     let mut one_p = [_mm512_setzero_si512(); 5];
     let mut neg_one = [_mm512_setzero_si512(); 5];
     for i in 0..5 {
         p[i] = _mm512_set1_epi64(p_scalar[i] as i64);
         two_p[i] = _mm512_set1_epi64(two_p_l[i] as i64);
+        three_p[i] = _mm512_set1_epi64(three_p_l[i] as i64);
         one[i] = _mm512_set1_epi64(one_l[i] as i64);
         one_p[i] = _mm512_set1_epi64(one_p_l[i] as i64);
         neg_one[i] = _mm512_set1_epi64(neg_one_l[i] as i64);
@@ -244,11 +332,17 @@ fn ctx() -> Ctx {
     let mut c = Ctx {
         p,
         two_p,
+        three_p,
         n0: _mm512_set1_epi64(n0 as i64),
         mask: _mm512_set1_epi64(MASK52 as i64),
         one,
         one_p,
         neg_one,
+        k516: bcast(&to_limbs52(&two.pow([516u64]).into_bigint())),
+        k264: bcast(&to_limbs52(&two.pow([264u64]).into_bigint())),
+        k_to_ark: bcast(&to_limbs52(&two.pow([256u64]).into_bigint())),
+        neg_five_lane: bcast(&bcast_limbs(&BandersnatchConfig::COEFF_A)),
+        d_lane: bcast(&bcast_limbs(&BandersnatchConfig::COEFF_D)),
         r2: to_limbs52(&r2),
         trace_minus_one_div_two: Fq::TRACE_MINUS_ONE_DIV_TWO.0,
         modulus_minus_one_div_two: Fq::MODULUS_MINUS_ONE_DIV_TWO.0,
@@ -315,11 +409,15 @@ pub(crate) fn mont_mul(c: &Ctx, a: &L5, b: &L5) -> L5 {
     let mut t = [zero; 6];
     for i in 0..5 {
         let bi = b[i];
-        for j in 0..5 {
+        t[0] = _mm512_madd52lo_epu64(t[0], a[0], bi);
+        t[1] = _mm512_madd52hi_epu64(t[1], a[0], bi);
+        // `t[0]` is final after `j = 0`; compute `m` early to hide its 4-cycle IFMA latency
+        // behind `j = 1..5`.
+        let m = _mm512_madd52lo_epu64(zero, t[0], c.n0);
+        for j in 1..5 {
             t[j] = _mm512_madd52lo_epu64(t[j], a[j], bi);
             t[j + 1] = _mm512_madd52hi_epu64(t[j + 1], a[j], bi);
         }
-        let m = _mm512_madd52lo_epu64(zero, t[0], c.n0);
         for j in 0..5 {
             t[j] = _mm512_madd52lo_epu64(t[j], m, c.p[j]);
             t[j + 1] = _mm512_madd52hi_epu64(t[j + 1], m, c.p[j]);
@@ -341,6 +439,177 @@ pub(crate) fn mont_mul(c: &Ctx, a: &L5, b: &L5) -> L5 {
         carry = _mm512_srli_epi64(v, 52);
     }
     r
+}
+
+/// Two independent 8-lane Montgomery multiplications interleaved in lock-step so Zen 5's
+/// dual 512-bit IFMA execution ports (P0/P1) issue 2 `vpmadd52`/cycle instead of stalling on
+/// a single chain's 4-cycle latency. Bit-for-bit identical to `(mont_mul(c, a0, b0), mont_mul(c, a1, b1))`.
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+pub(crate) fn mont_mul_x2(c: &Ctx, a0: &L5, b0: &L5, a1: &L5, b1: &L5) -> (L5, L5) {
+    let zero = _mm512_setzero_si512();
+    let mut t0 = [zero; 6];
+    let mut t1 = [zero; 6];
+    for i in 0..5 {
+        let bi0 = b0[i];
+        let bi1 = b1[i];
+        t0[0] = _mm512_madd52lo_epu64(t0[0], a0[0], bi0);
+        t1[0] = _mm512_madd52lo_epu64(t1[0], a1[0], bi1);
+        t0[1] = _mm512_madd52hi_epu64(t0[1], a0[0], bi0);
+        t1[1] = _mm512_madd52hi_epu64(t1[1], a1[0], bi1);
+        let m0 = _mm512_madd52lo_epu64(zero, t0[0], c.n0);
+        let m1 = _mm512_madd52lo_epu64(zero, t1[0], c.n0);
+        for j in 1..5 {
+            t0[j] = _mm512_madd52lo_epu64(t0[j], a0[j], bi0);
+            t1[j] = _mm512_madd52lo_epu64(t1[j], a1[j], bi1);
+            t0[j + 1] = _mm512_madd52hi_epu64(t0[j + 1], a0[j], bi0);
+            t1[j + 1] = _mm512_madd52hi_epu64(t1[j + 1], a1[j], bi1);
+        }
+        for j in 0..5 {
+            let pj = c.p[j];
+            t0[j] = _mm512_madd52lo_epu64(t0[j], m0, pj);
+            t1[j] = _mm512_madd52lo_epu64(t1[j], m1, pj);
+            t0[j + 1] = _mm512_madd52hi_epu64(t0[j + 1], m0, pj);
+            t1[j + 1] = _mm512_madd52hi_epu64(t1[j + 1], m1, pj);
+        }
+        let carry0 = _mm512_srli_epi64(t0[0], 52);
+        let carry1 = _mm512_srli_epi64(t1[0], 52);
+        t0[1] = _mm512_add_epi64(t0[1], carry0);
+        t1[1] = _mm512_add_epi64(t1[1], carry1);
+        t0[0] = t0[1];
+        t0[1] = t0[2];
+        t0[2] = t0[3];
+        t0[3] = t0[4];
+        t0[4] = t0[5];
+        t0[5] = zero;
+        t1[0] = t1[1];
+        t1[1] = t1[2];
+        t1[2] = t1[3];
+        t1[3] = t1[4];
+        t1[4] = t1[5];
+        t1[5] = zero;
+    }
+    let mut r0 = [zero; 5];
+    let mut r1 = [zero; 5];
+    let mut carry0 = zero;
+    let mut carry1 = zero;
+    for j in 0..5 {
+        let v0 = _mm512_add_epi64(t0[j], carry0);
+        let v1 = _mm512_add_epi64(t1[j], carry1);
+        r0[j] = _mm512_and_si512(v0, c.mask);
+        r1[j] = _mm512_and_si512(v1, c.mask);
+        carry0 = _mm512_srli_epi64(v0, 52);
+        carry1 = _mm512_srli_epi64(v1, 52);
+    }
+    (r0, r1)
+}
+
+/// Dedicated 8-lane Montgomery squaring `a² · R⁻¹ mod p` exploiting `a_i · a_j` symmetry:
+/// 85 `vpmadd52` instructions vs 105 in [`mont_mul`] (−19%).
+///
+/// Off-diagonal products are accumulated with unmodified 52-bit limbs (preventing 53-bit
+/// truncation in `vpmadd52`), doubled in place (`<= 8 · 2^52 << 2^64`), then combined with
+/// the 5 diagonal squares before 5-round Montgomery reduction. Bit-for-bit identical to
+/// `mont_mul(c, a, a)` for every input with `a² < p · 2^260`.
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+pub(crate) fn mont_sqr(c: &Ctx, a: &L5) -> L5 {
+    let zero = _mm512_setzero_si512();
+    let mut d = [zero; 10];
+    for i in 0..4 {
+        let ai = a[i];
+        for j in (i + 1)..5 {
+            let k = i + j;
+            d[k] = _mm512_madd52lo_epu64(d[k], ai, a[j]);
+            d[k + 1] = _mm512_madd52hi_epu64(d[k + 1], ai, a[j]);
+        }
+    }
+    for k in 1..9 {
+        d[k] = _mm512_add_epi64(d[k], d[k]);
+    }
+    for i in 0..5 {
+        let ai = a[i];
+        let k = 2 * i;
+        d[k] = _mm512_madd52lo_epu64(d[k], ai, ai);
+        d[k + 1] = _mm512_madd52hi_epu64(d[k + 1], ai, ai);
+    }
+    for i in 0..5 {
+        let m = _mm512_madd52lo_epu64(zero, d[i], c.n0);
+        for j in 0..5 {
+            d[i + j] = _mm512_madd52lo_epu64(d[i + j], m, c.p[j]);
+            d[i + j + 1] = _mm512_madd52hi_epu64(d[i + j + 1], m, c.p[j]);
+        }
+        d[i + 1] = _mm512_add_epi64(d[i + 1], _mm512_srli_epi64(d[i], 52));
+    }
+    let mut r = [zero; 5];
+    let mut carry = zero;
+    for j in 0..5 {
+        let v = _mm512_add_epi64(d[5 + j], carry);
+        r[j] = _mm512_and_si512(v, c.mask);
+        carry = _mm512_srli_epi64(v, 52);
+    }
+    r
+}
+
+/// Two independent 8-lane Montgomery squarings interleaved in lock-step (`85 × 2` `vpmadd52`),
+/// saturating Zen 5's dual 512-bit IFMA execution ports during `pow_multi` and `sqrt_dlog`.
+/// Bit-for-bit identical to `(mont_sqr(c, a0), mont_sqr(c, a1))`.
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+pub(crate) fn mont_sqr_x2(c: &Ctx, a0: &L5, a1: &L5) -> (L5, L5) {
+    let zero = _mm512_setzero_si512();
+    let mut d0 = [zero; 10];
+    let mut d1 = [zero; 10];
+    for i in 0..4 {
+        let ai0 = a0[i];
+        let ai1 = a1[i];
+        for j in (i + 1)..5 {
+            let k = i + j;
+            d0[k] = _mm512_madd52lo_epu64(d0[k], ai0, a0[j]);
+            d1[k] = _mm512_madd52lo_epu64(d1[k], ai1, a1[j]);
+            d0[k + 1] = _mm512_madd52hi_epu64(d0[k + 1], ai0, a0[j]);
+            d1[k + 1] = _mm512_madd52hi_epu64(d1[k + 1], ai1, a1[j]);
+        }
+    }
+    for k in 1..9 {
+        d0[k] = _mm512_add_epi64(d0[k], d0[k]);
+        d1[k] = _mm512_add_epi64(d1[k], d1[k]);
+    }
+    for i in 0..5 {
+        let ai0 = a0[i];
+        let ai1 = a1[i];
+        let k = 2 * i;
+        d0[k] = _mm512_madd52lo_epu64(d0[k], ai0, ai0);
+        d1[k] = _mm512_madd52lo_epu64(d1[k], ai1, ai1);
+        d0[k + 1] = _mm512_madd52hi_epu64(d0[k + 1], ai0, ai0);
+        d1[k + 1] = _mm512_madd52hi_epu64(d1[k + 1], ai1, ai1);
+    }
+    for i in 0..5 {
+        let m0 = _mm512_madd52lo_epu64(zero, d0[i], c.n0);
+        let m1 = _mm512_madd52lo_epu64(zero, d1[i], c.n0);
+        for j in 0..5 {
+            let pj = c.p[j];
+            d0[i + j] = _mm512_madd52lo_epu64(d0[i + j], m0, pj);
+            d1[i + j] = _mm512_madd52lo_epu64(d1[i + j], m1, pj);
+            d0[i + j + 1] = _mm512_madd52hi_epu64(d0[i + j + 1], m0, pj);
+            d1[i + j + 1] = _mm512_madd52hi_epu64(d1[i + j + 1], m1, pj);
+        }
+        d0[i + 1] = _mm512_add_epi64(d0[i + 1], _mm512_srli_epi64(d0[i], 52));
+        d1[i + 1] = _mm512_add_epi64(d1[i + 1], _mm512_srli_epi64(d1[i], 52));
+    }
+    let mut r0 = [zero; 5];
+    let mut r1 = [zero; 5];
+    let mut carry0 = zero;
+    let mut carry1 = zero;
+    for j in 0..5 {
+        let v0 = _mm512_add_epi64(d0[5 + j], carry0);
+        let v1 = _mm512_add_epi64(d1[5 + j], carry1);
+        r0[j] = _mm512_and_si512(v0, c.mask);
+        r1[j] = _mm512_and_si512(v1, c.mask);
+        carry0 = _mm512_srli_epi64(v0, 52);
+        carry1 = _mm512_srli_epi64(v1, 52);
+    }
+    (r0, r1)
 }
 
 /// Lane mask: which lanes of `a` (< 2p, normalized limbs) equal the field element one.
@@ -505,8 +774,7 @@ pub(crate) fn jacobi_multi<const G: usize>(
         }
         let mut all: __mmask8 = 0xff;
         for i in 0..G {
-            let nf = combine_shift(c, &f[i], &g[i], u[i], v[i]);
-            let ng = combine_shift(c, &f[i], &g[i], q[i], r[i]);
+            let (nf, ng) = combine_shift_x2(c, &f[i], &g[i], u[i], v[i], q[i], r[i]);
             f[i] = nf;
             g[i] = ng;
             let mut is_one = _mm512_cmpeq_epi64_mask(f[i][0], one);
@@ -525,38 +793,67 @@ pub(crate) fn jacobi_multi<const G: usize>(
     (residue, decided)
 }
 
-/// `(a·f + b·g) >> JACOBI_K` for normalized five-limb `f, g` and `a, b < 2^52`, exact when the low
-/// `JACOBI_K` bits of the sum are zero (a divstep batch's transition); the result's limbs normalized.
+/// Computes `((u·f + v·g) >> JACOBI_K, (q·f + r·g) >> JACOBI_K)` in lock-step, sharing `f` and
+/// `g` loads across Zen 5's dual 512-bit IFMA ports.
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
-fn combine_shift(c: &Ctx, f: &L5, g: &L5, a: __m512i, b: __m512i) -> L5 {
+fn combine_shift_x2(
+    c: &Ctx,
+    f: &L5,
+    g: &L5,
+    u: __m512i,
+    v: __m512i,
+    q: __m512i,
+    r: __m512i,
+) -> (L5, L5) {
     let zero = _mm512_setzero_si512();
-    let mut t = [zero; 6];
-    let mut hi_prev = zero;
+    let mut t0 = [zero; 6];
+    let mut t1 = [zero; 6];
+    let mut hi0_prev = zero;
+    let mut hi1_prev = zero;
     for j in 0..5 {
-        let lo = _mm512_madd52lo_epu64(_mm512_madd52lo_epu64(zero, a, f[j]), b, g[j]);
-        let hi = _mm512_madd52hi_epu64(_mm512_madd52hi_epu64(zero, a, f[j]), b, g[j]);
-        t[j] = _mm512_add_epi64(lo, hi_prev);
-        hi_prev = hi;
+        let fj = f[j];
+        let gj = g[j];
+        let lo0 = _mm512_madd52lo_epu64(_mm512_madd52lo_epu64(zero, u, fj), v, gj);
+        let lo1 = _mm512_madd52lo_epu64(_mm512_madd52lo_epu64(zero, q, fj), r, gj);
+        let hi0 = _mm512_madd52hi_epu64(_mm512_madd52hi_epu64(zero, u, fj), v, gj);
+        let hi1 = _mm512_madd52hi_epu64(_mm512_madd52hi_epu64(zero, q, fj), r, gj);
+        t0[j] = _mm512_add_epi64(lo0, hi0_prev);
+        t1[j] = _mm512_add_epi64(lo1, hi1_prev);
+        hi0_prev = hi0;
+        hi1_prev = hi1;
     }
-    t[5] = hi_prev;
-    let mut carry = zero;
+    t0[5] = hi0_prev;
+    t1[5] = hi1_prev;
+    let mut c0 = zero;
+    let mut c1 = zero;
     for j in 0..6 {
-        let s = _mm512_add_epi64(t[j], carry);
-        t[j] = _mm512_and_si512(s, c.mask);
-        carry = _mm512_srli_epi64(s, 52);
+        let s0 = _mm512_add_epi64(t0[j], c0);
+        let s1 = _mm512_add_epi64(t1[j], c1);
+        t0[j] = _mm512_and_si512(s0, c.mask);
+        t1[j] = _mm512_and_si512(s1, c.mask);
+        c0 = _mm512_srli_epi64(s0, 52);
+        c1 = _mm512_srli_epi64(s1, 52);
     }
-    let mut out = [zero; 5];
+    let mut out0 = [zero; 5];
+    let mut out1 = [zero; 5];
     for j in 0..5 {
-        out[j] = _mm512_and_si512(
+        out0[j] = _mm512_and_si512(
             _mm512_or_si512(
-                _mm512_srli_epi64(t[j], JACOBI_K),
-                _mm512_slli_epi64(t[j + 1], 52 - JACOBI_K),
+                _mm512_srli_epi64(t0[j], JACOBI_K),
+                _mm512_slli_epi64(t0[j + 1], 52 - JACOBI_K),
+            ),
+            c.mask,
+        );
+        out1[j] = _mm512_and_si512(
+            _mm512_or_si512(
+                _mm512_srli_epi64(t1[j], JACOBI_K),
+                _mm512_slli_epi64(t1[j + 1], 52 - JACOBI_K),
             ),
             c.mask,
         );
     }
-    out
+    (out0, out1)
 }
 
 /// x^e on all lanes, one exponent, 4-bit fixed window, `G` independent groups interleaved for ILP.
@@ -567,7 +864,14 @@ pub(crate) fn pow_multi<const G: usize>(c: &Ctx, x: &[L5; G], e: &[u64; 4]) -> [
         table[g][1] = x[g];
     }
     for i in 2..16 {
-        for g in 0..G {
+        let mut g = 0;
+        while g + 1 < G {
+            let (r0, r1) = mont_mul_x2(c, &table[g][i - 1], &x[g], &table[g + 1][i - 1], &x[g + 1]);
+            table[g][i] = r0;
+            table[g + 1][i] = r1;
+            g += 2;
+        }
+        if g < G {
             table[g][i] = mont_mul(c, &table[g][i - 1], &x[g]);
         }
     }
@@ -577,13 +881,27 @@ pub(crate) fn pow_multi<const G: usize>(c: &Ctx, x: &[L5; G], e: &[u64; 4]) -> [
         let d = ((e[w / 16] >> ((w % 16) * 4)) & 0xf) as usize;
         if started {
             for _ in 0..4 {
-                for g in 0..G {
-                    acc[g] = mont_mul(c, &acc[g], &acc[g]);
+                let mut g = 0;
+                while g + 1 < G {
+                    let (s0, s1) = mont_sqr_x2(c, &acc[g], &acc[g + 1]);
+                    acc[g] = s0;
+                    acc[g + 1] = s1;
+                    g += 2;
+                }
+                if g < G {
+                    acc[g] = mont_sqr(c, &acc[g]);
                 }
             }
         }
         if d != 0 {
-            for g in 0..G {
+            let mut g = 0;
+            while g + 1 < G {
+                let (r0, r1) = mont_mul_x2(c, &acc[g], &table[g][d], &acc[g + 1], &table[g + 1][d]);
+                acc[g] = r0;
+                acc[g + 1] = r1;
+                g += 2;
+            }
+            if g < G {
                 acc[g] = mont_mul(c, &acc[g], &table[g][d]);
             }
             started = true;
@@ -592,26 +910,50 @@ pub(crate) fn pow_multi<const G: usize>(c: &Ctx, x: &[L5; G], e: &[u64; 4]) -> [
     acc
 }
 
-/// Inverts, in place, one to `TASK_CHUNKS * GROUPS` groups of eight nonzero lanes with one
-/// exponentiation: prefix products across the groups, `d^(p-2)` of the last, back-substitution
-/// (Montgomery's trick; for `G` groups, 3(G−1) products + one exponentiation instead of G). Taking the
-/// groups as a slice lets a task of fewer than [`TASK_CHUNKS`] chunks invert only the groups it has.
+/// Inverts, in place, one to `TASK_CHUNKS * GROUPS` groups of eight nonzero lanes using two
+/// interleaved prefix chains and `pow_multi::<2>` (running `mont_sqr_x2` + `mont_mul_x2` across
+/// Zen 5's dual 512-bit IFMA ports instead of stalling on a single serial chain).
 #[target_feature(enable = "avx512f,avx512ifma")]
 pub(crate) fn batch_inverse(c: &Ctx, d: &mut [L5]) {
     let groups = d.len();
     assert!((1..=TASK_CHUNKS * GROUPS).contains(&groups));
+    if groups == 1 {
+        d[0] = pow_multi::<1>(c, &[d[0]], &c.modulus_minus_two)[0];
+        return;
+    }
     let mut prefix = [c.one; TASK_CHUNKS * GROUPS];
     prefix[0] = d[0];
-    for g in 1..groups {
-        prefix[g] = mont_mul(c, &prefix[g - 1], &d[g]);
+    prefix[1] = d[1];
+    let mut g = 2;
+    while g + 1 < groups {
+        let (p0, p1) = mont_mul_x2(c, &prefix[g - 2], &d[g], &prefix[g - 1], &d[g + 1]);
+        prefix[g] = p0;
+        prefix[g + 1] = p1;
+        g += 2;
     }
-    let mut inv = pow_multi::<1>(c, &[prefix[groups - 1]], &c.modulus_minus_two)[0];
-    for g in (1..groups).rev() {
+    if g < groups {
+        prefix[g] = mont_mul(c, &prefix[g - 2], &d[g]);
+    }
+    let last_even = (groups - 1) & !1;
+    let last_odd = if (groups - 1) & 1 == 1 {
+        groups - 1
+    } else {
+        groups - 2
+    };
+    let mut inv = pow_multi::<2>(
+        c,
+        &[prefix[last_even], prefix[last_odd]],
+        &c.modulus_minus_two,
+    );
+    for g in (2..groups).rev() {
+        let parity = g & 1;
         let d_g = d[g];
-        d[g] = mont_mul(c, &inv, &prefix[g - 1]);
-        inv = mont_mul(c, &inv, &d_g);
+        let (dg_inv, next_inv) = mont_mul_x2(c, &inv[parity], &prefix[g - 2], &inv[parity], &d_g);
+        d[g] = dg_inv;
+        inv[parity] = next_inv;
     }
-    d[0] = inv;
+    d[1] = inv[1];
+    d[0] = inv[0];
 }
 
 /// `log_{g^(2^24)}` of eight elements of the order-256 subgroup (binary search over the sorted canonical
@@ -668,7 +1010,17 @@ fn sqrt_dlog<const G: usize>(c: &Ctx, a: &[L5; G]) -> ([L5; G], [__mmask8; G]) {
     let w = pow_multi::<G>(c, a, &c.trace_minus_one_div_two);
     let mut x = [c.one; G]; // w·a: the root up to a 2-power root of unity
     let mut b = [c.one; G]; // a^t = w²·a, in the order-2^32 subgroup
-    for g in 0..G {
+    let mut g = 0;
+    while g + 1 < G {
+        let (x0, x1) = mont_mul_x2(c, &w[g], &a[g], &w[g + 1], &a[g + 1]);
+        let (b0, b1) = mont_mul_x2(c, &x0, &w[g], &x1, &w[g + 1]);
+        x[g] = x0;
+        x[g + 1] = x1;
+        b[g] = b0;
+        b[g + 1] = b1;
+        g += 2;
+    }
+    if g < G {
         x[g] = mont_mul(c, &w[g], &a[g]);
         b[g] = mont_mul(c, &x[g], &w[g]);
     }
@@ -679,42 +1031,142 @@ fn sqrt_dlog<const G: usize>(c: &Ctx, a: &[L5; G]) -> ([L5; G], [__mmask8; G]) {
     for i in 0..4 {
         let mut t = b;
         for _ in 0..(24 - 8 * i) {
-            for g in 0..G {
-                t[g] = mont_mul(c, &t[g], &t[g]);
+            let mut g = 0;
+            while g + 1 < G {
+                let (s0, s1) = mont_sqr_x2(c, &t[g], &t[g + 1]);
+                t[g] = s0;
+                t[g + 1] = s1;
+                g += 2;
+            }
+            if g < G {
+                t[g] = mont_sqr(c, &t[g]);
             }
         }
+        let mut j_win = [_mm512_setzero_si512(); G];
         for g in 0..G {
             let (j, f) = dlog256(c, &t[g]);
             found[g] &= f;
+            j_win[g] = j;
             k[g] = _mm512_or_si512(
                 k[g],
                 _mm512_sllv_epi64(j, _mm512_set1_epi64((8 * i) as i64)),
             );
-            if i < 3 {
-                // SAFETY: `i` is below 3, and `dlog256` returns entries of `dlog_vals`, which are
-                // the exponents 0 to 255.
-                b[g] = mont_mul(c, &b[g], &unsafe { neg_pow_gather(c, i, j) });
+        }
+        if i < 3 {
+            let mut g = 0;
+            while g + 1 < G {
+                // SAFETY: `i` is below 3, and `dlog256` returns entries of `dlog_vals` (`0..256`).
+                let np0 = unsafe { neg_pow_gather(c, i, j_win[g]) };
+                // SAFETY: same as above.
+                let np1 = unsafe { neg_pow_gather(c, i, j_win[g + 1]) };
+                let (b0, b1) = mont_mul_x2(c, &b[g], &np0, &b[g + 1], &np1);
+                b[g] = b0;
+                b[g + 1] = b1;
+                g += 2;
+            }
+            if g < G {
+                // SAFETY: `i` is below 3, and `dlog256` returns entries of `dlog_vals` (`0..256`).
+                let np = unsafe { neg_pow_gather(c, i, j_win[g]) };
+                b[g] = mont_mul(c, &b[g], &np);
             }
         }
     }
     // a residue iff k is even; then √a = w·a·g^(−k/2)
-    let mut ok = [0u8; G];
+    let mut even = [0u8; G];
+    let mut half = [_mm512_setzero_si512(); G];
     for g in 0..G {
-        let even = _mm512_testn_epi64_mask(k[g], _mm512_set1_epi64(1));
-        let half = _mm512_srli_epi64(k[g], 1);
-        let byte = _mm512_set1_epi64(0xff);
-        for i in 0..4 {
-            let j = _mm512_and_si512(
-                _mm512_srlv_epi64(half, _mm512_set1_epi64((8 * i) as i64)),
-                byte,
-            );
-            // SAFETY: `i` is below 4, and `j` was masked to its low eight bits.
-            x[g] = mont_mul(c, &x[g], &unsafe { neg_pow_gather(c, i, j) });
+        even[g] = _mm512_testn_epi64_mask(k[g], _mm512_set1_epi64(1));
+        half[g] = _mm512_srli_epi64(k[g], 1);
+    }
+    let byte = _mm512_set1_epi64(0xff);
+    for i in 0..4 {
+        let shift = _mm512_set1_epi64((8 * i) as i64);
+        let mut g = 0;
+        while g + 1 < G {
+            let j0 = _mm512_and_si512(_mm512_srlv_epi64(half[g], shift), byte);
+            let j1 = _mm512_and_si512(_mm512_srlv_epi64(half[g + 1], shift), byte);
+            // SAFETY: `i < 4` and `j0`, `j1` were masked to their low 8 bits (`0..256`).
+            let np0 = unsafe { neg_pow_gather(c, i, j0) };
+            // SAFETY: same as above.
+            let np1 = unsafe { neg_pow_gather(c, i, j1) };
+            let (x0, x1) = mont_mul_x2(c, &x[g], &np0, &x[g + 1], &np1);
+            x[g] = x0;
+            x[g + 1] = x1;
+            g += 2;
         }
-        let sq = mont_mul(c, &x[g], &x[g]);
-        ok[g] = even & found[g] & eq_lanes(c, &sq, &a[g]);
+        if g < G {
+            let j = _mm512_and_si512(_mm512_srlv_epi64(half[g], shift), byte);
+            // SAFETY: `i < 4` and `j` was masked to its low 8 bits (`0..256`).
+            let np = unsafe { neg_pow_gather(c, i, j) };
+            x[g] = mont_mul(c, &x[g], &np);
+        }
+    }
+    let mut ok = [0u8; G];
+    let mut g = 0;
+    while g + 1 < G {
+        let (sq0, sq1) = mont_sqr_x2(c, &x[g], &x[g + 1]);
+        ok[g] = even[g] & found[g] & eq_lanes(c, &sq0, &a[g]);
+        ok[g + 1] = even[g + 1] & found[g + 1] & eq_lanes(c, &sq1, &a[g + 1]);
+        g += 2;
+    }
+    if g < G {
+        let sq = mont_sqr(c, &x[g]);
+        ok[g] = even[g] & found[g] & eq_lanes(c, &sq, &a[g]);
     }
     (x, ok)
+}
+
+/// 8 × 8 transpose of 64-bit words: `r[i]` holds point `i`'s eight words in; word `j` of every point out.
+#[inline]
+#[target_feature(enable = "avx512f")]
+pub(crate) fn transpose8(r: &[__m512i; 8]) -> [__m512i; 8] {
+    let t0 = _mm512_unpacklo_epi64(r[0], r[1]);
+    let t1 = _mm512_unpackhi_epi64(r[0], r[1]);
+    let t2 = _mm512_unpacklo_epi64(r[2], r[3]);
+    let t3 = _mm512_unpackhi_epi64(r[2], r[3]);
+    let t4 = _mm512_unpacklo_epi64(r[4], r[5]);
+    let t5 = _mm512_unpackhi_epi64(r[4], r[5]);
+    let t6 = _mm512_unpacklo_epi64(r[6], r[7]);
+    let t7 = _mm512_unpackhi_epi64(r[6], r[7]);
+    // 128-bit lanes: gather lanes (0,2) / (1,3) of each pair
+    let u0 = _mm512_shuffle_i64x2::<0x88>(t0, t2);
+    let u1 = _mm512_shuffle_i64x2::<0xdd>(t0, t2);
+    let u2 = _mm512_shuffle_i64x2::<0x88>(t1, t3);
+    let u3 = _mm512_shuffle_i64x2::<0xdd>(t1, t3);
+    let u4 = _mm512_shuffle_i64x2::<0x88>(t4, t6);
+    let u5 = _mm512_shuffle_i64x2::<0xdd>(t4, t6);
+    let u6 = _mm512_shuffle_i64x2::<0x88>(t5, t7);
+    let u7 = _mm512_shuffle_i64x2::<0xdd>(t5, t7);
+    [
+        _mm512_shuffle_i64x2::<0x88>(u0, u4),
+        _mm512_shuffle_i64x2::<0x88>(u2, u6),
+        _mm512_shuffle_i64x2::<0x88>(u1, u5),
+        _mm512_shuffle_i64x2::<0x88>(u3, u7),
+        _mm512_shuffle_i64x2::<0xdd>(u0, u4),
+        _mm512_shuffle_i64x2::<0xdd>(u2, u6),
+        _mm512_shuffle_i64x2::<0xdd>(u1, u5),
+        _mm512_shuffle_i64x2::<0xdd>(u3, u7),
+    ]
+}
+
+/// 8 × 4 transpose of 64-bit words: `r[l]` holds lane `l`'s four words in; word `j` of every lane
+/// out.
+#[inline]
+#[target_feature(enable = "avx512f")]
+pub(crate) fn transpose4(r: &[__m256i; 8]) -> [__m512i; 4] {
+    // two lanes per register, paired so that the 128-bit shuffles below leave the lanes in order
+    let pair = |a: usize, b: usize| _mm512_inserti64x4::<1>(_mm512_castsi256_si512(r[a]), r[b]);
+    let (z0, z1, z2, z3) = (pair(0, 2), pair(1, 3), pair(4, 6), pair(5, 7));
+    let t0 = _mm512_unpacklo_epi64(z0, z1);
+    let t1 = _mm512_unpackhi_epi64(z0, z1);
+    let t2 = _mm512_unpacklo_epi64(z2, z3);
+    let t3 = _mm512_unpackhi_epi64(z2, z3);
+    [
+        _mm512_shuffle_i64x2::<0x88>(t0, t2),
+        _mm512_shuffle_i64x2::<0x88>(t1, t3),
+        _mm512_shuffle_i64x2::<0xdd>(t0, t2),
+        _mm512_shuffle_i64x2::<0xdd>(t1, t3),
+    ]
 }
 
 /// The eight words of `a` in a register.
@@ -1058,6 +1510,97 @@ mod tests {
                     "the shared inversion equals the per-chunk one"
                 );
                 assert!(full[0].iter().filter(|y| y.is_some()).count() >= CHUNK / 3);
+            }
+        }
+    }
+
+    /// Native AVX-512 IFMA verification: `mont_sqr` and `mont_mul_x2` produce bit-for-bit
+    /// identical 52-bit limbs to `mont_mul` and match `ark-ff` across edge and random inputs.
+    #[test]
+    fn mont_sqr_and_mont_mul_x2_match_mont_mul() {
+        if !crate::element::tests::lanes_under_test() {
+            return;
+        }
+        let c = context();
+        let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(0x52_2026);
+        let mut xs: Vec<Fq> = vec![
+            Fq::zero(),
+            Fq::one(),
+            -Fq::one(),
+            Fq::from(2u64),
+            Fq::from(5u64),
+            -Fq::from(5u64),
+            Fq::from(u64::MAX),
+            Fq::from(1u128 << 127),
+        ];
+        for _ in 0..64 {
+            xs.push(Fq::rand(&mut rng));
+        }
+        for chunk in xs.chunks_exact(8) {
+            let a_arr: [Fq; 8] = chunk.try_into().unwrap();
+            let b_arr: [Fq; 8] = core::array::from_fn(|i| a_arr[(i + 3) % 8] + Fq::from(i as u64));
+            let c_arr: [Fq; 8] = core::array::from_fn(|i| a_arr[(i + 5) % 8] - Fq::from(i as u64));
+            let d_arr: [Fq; 8] = core::array::from_fn(|i| b_arr[(i + 1) % 8] * Fq::from(3u64));
+            // SAFETY: `lanes_under_test()` returned true, so the host has AVX-512 IFMA.
+            unsafe {
+                let la = load(c, &a_arr);
+                let lb = load(c, &b_arr);
+                let lc = load(c, &c_arr);
+                let ld = load(c, &d_arr);
+
+                let sq_ref = mont_mul(c, &la, &la);
+                let sq_opt = mont_sqr(c, &la);
+                assert_eq!(to_words(&sq_opt), to_words(&sq_ref));
+                let sq_fq = store(c, &sq_opt);
+                for i in 0..8 {
+                    assert_eq!(sq_fq[i], a_arr[i].square());
+                }
+
+                let (sq0, sq1) = mont_sqr_x2(c, &la, &lb);
+                assert_eq!(to_words(&sq0), to_words(&mont_sqr(c, &la)));
+                assert_eq!(to_words(&sq1), to_words(&mont_sqr(c, &lb)));
+
+                let (p0, p1) = mont_mul_x2(c, &la, &lb, &lc, &ld);
+                assert_eq!(to_words(&p0), to_words(&mont_mul(c, &la, &lb)));
+                assert_eq!(to_words(&p1), to_words(&mont_mul(c, &lc, &ld)));
+                let f0 = store(c, &p0);
+                let f1 = store(c, &p1);
+                for i in 0..8 {
+                    assert_eq!(f0[i], a_arr[i] * b_arr[i]);
+                    assert_eq!(f1[i], c_arr[i] * d_arr[i]);
+                }
+            }
+        }
+
+        // Verify 2-chain `batch_inverse` across odd/even group counts up to `TASK_CHUNKS * GROUPS` (16).
+        for groups in [1usize, 2, 3, 4, 5, 8, 15, TASK_CHUNKS * GROUPS] {
+            let mut vals: Vec<[Fq; 8]> = Vec::with_capacity(groups);
+            let mut lanes: Vec<L5> = Vec::with_capacity(groups);
+            for _ in 0..groups {
+                let arr: [Fq; 8] = core::array::from_fn(|_| {
+                    let v = Fq::rand(&mut rng);
+                    if v.is_zero() {
+                        Fq::one()
+                    } else {
+                        v
+                    }
+                });
+                // SAFETY: `lanes_under_test()` returned true, so the host has AVX-512 IFMA.
+                lanes.push(unsafe { load(c, &arr) });
+                vals.push(arr);
+            }
+            // SAFETY: `lanes_under_test()` returned true, so the host has AVX-512 IFMA.
+            unsafe { batch_inverse(c, &mut lanes) };
+            for (g, (arr, inv_l)) in vals.iter().zip(&lanes).enumerate() {
+                // SAFETY: `lanes_under_test()` returned true, so the host has AVX-512 IFMA.
+                let got = unsafe { store(c, inv_l) };
+                for i in 0..8 {
+                    assert_eq!(
+                        got[i],
+                        arr[i].inverse().unwrap(),
+                        "batch_inverse mismatch groups={groups} g={g} lane={i}"
+                    );
+                }
             }
         }
     }

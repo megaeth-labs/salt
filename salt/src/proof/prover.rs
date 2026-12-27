@@ -5,11 +5,12 @@ use crate::{
     },
     proof::{
         shape::{connect_parent_id, logic_parent_id, sorted_parents_and_points},
-        subtrie::{create_sub_trie, slot_to_field},
+        subtrie::create_sub_trie,
         ProofError, ProofResult,
     },
     traits::{StateReader, TrieReader},
     trie::{
+        kv_hash_batch::{kv_hash_values_into, EMPTY_SLOT_FR},
         node_utils::get_child_node,
         trie::{shared_committer, DEFAULT_CRS},
     },
@@ -377,13 +378,32 @@ impl SaltProof {
 
         // Leaf nodes: every validated key satisfies `slot_id < 256^level`, so each key maps
         // bijectively to its `(parent_node, point)` slot without collisions or drops.
+        // Batch-hash all occupied leaf values (16-way AVX-512F on x86_64) in one pass.
+        let mut occupied_vals: Vec<&SaltValue> = Vec::with_capacity(leaf_nodes.len());
+        for &(_, _, key_index) in &leaf_nodes {
+            if let Some(sv) = values[key_index as usize] {
+                occupied_vals.push(sv);
+            }
+        }
+        let empty_fr = *EMPTY_SLOT_FR;
+        let mut occupied_frs = std::vec![empty_fr; occupied_vals.len()];
+        kv_hash_values_into(&occupied_vals, &mut occupied_frs);
+        let mut fr_idx = 0usize;
+
         for run in leaf_runs() {
             let commitment = path_commitments.index_of(connect_parent_id(run[0].0))?;
             for &(_, point, key_index) in run {
+                let result = if values[key_index as usize].is_some() {
+                    let v = occupied_frs[fr_idx];
+                    fr_idx += 1;
+                    v
+                } else {
+                    empty_fr
+                };
                 queries.push(IndexedQuery {
                     commitment,
                     point: point as u32,
-                    result: slot_to_field(values[key_index as usize]),
+                    result,
                 });
             }
         }
@@ -396,6 +416,7 @@ impl SaltProof {
 mod tests {
     use super::*;
     use crate::proof::shape::parents_and_points;
+    use crate::proof::subtrie::slot_to_field;
     use crate::proof::test_utils::*;
     use crate::{
         bucket_id_from_metadata_key, bucket_metadata_key,

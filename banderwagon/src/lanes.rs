@@ -25,6 +25,6 @@ pub(crate) type ChunkDecode = [Option<Fq>; CHUNK];
 /// The vector lanes' decode of one to [`TASK_CHUNKS`] chunks.
 pub(crate) type LaneDecoder = fn(&[[Fq; CHUNK]]) -> Vec<ChunkDecode>;
 
-/// The signature of the vector multi-scalar multiplication (`ifma_msm`), which is
+/// The signature of the vector multi-scalar multiplication (`ifma::msm`), which is
 /// [`msm_windowed`](crate::windowed::msm_windowed)'s.
 pub(crate) type LaneMsm = fn(&[EdwardsAffine], &[Fr]) -> EdwardsProjective;

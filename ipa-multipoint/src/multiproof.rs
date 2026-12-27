@@ -10,15 +10,11 @@ use crate::transcript::Transcript;
 use crate::transcript::TranscriptProtocol;
 
 use banderwagon::{
-    multi_scalar_mul, multi_scalar_mul_affine, salt_committer::Committer, trait_defs::*,
+    fr_simd, multi_scalar_mul, multi_scalar_mul_affine, salt_committer::Committer, trait_defs::*,
     AffineElement, Element, Fr,
 };
-use hashbrown::HashMap;
-use rustc_hash::FxBuildHasher;
-type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
-
 use salt_macros::prelude::*;
-use salt_macros::{chunks, chunks_mut, into_iter, iter, reduce, thread_chunk_size};
+use salt_macros::{chunks, chunks_mut, iter, reduce, thread_chunk_size};
 use std::{borrow::Cow, sync::Arc, vec, vec::Vec};
 
 pub struct MultiPoint;
@@ -70,25 +66,31 @@ pub struct IndexedQuery {
     pub result: Fr,
 }
 
-//XXX: change to group_prover_queries_by_point
+// Groups all prover queries evaluated at the same domain point into dense pre-sized buckets
+// (zero HashMap hashing or resizing churn).
 #[inline(always)]
 fn group_prover_queries<'a>(
     prover_queries: &'a [ProverQuery],
     challenges: &'a [Fr],
-) -> FxHashMap<usize, Vec<(&'a ProverQuery, &'a Fr)>> {
-    // We want to group all of the polynomials which are evaluated at the same point together
-    let mut res = FxHashMap::default();
-
-    prover_queries
-        .iter()
-        .zip(challenges.iter())
-        .for_each(|(key, val)| {
-            res.entry(key.point)
-                .or_insert_with(Vec::new)
-                .push((key, val));
-        });
-
-    res
+    domain_size: usize,
+) -> Vec<(usize, Vec<(&'a ProverQuery, Fr)>)> {
+    let mut counts = vec![0usize; domain_size];
+    for q in prover_queries {
+        counts[q.point] += 1;
+    }
+    let mut buckets: Vec<Vec<(&'a ProverQuery, Fr)>> =
+        counts.iter().map(|&c| Vec::with_capacity(c)).collect();
+    for (q, &ch) in prover_queries.iter().zip(challenges.iter()) {
+        buckets[q.point].push((q, ch));
+    }
+    let non_empty = counts.iter().filter(|&&c| c > 0).count();
+    let mut grouped = Vec::with_capacity(non_empty);
+    for (point, items) in buckets.into_iter().enumerate() {
+        if !items.is_empty() {
+            grouped.push((point, items));
+        }
+    }
+    grouped
 }
 
 impl MultiPoint {
@@ -149,68 +151,89 @@ impl MultiPoint {
         let r = transcript.challenge_scalar(b"r");
         let powers_of_r = powers_of_par(r, queries.len());
 
-        let grouped_queries = group_prover_queries(&queries, &powers_of_r);
-
-        let grouped_queries: Vec<_> = into_iter!(grouped_queries).collect();
+        let grouped_queries = group_prover_queries(&queries, &powers_of_r, crs.n);
 
         let chunk_size = thread_chunk_size!(grouped_queries.len());
 
-        // aggregate all of the queries evaluated at the same point;
-        // accumulate scaled polynomials in place instead of cloning each
-        // query's polynomial (one 8 KB allocation plus an extra add pass per
-        // query otherwise)
-        let aggregated_queries: Vec<_> = chunks!(grouped_queries, chunk_size)
-            .flat_map(|chunk| {
-                chunk
-                    .iter()
-                    .map(|(point, queries_challenges)| {
-                        let mut aggregated = vec![Fr::zero(); crs.n];
-                        for (query, challenge) in queries_challenges.iter() {
-                            assert_eq!(
-                                query.poly.len(),
-                                crs.n,
-                                "a query polynomial must have one coefficient per CRS generator"
-                            );
-                            query.poly.add_scaled_into(**challenge, &mut aggregated);
-                        }
-
-                        (*point, LagrangeBasis::new(aggregated))
-                    })
-                    .collect::<Vec<_>>()
+        // Aggregate all queries evaluated at the same point in place using 16-wide AVX-512 IFMA
+        // `add_scaled_into` and flatten into a single pre-sized Vec (zero `finish_grow` churn).
+        let agg_chunks: Vec<Vec<(usize, LagrangeBasis)>> = chunks!(grouped_queries, chunk_size)
+            .map(|chunk| {
+                let mut local = Vec::with_capacity(chunk.len());
+                for (point, queries_challenges) in chunk {
+                    let mut aggregated = vec![Fr::zero(); crs.n];
+                    for (query, challenge) in queries_challenges.iter() {
+                        assert_eq!(
+                            query.poly.len(),
+                            crs.n,
+                            "a query polynomial must have one coefficient per CRS generator"
+                        );
+                        query.poly.add_scaled_into(*challenge, &mut aggregated);
+                    }
+                    local.push((*point, LagrangeBasis::new(aggregated)));
+                }
+                local
             })
-            .collect::<Vec<_>>();
+            .collect();
+        let mut aggregated_queries = Vec::with_capacity(grouped_queries.len());
+        for chunk in agg_chunks {
+            aggregated_queries.extend(chunk);
+        }
 
-        // Compute g(X)
-        //
-        let g_x: LagrangeBasis = reduce!(
-            iter!(aggregated_queries)
-                .map(|(point, agg_f_x)| (agg_f_x).divide_by_linear_vanishing(precomp, *point)),
-            LagrangeBasis::zero,
-            |a, b| a + b
+        // Compute g(X): chunked per thread reusing a single scratch buffer per thread
+        // (eliminates per-point heap allocations and Rayon per-element iterator overhead).
+        let agg_chunk = thread_chunk_size!(aggregated_queries.len());
+        let g_x_vals: Vec<Fr> = reduce!(
+            chunks!(aggregated_queries, agg_chunk).map(|chunk| {
+                let mut acc = vec![Fr::zero(); crs.n];
+                let mut scratch = vec![Fr::zero(); crs.n];
+                for (point, agg_f_x) in chunk {
+                    agg_f_x.divide_by_linear_vanishing_into(precomp, *point, &mut scratch);
+                    fr_simd::add_assign(&mut acc, &scratch);
+                }
+                acc
+            }),
+            || vec![Fr::zero(); crs.n],
+            |mut a, b| {
+                fr_simd::add_assign(&mut a, &b);
+                a
+            }
         );
+        let g_x = LagrangeBasis::new(g_x_vals);
 
         let g_x_comm = commit_dense(&crs, committer, &g_x);
 
         transcript.append_point(b"D", &g_x_comm);
 
         // 2. Compute g_1(t)
-        //
-        //
         let t = transcript.challenge_scalar(b"t");
 
-        let mut g1_den: Vec<_> = iter!(aggregated_queries)
+        let mut g1_den: Vec<_> = aggregated_queries
+            .iter()
             .map(|(z_i, _)| t - Fr::from(*z_i as u128))
             .collect();
 
         serial_batch_inversion_and_mul(&mut g1_den, &Fr::one());
 
-        let g1_x = reduce!(
-            into_iter!(aggregated_queries)
-                .zip(g1_den)
-                .map(|((_, agg_f_x), den_inv)| agg_f_x * den_inv),
-            LagrangeBasis::zero,
-            |a, b| a + b
+        // Fuse `agg_f_x * den_inv` and polynomial sum via `add_scaled_into` (eliminates separate
+        // scaling pass, intermediate allocations, and `ZipProducer<DrainProducer>` churn).
+        let g1_x_vals: Vec<Fr> = reduce!(
+            chunks!(aggregated_queries, agg_chunk)
+                .zip(chunks!(g1_den, agg_chunk))
+                .map(|(chunk, dens)| {
+                    let mut acc = vec![Fr::zero(); crs.n];
+                    for ((_, agg_f_x), &den_inv) in chunk.iter().zip(dens) {
+                        agg_f_x.add_scaled_into(den_inv, &mut acc);
+                    }
+                    acc
+                }),
+            || vec![Fr::zero(); crs.n],
+            |mut a, b| {
+                fr_simd::add_assign(&mut a, &b);
+                a
+            }
         );
+        let g1_x = LagrangeBasis::new(g1_x_vals);
 
         let g1_comm = commit_dense(&crs, committer, &g1_x);
 

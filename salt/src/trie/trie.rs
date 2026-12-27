@@ -19,19 +19,25 @@
 //! - [`StateRoot::update_fin`]: Single-shot update and finalize
 //! - [`StateRoot::rebuild`]: Reconstruct entire trie from storage
 
+#[cfg(test)]
+use crate::constant::EMPTY_SLOT_HASH;
+pub(crate) use crate::trie::kv_hash_batch::kv_hash;
 use crate::{
     constant::{
-        default_commitment, BUCKET_SLOT_BITS, EMPTY_SLOT_HASH, MAIN_TRIE_LEVELS,
-        MAX_SUBTREE_LEVELS, META_BUCKET_SIZE, MIN_BUCKET_SIZE, NUM_BUCKETS, NUM_META_BUCKETS,
-        STARTING_NODE_ID, TRIE_WIDTH,
+        default_commitment, BUCKET_SLOT_BITS, MAIN_TRIE_LEVELS, MAX_SUBTREE_LEVELS,
+        META_BUCKET_SIZE, MIN_BUCKET_SIZE, NUM_BUCKETS, NUM_META_BUCKETS, STARTING_NODE_ID,
+        TRIE_WIDTH,
     },
     empty_salt::EmptySalt,
     state::updates::StateUpdates,
     traits::*,
+    trie::kv_hash_batch::{kv_hash_values_into, EMPTY_SLOT_FR},
     trie::node_utils::*,
     types::*,
 };
-use banderwagon::{platform, salt_committer::Committer, Element, Fr, PrimeField};
+#[cfg(test)]
+use banderwagon::PrimeField;
+use banderwagon::{platform, salt_committer::Committer, Element, Fr};
 use ipa_multipoint::crs::CRS;
 use salt_macros::prelude::*;
 use salt_macros::{chunks, into_iter, iter, num_threads, sort_unstable_by, sort_unstable_by_key};
@@ -757,15 +763,41 @@ where
         let batch_size = self.par_batch_size(state_updates.len());
         let c_deltas: DeltaList = chunks!(state_updates, batch_size)
             .map(|updates| {
-                let (scalars, positions): (Vec<Fr>, Vec<usize>) = updates
-                    .iter()
-                    .map(|(salt_key, (old_value, new_value))| {
-                        (
-                            kv_hash(new_value) - kv_hash(old_value),
-                            (salt_key.slot_id() % TRIE_WIDTH as SlotId) as usize,
-                        )
-                    })
-                    .unzip();
+                // Batch-hash all occupied old/new SaltValues in this chunk (16-way AVX-512F on x86_64).
+                let mut to_hash: Vec<&SaltValue> = Vec::with_capacity(updates.len() * 2);
+                for (_, (old_value, new_value)) in updates {
+                    if let Some(sv) = old_value {
+                        to_hash.push(sv);
+                    }
+                    if let Some(sv) = new_value {
+                        to_hash.push(sv);
+                    }
+                }
+                let empty_fr = *EMPTY_SLOT_FR;
+                let mut hashed = vec![empty_fr; to_hash.len()];
+                kv_hash_values_into(&to_hash, &mut hashed);
+                let mut h_idx = 0usize;
+
+                let mut scalars = Vec::with_capacity(updates.len());
+                let mut positions = Vec::with_capacity(updates.len());
+                for (salt_key, (old_value, new_value)) in updates {
+                    let old_fr = if old_value.is_some() {
+                        let v = hashed[h_idx];
+                        h_idx += 1;
+                        v
+                    } else {
+                        empty_fr
+                    };
+                    let new_fr = if new_value.is_some() {
+                        let v = hashed[h_idx];
+                        h_idx += 1;
+                        v
+                    } else {
+                        empty_fr
+                    };
+                    scalars.push(new_fr - old_fr);
+                    positions.push((salt_key.slot_id() % TRIE_WIDTH as SlotId) as usize);
+                }
                 updates
                     .iter()
                     .map(|(salt_key, _)| to_node_id(salt_key))
@@ -1087,21 +1119,6 @@ impl StateRoot<'_, EmptySalt> {
             .map_err(|_| unreachable!("EmptySalt never returns errors"))?;
         Ok((root_hash, all_trie_updates))
     }
-}
-
-/// Generates a scalar field element from the bucket entry.
-/// Note: as a special case, empty entries are hashed to a fixed value.
-#[inline(always)]
-pub(crate) fn kv_hash(entry: &Option<SaltValue>) -> Fr {
-    entry.as_ref().map_or_else(
-        || Fr::from_le_bytes_mod_order(&EMPTY_SLOT_HASH),
-        |salt_value| {
-            let mut data = blake3::Hasher::new();
-            data.update(salt_value.key());
-            data.update(salt_value.value());
-            Fr::from_le_bytes_mod_order(data.finalize().as_bytes())
-        },
-    )
 }
 
 // Calculate the bundles needed when contracting (reducing) trie capacity

@@ -26,6 +26,7 @@ use crate::{
     },
     traits::{StateReader, TrieReader},
     trie::{
+        kv_hash_batch::kv_hash_values_into,
         node_utils::{get_child_node, subtree_leaf_start_key},
         trie::{kv_hash, shared_committer},
     },
@@ -34,7 +35,7 @@ use crate::{
     },
     SlotId,
 };
-use banderwagon::{multi_scalar_mul, Element, Fr, Zero};
+use banderwagon::{fr_simd, multi_scalar_mul, Element, Fr, Zero};
 use ipa_multipoint::{lagrange_basis::LagrangeBasis, multiproof::ProverQuery};
 
 use salt_macros::prelude::*;
@@ -275,25 +276,26 @@ fn internal_polynomials<Store>(store: &Store, nodes: &[NodeId]) -> ProofResult<V
 where
     Store: TrieReader,
 {
-    // Helper closure for concise element conversion
-    let to_element = |bytes| Element::from_bytes_unchecked_uncompressed(bytes);
-
     // The trie is sparse, so most of a node's 256 children carry a default
     // commitment, of which only a handful of distinct values exist (one or two
     // per level). Mapping a commitment to the scalar field costs a field
     // inversion, so defaults are converted once and cached by value while only
-    // the children that actually exist in storage are batch-converted.
+    // the children that actually exist in storage are batch-hashed directly
+    // from their 64-byte uncompressed commitments via `Element::hash_commitments`
+    // (skipping `from_bytes_unchecked_uncompressed`, `Fq::from_bigint`, and `t = x*y`).
     let mut default_scalars: FxHashMap<CommitmentBytes, Fr> = FxHashMap::default();
     let mut cached_default_scalar = |bytes: CommitmentBytes| {
-        *default_scalars
-            .entry(bytes)
-            .or_insert_with(|| to_element(bytes).map_to_scalar_field())
+        *default_scalars.entry(bytes).or_insert_with(|| {
+            Element::from_bytes_unchecked_uncompressed(bytes).map_to_scalar_field()
+        })
     };
 
     let mut polys: Vec<Vec<Fr>> = Vec::with_capacity(nodes.len());
-    // Children present in storage: `(node index, child index)`, and their commitments
-    let mut real_positions: Vec<(usize, usize)> = Vec::new();
-    let mut real_children: Vec<Element> = Vec::new();
+    // Children present in storage: `(node index, child index)` and raw 64-byte commitments.
+    // Pre-sized to avoid `RawVecInner::finish_grow` / realloc churn on dense blocks.
+    let est_children = nodes.len().saturating_mul(16);
+    let mut real_positions: Vec<(usize, usize)> = Vec::with_capacity(est_children);
+    let mut real_children_bytes: Vec<CommitmentBytes> = Vec::with_capacity(est_children);
 
     for (i, node_id) in nodes.iter().enumerate() {
         // Calculate starting index for this node's 256 children
@@ -321,18 +323,21 @@ where
         }
 
         // Record actual commitments to overwrite the defaults where they exist
+        real_positions.reserve(children.len());
+        real_children_bytes.reserve(children.len());
         for (absolute_node_id, commitment_bytes) in children {
             // Subtract in u64 before narrowing: a 256-child range near the top of
             // a level-4 subtree straddles 2^32, so casting each id to a 32-bit
             // `usize` first would underflow.
             real_positions.push((i, (absolute_node_id - child_idx) as usize));
-            real_children.push(to_element(commitment_bytes));
+            real_children_bytes.push(commitment_bytes);
         }
         polys.push(node_scalars);
     }
 
-    // Batch-convert the existing children and scatter them into place.
-    let real_scalars = Element::batch_map_to_scalar_field(&real_children);
+    // Batch-hash the 64-byte commitments directly into `Fr` (8-lane AVX-512 IFMA on x86_64,
+    // zero `from_bytes_unchecked_uncompressed` / `Fq::from_bigint` overhead).
+    let real_scalars = Element::hash_commitments(&real_children_bytes);
     for ((node, position), scalar) in real_positions.into_iter().zip(real_scalars) {
         polys[node][position] = scalar;
     }
@@ -350,36 +355,33 @@ struct ParentNode {
     commitment: Element,
 }
 
-/// Creates IPA prover queries for a given commitment and evaluation points.
-///
-/// This helper function generates the cryptographic queries needed for IPA (Inner Product Argument)
-/// multipoint proofs. Each query contains:
-/// - The polynomial commitment (cryptographic hash)
-/// - The polynomial coefficients in Lagrange basis form
-/// - An evaluation point (child index within the polynomial)
-/// - The result at that point
-///
-/// # Parameters
-/// * `commitment` - The cryptographic commitment to the polynomial
-/// * `poly` - The polynomial in Lagrange basis form (256 coefficients), shared by every query
-/// * `points` - Set of evaluation points (child indices) to create queries for
-///
-/// # Returns
-/// A vector of `ProverQuery` objects, one for each evaluation point
+/// Appends IPA prover queries for a given commitment and evaluation points directly into `out`
+/// (avoiding per-parent temporary `Vec<ProverQuery>` allocations).
+fn push_prover_queries(
+    out: &mut Vec<ProverQuery>,
+    commitment: Element,
+    poly: Arc<LagrangeBasis>,
+    points: &BTreeSet<usize>,
+) {
+    for &i in points {
+        out.push(ProverQuery {
+            commitment,
+            poly: Arc::clone(&poly),
+            point: i,
+            result: poly.evaluate_in_domain(i),
+        });
+    }
+}
+
+#[cfg(test)]
 fn create_prover_queries(
     commitment: Element,
     poly: Arc<LagrangeBasis>,
     points: &BTreeSet<usize>,
 ) -> Vec<ProverQuery> {
-    points
-        .iter()
-        .map(|&i| ProverQuery {
-            commitment,
-            poly: Arc::clone(&poly),
-            point: i,
-            result: poly.evaluate_in_domain(i),
-        })
-        .collect()
+    let mut out = Vec::with_capacity(points.len());
+    push_prover_queries(&mut out, commitment, poly, points);
+    out
 }
 
 /// Creates a subtrie infomation for IPA proofs for the given salt keys.
@@ -450,31 +452,51 @@ where
     // Step 3: Build the minimal node hierarchy needed for authentication
     let (internal_nodes, leaf_nodes) = parents_and_points(salt_keys, &buckets_level);
 
-    // Step 4: Read every parent's commitment in parallel, internal nodes first, then leaves;
-    // steps 5 and 6 index this list instead of re-reading the store.
+    // Step 4: Read every parent's commitment in parallel chunks and batch-decode via AVX-512 IFMA
+    // (internal nodes first, then leaves); steps 5 and 6 index this list instead of re-reading.
     let parents: Vec<ParentNode> = {
-        let logical_ids: Vec<NodeId> = internal_nodes
-            .keys()
-            .chain(leaf_nodes.keys())
-            .copied()
-            .collect();
-        // A store read is too short a task to split below one chunk per thread.
-        iter!(logical_ids, thread_chunk_size!(logical_ids.len()))
-            .map(|&logical| {
-                let physical = connect_parent_id(logical);
-                let bytes = store
-                    .commitment(physical)
-                    .map_err(|e| ProofError::StateReadError {
-                        reason: format!("Failed to load commitment for node {physical}: {e:?}"),
-                    })?;
-                Ok(ParentNode {
-                    logical,
-                    physical,
-                    bytes,
-                    commitment: Element::from_bytes_unchecked_uncompressed(bytes),
-                })
+        let total_parents = internal_nodes.len() + leaf_nodes.len();
+        let mut logical_ids: Vec<NodeId> = Vec::with_capacity(total_parents);
+        logical_ids.extend(internal_nodes.keys().copied());
+        logical_ids.extend(leaf_nodes.keys().copied());
+        let chunk_size = thread_chunk_size!(logical_ids.len());
+        let parent_chunks: Vec<Vec<ParentNode>> = chunks!(logical_ids, chunk_size)
+            .map(|ids| {
+                let mut physicals = Vec::with_capacity(ids.len());
+                let mut raw_bytes = Vec::with_capacity(ids.len());
+                for &logical in ids {
+                    let physical = connect_parent_id(logical);
+                    let bytes =
+                        store
+                            .commitment(physical)
+                            .map_err(|e| ProofError::StateReadError {
+                                reason: format!(
+                                    "Failed to load commitment for node {physical}: {e:?}"
+                                ),
+                            })?;
+                    physicals.push(physical);
+                    raw_bytes.push(bytes);
+                }
+                let elements = Element::batch_from_bytes_unchecked_uncompressed(&raw_bytes);
+                let mut local = Vec::with_capacity(ids.len());
+                for (((&logical, physical), bytes), commitment) in
+                    ids.iter().zip(physicals).zip(raw_bytes).zip(elements)
+                {
+                    local.push(ParentNode {
+                        logical,
+                        physical,
+                        bytes,
+                        commitment,
+                    });
+                }
+                Ok(local)
             })
-            .collect::<ProofResult<_>>()?
+            .collect::<ProofResult<Vec<_>>>()?;
+        let mut parents = Vec::with_capacity(total_parents);
+        for chunk in parent_chunks {
+            parents.extend(chunk);
+        }
+        parents
     };
     let parents_commitments: PathCommitments = parents
         .iter()
@@ -490,7 +512,11 @@ where
         let chunks = chunks!(missing, chunk_size)
             .map(|nodes| internal_polynomials(store, nodes))
             .collect::<ProofResult<Vec<_>>>()?;
-        Ok(chunks.into_iter().flatten().collect())
+        let mut flat = Vec::with_capacity(missing.len());
+        for chunk in chunks {
+            flat.extend(chunk);
+        }
+        Ok(flat)
     })?;
     let leaf_polys = resolve_polys(cache, leaf_parents, |missing| {
         iter!(missing)
@@ -498,12 +524,17 @@ where
             .collect()
     })?;
 
-    // Step 6: One IPA prover query per proven point, in node order.
+    // Step 6: One IPA prover query per proven point, in node order (pre-sized to exact count).
+    let total_queries: usize = internal_nodes
+        .values()
+        .chain(leaf_nodes.values())
+        .map(BTreeSet::len)
+        .sum();
     let points = internal_nodes.into_values().chain(leaf_nodes.into_values());
     let polys = internal_polys.into_iter().chain(leaf_polys);
-    let mut queries: Vec<ProverQuery> = Vec::new();
+    let mut queries: Vec<ProverQuery> = Vec::with_capacity(total_queries);
     for ((parent, points), poly) in parents.iter().zip(points).zip(polys) {
-        queries.extend(create_prover_queries(parent.commitment, poly, &points));
+        push_prover_queries(&mut queries, parent.commitment, poly, &points);
     }
 
     Ok((queries, parents_commitments, buckets_level))
@@ -587,9 +618,7 @@ fn batch_opens(misses: &[&ParentNode], rebuilt: &[Arc<LagrangeBasis>]) -> bool {
             }),
         || [Fr::zero(); DOMAIN_SIZE],
         |mut sum, part| {
-            for (term, part) in sum.iter_mut().zip(part) {
-                *term += part;
-            }
+            fr_simd::add_assign(&mut sum, &part);
             sum
         }
     );
@@ -670,9 +699,14 @@ where
     // Initialize polynomial coefficients with appropriate default values
     let mut default_coefficients = vec![empty_slot_scalar(bucket_id); DOMAIN_SIZE];
 
-    // Replace default values with actual key-value hashes where data exists
-    for (key, value) in entries {
-        default_coefficients[slot_position(&key)] = slot_to_field(&Some(value));
+    // Batch-hash all occupied slot entries in this 256-slot leaf (16-way AVX-512F on x86_64)
+    if !entries.is_empty() {
+        let vals: Vec<&SaltValue> = entries.iter().map(|(_, v)| v).collect();
+        let mut hashed = vec![Fr::zero(); vals.len()];
+        kv_hash_values_into(&vals, &mut hashed);
+        for ((key, _), fr) in entries.iter().zip(hashed) {
+            default_coefficients[slot_position(key)] = fr;
+        }
     }
 
     Ok(LagrangeBasis::new(default_coefficients))

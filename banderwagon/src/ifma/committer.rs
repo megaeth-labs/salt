@@ -19,8 +19,7 @@
 //! ([`madd`]). The powers of 16 leave in the multiplication that takes the result out of the lanes'
 //! Montgomery form ([`unscale`]).
 #![allow(clippy::needless_range_loop)]
-use crate::ifma::*;
-use crate::ifma_msm::transpose8;
+use super::*;
 use crate::lanes::LANES;
 use crate::Fq;
 use ark_ec::twisted_edwards::TECurveConfig;
@@ -29,7 +28,6 @@ use ark_ff::{BigInt, Field, PrimeField};
 use core::arch::x86_64::*;
 use salt_macros::iter;
 use salt_macros::prelude::*;
-use std::sync::OnceLock;
 use std::vec::Vec;
 
 /// What the lane path keeps beside a committer's affine tables. Built only on a host with the
@@ -72,25 +70,6 @@ impl LaneTables {
         let unscale = [s, s * s, Fq::ONE].map(|k| to_limbs52(&k.0));
         Some(Self { t, unscale })
     }
-}
-
-/// `3p` on every lane: what [`madd`] adds to a difference of three products to keep it positive.
-fn three_p() -> &'static L5 {
-    static K: OnceLock<L5> = OnceLock::new();
-    K.get_or_init(|| {
-        let p = to_limbs52(&Fq::MODULUS);
-        let mut l = [0u64; 5];
-        let mut carry = 0;
-        for j in 0..5 {
-            let v = 3 * p[j] + carry;
-            l[j] = v & ((1 << 52) - 1);
-            carry = v >> 52;
-        }
-        assert_eq!(carry, 0, "3p fits five limbs");
-        assert!(available(), "the lane constants need AVX-512 IFMA");
-        // SAFETY: `available()` returned true just above; this only broadcasts constants.
-        unsafe { bcast(&l) }
-    })
 }
 
 /// The loads of [`mul_index8`] read a table point as the 64-byte record `x` then `y` (ark's
@@ -173,7 +152,6 @@ impl Steps {
         indices: &[usize],
     ) -> [EdwardsProjective; LANES] {
         let c = context();
-        let three_p = three_p();
         let zero = [_mm512_setzero_si512(); 5];
         // idle lanes take the last base; the indexing is checked, so a base index past the tables
         // panics here
@@ -225,7 +203,7 @@ impl Steps {
             let neg = self.neg[i];
             let x = sel(neg, &x, &sub(c, &zero, &x));
             let t = sel(neg, &t, &sub(c, &zero, &t));
-            acc = madd(c, three_p, &acc, &x, &y, &t);
+            acc = madd(c, &acc, &x, &y, &t);
         }
         unscale(c, &lane.unscale, &acc)
     }
@@ -256,26 +234,6 @@ pub(crate) unsafe fn mul_index_batch(
     out
 }
 
-/// 8 × 4 transpose of 64-bit words: `r[l]` holds lane `l`'s four words in; word `j` of every lane
-/// out.
-#[inline]
-#[target_feature(enable = "avx512f")]
-fn transpose4(r: &[__m256i; LANES]) -> [__m512i; 4] {
-    // two lanes per register, paired so that the 128-bit shuffles below leave the lanes in order
-    let pair = |a: usize, b: usize| _mm512_inserti64x4::<1>(_mm512_castsi256_si512(r[a]), r[b]);
-    let (z0, z1, z2, z3) = (pair(0, 2), pair(1, 3), pair(4, 6), pair(5, 7));
-    let t0 = _mm512_unpacklo_epi64(z0, z1);
-    let t1 = _mm512_unpackhi_epi64(z0, z1);
-    let t2 = _mm512_unpacklo_epi64(z2, z3);
-    let t3 = _mm512_unpackhi_epi64(z2, z3);
-    [
-        _mm512_shuffle_i64x2::<0x88>(t0, t2),
-        _mm512_shuffle_i64x2::<0x88>(t1, t3),
-        _mm512_shuffle_i64x2::<0xdd>(t0, t2),
-        _mm512_shuffle_i64x2::<0xdd>(t1, t3),
-    ]
-}
-
 /// The running sum of a chain, eight lanes: after `i` steps `(X/16^i, Y/16^i, T/16^(2i), Z)` for
 /// the extended coordinates `(X : Y : T : Z)` of the sum so far. No coordinate exceeds `2p`.
 struct Acc {
@@ -300,11 +258,11 @@ struct Acc {
 /// `f < 4p`, `g < 3.12p` and `h < 6.63p`, and the largest product, `e·h`, has `u·v < 29`.
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
-fn madd(c: &Ctx, three_p: &L5, p: &Acc, x: &L5, y: &L5, t: &L5) -> Acc {
-    let a = mont_mul(c, &p.x, x);
-    let b = mont_mul(c, &p.y, y);
-    let cc = mont_mul(c, &p.t, t);
-    let ee = mont_mul(c, &add(c, &p.x, &p.y), &add(c, x, y));
+fn madd(c: &Ctx, p: &Acc, x: &L5, y: &L5, t: &L5) -> Acc {
+    let (a, b) = mont_mul_x2(c, &p.x, x, &p.y, y);
+    let p_xy = add(c, &p.x, &p.y);
+    let q_xy = add(c, x, y);
+    let (cc, ee) = mont_mul_x2(c, &p.t, t, &p_xy, &q_xy);
     // E = ee - A - B, kept positive by 3p (A + B < 2.18p); H = B - a·A = B + 5A. Each in one
     // pass over the limbs, carries normalized at the end.
     let mut e = [_mm512_setzero_si512(); 5];
@@ -312,7 +270,7 @@ fn madd(c: &Ctx, three_p: &L5, p: &Acc, x: &L5, y: &L5, t: &L5) -> Acc {
     let (mut borrow, mut carry) = (e[0], e[0]);
     for j in 0..5 {
         let v = _mm512_sub_epi64(
-            _mm512_add_epi64(ee[j], three_p[j]),
+            _mm512_add_epi64(ee[j], c.three_p[j]),
             _mm512_add_epi64(a[j], b[j]),
         );
         let v = _mm512_add_epi64(v, borrow);
@@ -325,11 +283,13 @@ fn madd(c: &Ctx, three_p: &L5, p: &Acc, x: &L5, y: &L5, t: &L5) -> Acc {
     }
     let f = sub(c, &p.z, &cc);
     let g = add(c, &p.z, &cc);
+    let (rx, ry) = mont_mul_x2(c, &e, &f, &g, &h);
+    let (rt, rz) = mont_mul_x2(c, &e, &h, &f, &g);
     Acc {
-        x: mont_mul(c, &e, &f),
-        y: mont_mul(c, &g, &h),
-        t: mont_mul(c, &e, &h),
-        z: mont_mul(c, &f, &g),
+        x: rx,
+        y: ry,
+        t: rt,
+        z: rz,
     }
 }
 
@@ -339,8 +299,10 @@ fn madd(c: &Ctx, three_p: &L5, p: &Acc, x: &L5, y: &L5, t: &L5) -> Acc {
 #[target_feature(enable = "avx512f,avx512ifma")]
 fn unscale(c: &Ctx, factors: &[[u64; 5]; 3], p: &Acc) -> [EdwardsProjective; LANES] {
     let [xy, t, z] = factors.map(|k| bcast(&k));
-    let coords = [(&p.x, &xy), (&p.y, &xy), (&p.t, &t), (&p.z, &z)].map(|(v, k)| {
-        let words = limbs_to_words(&canon(c, &mont_mul(c, v, k)));
+    let (ux, uy) = mont_mul_x2(c, &p.x, &xy, &p.y, &xy);
+    let (ut, uz) = mont_mul_x2(c, &p.t, &t, &p.z, &z);
+    let coords = [ux, uy, ut, uz].map(|v| {
+        let words = limbs_to_words(&canon(c, &v));
         let mut out = [[0u64; LANES]; 4];
         for j in 0..4 {
             store_words(&mut out[j], words[j]);
