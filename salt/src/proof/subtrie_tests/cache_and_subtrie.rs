@@ -280,6 +280,31 @@ fn node_poly_cache_max_insert_batch_defaults_and_clamps_to_half_capacity() {
     assert_eq!(cache.max_insert_batch(), 1_000);
     cache.set_capacity(0);
     assert_eq!(cache.max_insert_batch(), 0);
+
+    // Near-`usize::MAX` capacities saturate instead of overflowing `max_per_shard * SHARDS`
+    // (which would panic in debug builds or wrap to 0 and disable `max_insert_batch` in release).
+    let max_aligned = usize::MAX - (SHARDS - 1);
+    let max_aligned_cache = NodePolyCache::with_capacity(max_aligned);
+    assert_eq!(max_aligned_cache.capacity(), max_aligned);
+    assert_eq!(
+        max_aligned_cache.max_insert_batch(),
+        NodePolyCache::DEFAULT_MAX_INSERT_BATCH
+    );
+
+    let overflow_boundary = max_aligned + 1;
+    let saturated_cache = NodePolyCache::with_capacity(overflow_boundary);
+    assert_eq!(saturated_cache.capacity(), usize::MAX);
+    assert_eq!(
+        saturated_cache.max_insert_batch(),
+        NodePolyCache::DEFAULT_MAX_INSERT_BATCH
+    );
+    saturated_cache.set_max_insert_batch(usize::MAX);
+    assert_eq!(saturated_cache.max_insert_batch(), usize::MAX / 2);
+
+    cache.set_capacity(usize::MAX);
+    assert_eq!(cache.capacity(), usize::MAX);
+    cache.set_max_insert_batch(usize::MAX);
+    assert_eq!(cache.max_insert_batch(), usize::MAX / 2);
 }
 
 /// Regression test for PR #152 review comment r4080228453: a store whose trie and state

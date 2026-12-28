@@ -13,11 +13,13 @@ test_package = ["salt"]
 additional_cargo_args = ["--no-default-features", "--features", "parallel,reth-codecs"]
 
 # Mutation should measure production behavior. Test-only helpers, ignored fuzz
-# scaffolding, benches, and benchmark fixtures are not useful mutation targets.
+# scaffolding, formal verification harnesses, benches, and benchmark fixtures
+# are not useful mutation targets.
 exclude_globs = [
     "salt/src/fuzz.rs",
     "salt/benches/**",
     "**/test_utils.rs",
+    "**/*_kani.rs",
 ]
 
 # SALT proof and trie tests do real cryptographic work; give each mutant enough
