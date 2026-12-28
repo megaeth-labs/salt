@@ -1,0 +1,10 @@
+(set-logic QF_BV)
+(declare-const n (_ BitVec 32))
+(declare-const index (_ BitVec 32))
+(assert (and (bvule (_ bv2 32) n) (bvule n (_ bv512 32)) (bvult index n)))
+(define-fun inv_diff_len () (_ BitVec 32) (bvsub (bvshl n (_ bv1 32)) (_ bv1 32)))
+; PLANTED BUG: start = n - index instead of (n - 1) - index -> OOB when index = 0 (start + n = 2n > 2n - 1)!
+(define-fun bad_start () (_ BitVec 32) (bvsub n index))
+(assert (not (bvule (bvadd bad_start n) inv_diff_len)))
+(check-sat)
+(get-value (n index bad_start))

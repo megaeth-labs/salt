@@ -36,7 +36,7 @@ const IV: [u32; 8] = [
 ];
 
 #[cfg(any(test, all(target_arch = "x86_64", feature = "std")))]
-const CHUNK_START: u32 = 1 << 0;
+const CHUNK_START: u32 = 1;
 #[cfg(any(test, all(target_arch = "x86_64", feature = "std")))]
 const CHUNK_END: u32 = 1 << 1;
 #[cfg(any(test, all(target_arch = "x86_64", feature = "std")))]
@@ -55,7 +55,7 @@ const MSG_SCHEDULE: [[usize; 16]; 7] = [
 
 /// Returns the contiguous `key || value` payload slice inside `salt_value`.
 #[inline(always)]
-fn payload(salt_value: &SaltValue) -> &[u8] {
+pub(super) fn payload(salt_value: &SaltValue) -> &[u8] {
     let data_len = salt_value.data_len();
     &salt_value.data[2..data_len]
 }

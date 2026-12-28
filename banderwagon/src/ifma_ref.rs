@@ -11,21 +11,30 @@
 //!    step without overflow and match `EdwardsProjective` addition identically across random and
 //!    boundary points (`0`, identity, `-P`, `P + P`, negative `y`, long accumulation chains).
 
+#[cfg(test)]
 use crate::{Element, Fq};
+#[cfg(test)]
 use ark_ec::twisted_edwards::TECurveConfig;
+#[cfg(test)]
 use ark_ec::CurveGroup;
+#[cfg(test)]
 use ark_ed_on_bls12_381_bandersnatch::{BandersnatchConfig, EdwardsAffine, EdwardsProjective};
-use ark_ff::{BigInt, BigInteger, Field, One, PrimeField, UniformRand, Zero};
+use ark_ff::BigInt;
+#[cfg(test)]
+use ark_ff::{BigInteger, Field, One, PrimeField, UniformRand, Zero};
+#[cfg(test)]
 use rand_chacha::rand_core::SeedableRng;
+#[cfg(test)]
 use rand_chacha::ChaCha20Rng;
+#[cfg(test)]
 use std::{vec, vec::Vec};
 
-const MASK52: u64 = (1u64 << 52) - 1;
-type L5S = [u64; 5];
+pub(crate) const MASK52: u64 = (1u64 << 52) - 1;
+pub(crate) type L5S = [u64; 5];
 
 /// Exact emulation of `_mm512_madd52lo_epu64(acc, a, b)`.
 #[inline]
-fn madd52lo(acc: u64, a: u64, b: u64) -> u64 {
+pub(crate) fn madd52lo(acc: u64, a: u64, b: u64) -> u64 {
     let prod = u128::from(a & MASK52) * u128::from(b & MASK52);
     acc.checked_add((prod as u64) & MASK52)
         .expect("u64 overflow in madd52lo")
@@ -33,13 +42,13 @@ fn madd52lo(acc: u64, a: u64, b: u64) -> u64 {
 
 /// Exact emulation of `_mm512_madd52hi_epu64(acc, a, b)`.
 #[inline]
-fn madd52hi(acc: u64, a: u64, b: u64) -> u64 {
+pub(crate) fn madd52hi(acc: u64, a: u64, b: u64) -> u64 {
     let prod = u128::from(a & MASK52) * u128::from(b & MASK52);
     acc.checked_add(((prod >> 52) as u64) & MASK52)
         .expect("u64 overflow in madd52hi")
 }
 
-fn to_limbs52(b: &BigInt<4>) -> L5S {
+pub(crate) fn to_limbs52(b: &BigInt<4>) -> L5S {
     let w = b.0;
     let mut out = [0u64; 5];
     for (i, dst) in out.iter_mut().enumerate() {
@@ -55,7 +64,7 @@ fn to_limbs52(b: &BigInt<4>) -> L5S {
     out
 }
 
-fn from_limbs52(l: &L5S) -> BigInt<4> {
+pub(crate) fn from_limbs52(l: &L5S) -> BigInt<4> {
     let mut w = [0u64; 4];
     for (i, &limb) in l.iter().enumerate() {
         assert!(limb <= MASK52, "unnormalized limb {i}: {limb:#x}");
@@ -79,7 +88,7 @@ fn limbs_to_u320(l: &L5S) -> [u128; 3] {
     [lo, mid, hi]
 }
 
-fn lt_limbs(a: &L5S, b: &L5S) -> bool {
+pub(crate) fn lt_limbs(a: &L5S, b: &L5S) -> bool {
     let aa = limbs_to_u320(a);
     let bb = limbs_to_u320(b);
     for k in (0..3).rev() {
@@ -90,6 +99,80 @@ fn lt_limbs(a: &L5S, b: &L5S) -> bool {
     false
 }
 
+/// Conditional subtraction `if a >= modulus { a - modulus } else { a }` on normalized 52-bit limbs.
+pub(crate) fn canon_limbs(a: &L5S, modulus: &L5S) -> L5S {
+    if lt_limbs(a, modulus) {
+        return *a;
+    }
+    let mut r = [0u64; 5];
+    let mut borrow = 0u64;
+    for j in 0..5 {
+        let d = a[j].wrapping_sub(modulus[j]).wrapping_sub(borrow);
+        borrow = d >> 63;
+        r[j] = d & MASK52;
+    }
+    r
+}
+
+/// Exact 5-limb radix-2^52 addition with zero carry out of bit 260.
+pub(crate) fn add_limbs(a: &L5S, b: &L5S) -> L5S {
+    let mut r = [0u64; 5];
+    let mut carry = 0u64;
+    for j in 0..5 {
+        let v = a[j] + b[j] + carry;
+        r[j] = v & MASK52;
+        carry = v >> 52;
+    }
+    assert_eq!(carry, 0, "add overflowed 260 bits");
+    r
+}
+
+/// Exact 5-limb signed subtraction `a + offset - b` with signed arithmetic borrow propagation.
+pub(crate) fn sub_with_offset(a: &L5S, b: &L5S, offset: &L5S) -> L5S {
+    let mut r = [0u64; 5];
+    let mut carry = 0i64;
+    for j in 0..5 {
+        let v = (a[j] + offset[j]) as i64 - (b[j] as i64) + carry;
+        r[j] = (v as u64) & MASK52;
+        carry = v >> 52;
+    }
+    assert_eq!(carry, 0, "sub underflowed or overflowed");
+    r
+}
+
+/// Exact 4-bit left shift `16 * a` on normalized 52-bit limbs.
+pub(crate) fn shl4_limbs(a: &L5S) -> L5S {
+    let out = [
+        (a[0] << 4) & MASK52,
+        ((a[1] << 4) | (a[0] >> 48)) & MASK52,
+        ((a[2] << 4) | (a[1] >> 48)) & MASK52,
+        ((a[3] << 4) | (a[2] >> 48)) & MASK52,
+        (a[4] << 4) | (a[3] >> 48),
+    ];
+    assert!(out[4] <= MASK52, "shl4 overflowed limb 4");
+    out
+}
+
+/// Exact single-pass `E = dd + 3p - (a + b)` and `H = (a << 2) + a + b` from `ifma/msm.rs`.
+pub(crate) fn madd_eh_limbs(a: &L5S, b: &L5S, dd: &L5S, three_p: &L5S) -> (L5S, L5S) {
+    let mut e = [0u64; 5];
+    let mut h = [0u64; 5];
+    let mut borrow = 0i64;
+    let mut carry = 0u64;
+    for j in 0..5 {
+        let ve = (dd[j] + three_p[j]) as i64 - (a[j] + b[j]) as i64 + borrow;
+        e[j] = (ve as u64) & MASK52;
+        borrow = ve >> 52;
+        let vh = (a[j] << 2) + (a[j] + b[j]) + carry;
+        h[j] = vh & MASK52;
+        carry = vh >> 52;
+    }
+    assert_eq!(borrow, 0, "madd E borrow must terminate at 0");
+    assert_eq!(carry, 0, "madd H carry must terminate at 0");
+    (e, h)
+}
+
+#[cfg(test)]
 struct RefCtx {
     p: L5S,
     two_p: L5S,
@@ -100,6 +183,7 @@ struct RefCtx {
     d: L5S,
 }
 
+#[cfg(test)]
 impl RefCtx {
     fn new() -> Self {
         let p = to_limbs52(&Fq::MODULUS);
@@ -151,41 +235,15 @@ impl RefCtx {
     }
 
     fn canon(&self, a: &L5S) -> L5S {
-        if lt_limbs(a, &self.p) {
-            return *a;
-        }
-        let mut r = [0u64; 5];
-        let mut borrow = 0u64;
-        for j in 0..5 {
-            let d = a[j].wrapping_sub(self.p[j]).wrapping_sub(borrow);
-            borrow = d >> 63;
-            r[j] = d & MASK52;
-        }
-        r
+        canon_limbs(a, &self.p)
     }
 
     fn add(&self, a: &L5S, b: &L5S) -> L5S {
-        let mut r = [0u64; 5];
-        let mut carry = 0u64;
-        for j in 0..5 {
-            let v = a[j] + b[j] + carry;
-            r[j] = v & MASK52;
-            carry = v >> 52;
-        }
-        assert_eq!(carry, 0, "add overflowed 260 bits");
-        r
+        add_limbs(a, b)
     }
 
     fn sub(&self, a: &L5S, b: &L5S) -> L5S {
-        let mut r = [0u64; 5];
-        let mut carry = 0i64;
-        for j in 0..5 {
-            let v = (a[j] + self.two_p[j]) as i64 - (b[j] as i64) + carry;
-            r[j] = (v as u64) & MASK52;
-            carry = v >> 52;
-        }
-        assert_eq!(carry, 0, "sub underflowed or overflowed");
-        r
+        sub_with_offset(a, b, &self.two_p)
     }
 
     /// Reference CIOS Montgomery multiplication matching `ifma.rs::mont_mul`.
@@ -327,20 +385,7 @@ impl RefCtx {
         let (a, b) = self.mont_mul_x2(&p[0], &q[0], &p[1], &q[1]);
         let p_xy = self.add(&p[0], &p[1]);
         let (cc, dd) = self.mont_mul_x2(&p[2], &q[3], &p_xy, &q[2]);
-        let mut e = [0u64; 5];
-        let mut h = [0u64; 5];
-        let mut borrow = 0i64;
-        let mut carry = 0u64;
-        for j in 0..5 {
-            let ve = (dd[j] + self.three_p[j]) as i64 - (a[j] + b[j]) as i64 + borrow;
-            e[j] = (ve as u64) & MASK52;
-            borrow = ve >> 52;
-            let vh = (a[j] << 2) + (a[j] + b[j]) + carry;
-            h[j] = vh & MASK52;
-            carry = vh >> 52;
-        }
-        assert_eq!(borrow, 0, "madd E borrow must terminate at 0");
-        assert_eq!(carry, 0, "madd H carry must terminate at 0");
+        let (e, h) = madd_eh_limbs(&a, &b, &dd, &self.three_p);
         let f = self.sub(&p[3], &cc);
         let g = self.add(&p[3], &cc);
         let (x, y) = self.mont_mul_x2(&e, &f, &g, &h);
@@ -358,20 +403,7 @@ impl RefCtx {
         let p_xy = self.add(&p[0], &p[1]);
         let q_xy = self.add(&q[0], &q[1]);
         let (cc, ee) = self.mont_mul_x2(&tt, &self.d, &p_xy, &q_xy);
-        let mut e = [0u64; 5];
-        let mut h = [0u64; 5];
-        let mut borrow = 0i64;
-        let mut carry = 0u64;
-        for j in 0..5 {
-            let ve = (ee[j] + self.three_p[j]) as i64 - (a[j] + b[j]) as i64 + borrow;
-            e[j] = (ve as u64) & MASK52;
-            borrow = ve >> 52;
-            let vh = (a[j] << 2) + (a[j] + b[j]) + carry;
-            h[j] = vh & MASK52;
-            carry = vh >> 52;
-        }
-        assert_eq!(borrow, 0, "padd E borrow must terminate at 0");
-        assert_eq!(carry, 0, "padd H carry must terminate at 0");
+        let (e, h) = madd_eh_limbs(&a, &b, &ee, &self.three_p);
         let f = self.sub(&dd, &cc);
         let g = self.add(&dd, &cc);
         let (x, y) = self.mont_mul_x2(&e, &f, &g, &h);
@@ -512,6 +544,7 @@ fn ifma_5a_shift_madd_and_padd_match_banderwagon_and_preserve_2p_bound() {
 }
 
 /// Exact portable 5-limb radix-2^52 scalar mirror of `fr_simd::avx512` (Bandersnatch 253-bit `Fr`).
+#[cfg(test)]
 struct FrRefCtx {
     r: L5S,
     two_r: L5S,
@@ -520,6 +553,7 @@ struct FrRefCtx {
     k516: L5S,
 }
 
+#[cfg(test)]
 impl FrRefCtx {
     fn new() -> Self {
         use crate::Fr;
@@ -548,15 +582,7 @@ impl FrRefCtx {
     }
 
     fn shl4(&self, a: &L5S) -> L5S {
-        let out = [
-            (a[0] << 4) & MASK52,
-            ((a[1] << 4) | (a[0] >> 48)) & MASK52,
-            ((a[2] << 4) | (a[1] >> 48)) & MASK52,
-            ((a[3] << 4) | (a[2] >> 48)) & MASK52,
-            (a[4] << 4) | (a[3] >> 48),
-        ];
-        assert!(out[4] <= MASK52, "Fr shl4 overflowed limb 4");
-        out
+        shl4_limbs(a)
     }
 
     fn mont_mul_r(&self, a: &L5S, b: &L5S) -> L5S {
@@ -596,41 +622,18 @@ impl FrRefCtx {
 
     fn canon_r(&self, a: &L5S) -> L5S {
         assert!(lt_limbs(a, &self.two_r), "canon_r input >= 2r");
-        if lt_limbs(a, &self.r) {
-            return *a;
-        }
-        let mut out = [0u64; 5];
-        let mut borrow = 0u64;
-        for j in 0..5 {
-            let d = a[j].wrapping_sub(self.r[j]).wrapping_sub(borrow);
-            borrow = d >> 63;
-            out[j] = d & MASK52;
-        }
+        let out = canon_limbs(a, &self.r);
         assert!(lt_limbs(&out, &self.r), "canon_r output >= r");
         out
     }
 
     fn add_r_canon(&self, a: &L5S, b: &L5S) -> L5S {
-        let mut s = [0u64; 5];
-        let mut carry = 0u64;
-        for j in 0..5 {
-            let v = a[j] + b[j] + carry;
-            s[j] = v & MASK52;
-            carry = v >> 52;
-        }
-        assert_eq!(carry, 0);
+        let s = add_limbs(a, b);
         self.canon_r(&s)
     }
 
     fn sub_r_canon(&self, a: &L5S, b: &L5S) -> L5S {
-        let mut d = [0u64; 5];
-        let mut carry = 0i64;
-        for j in 0..5 {
-            let v = (a[j] + self.r[j]) as i64 - (b[j] as i64) + carry;
-            d[j] = (v as u64) & MASK52;
-            carry = v >> 52;
-        }
-        assert_eq!(carry, 0, "sub_r_canon signed borrow must terminate at 0");
+        let d = sub_with_offset(a, b, &self.r);
         self.canon_r(&d)
     }
 }

@@ -1,0 +1,10 @@
+(set-logic QF_BV)
+(declare-const len (_ BitVec 16))
+(assert (bvule len (_ bv128 16)))
+; PLANTED BUG: 1-block condition `len < 64` sends len=64 into 2-block where rem = len - 64 = 0 (invalid empty block 1)!
+(define-fun bad_is_1blk () Bool (bvult len (_ bv64 16)))
+(define-fun bad_is_2blk () Bool (and (not bad_is_1blk) (bvule len (_ bv128 16))))
+(define-fun rem () (_ BitVec 16) (bvsub len (_ bv64 16)))
+(assert (not (=> bad_is_2blk (bvule (_ bv1 16) rem))))
+(check-sat)
+(get-value (len rem))

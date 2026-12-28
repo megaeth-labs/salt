@@ -10,6 +10,12 @@ pub mod math_utils;
 pub mod multiproof;
 pub mod transcript;
 
+#[allow(unexpected_cfgs)]
+#[path = "."]
+mod kani_gate {
+    #[cfg(kani)]
+    mod kani_proofs;
+}
 pub mod lagrange_basis;
 
 /// A custom error type for serialization and deserialization errors.

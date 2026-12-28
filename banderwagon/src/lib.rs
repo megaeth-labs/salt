@@ -18,6 +18,14 @@ mod element;
 mod ifma;
 #[cfg(test)]
 mod ifma_ref;
+#[allow(unexpected_cfgs)]
+#[path = "."]
+mod kani_gate {
+    #[cfg(all(kani, not(test)))]
+    pub(crate) mod ifma_ref;
+    #[cfg(kani)]
+    mod kani_proofs;
+}
 mod lanes;
 mod windowed;
 pub use ark_ed_on_bls12_381_bandersnatch::Fq;

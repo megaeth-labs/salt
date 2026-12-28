@@ -455,7 +455,7 @@ where
     // Step 4: Read every parent's commitment in parallel chunks and batch-decode via AVX-512 IFMA
     // (internal nodes first, then leaves); steps 5 and 6 index this list instead of re-reading.
     let parents: Vec<ParentNode> = {
-        let total_parents = internal_nodes.len() + leaf_nodes.len();
+        let total_parents = internal_nodes.len().saturating_add(leaf_nodes.len());
         let mut logical_ids: Vec<NodeId> = Vec::with_capacity(total_parents);
         logical_ids.extend(internal_nodes.keys().copied());
         logical_ids.extend(leaf_nodes.keys().copied());

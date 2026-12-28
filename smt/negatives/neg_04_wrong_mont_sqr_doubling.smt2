@@ -1,0 +1,17 @@
+(set-logic QF_NIA)
+(define-fun B52 () Int 4503599627370496)
+(define-fun B104 () Int (* B52 B52)) (define-fun B156 () Int (* B104 B52))
+(define-fun B208 () Int (* B156 B52)) (define-fun B260 () Int (* B208 B52))
+(define-fun B312 () Int (* B260 B52)) (define-fun B364 () Int (* B312 B52))
+(define-fun B416 () Int (* B364 B52))
+(declare-const a0 Int) (declare-const a1 Int) (declare-const a2 Int) (declare-const a3 Int) (declare-const a4 Int)
+(define-fun a_val () Int (+ a0 (* B52 a1) (* B104 a2) (* B156 a3) (* B208 a4)))
+; PLANTED BUG: off-diagonal doubling loop stops at k < 7 instead of k < 9 (omits doubling a3*a4)!
+(define-fun bad_off_doubled () Int
+  (+ (* 2 (* B52 (* a0 a1))) (* 2 (* B104 (* a0 a2))) (* 2 (* B156 (+ (* a0 a3) (* a1 a2))))
+     (* 2 (* B208 (+ (* a0 a4) (* a1 a3)))) (* 2 (* B260 (+ (* a1 a4) (* a2 a3))))
+     (* 2 (* B312 (* a2 a4))) (* B364 (* a3 a4))))
+(define-fun diag_sum () Int (+ (* a0 a0) (* B104 (* a1 a1)) (* B208 (* a2 a2)) (* B312 (* a3 a3)) (* B416 (* a4 a4))))
+(assert (not (= (+ bad_off_doubled diag_sum) (* a_val a_val))))
+(check-sat)
+(get-value (a3 a4))
