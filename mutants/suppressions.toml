@@ -62,25 +62,25 @@ reviewer = "full-run triage 2026-07-08 (issue #144); moved to node_addressing.rs
 kind = "line"
 category = "equivalent"
 file = "salt/src/proof/prover.rs"
-mutant = "replace > with < in SaltProof::create"
+mutant = "replace > with < in SaltProof::create_with_refresh"
 justification = "The needs_sorting probe is precondition hygiene: create_sub_trie aggregates keys into BTreeMap/BTreeSet structures, so proof shape and queries are independent of input key order and duplication. A contract-pinning test (descending vs ascending construction) documents this."
-reviewer = "full-run triage 2026-07-08 (issue #144)"
+reviewer = "full-run triage 2026-07-08 (issue #144); moved from SaltProof::create to SaltProof::create_with_refresh"
 
 [[suppress]]
 kind = "line"
 category = "equivalent"
 file = "salt/src/proof/prover.rs"
-mutant = "replace > with == in SaltProof::create"
+mutant = "replace > with == in SaltProof::create_with_refresh"
 justification = "Same reasoning as the > with < variant: downstream structures are order- and duplicate-insensitive."
-reviewer = "full-run triage 2026-07-08 (issue #144)"
+reviewer = "full-run triage 2026-07-08 (issue #144); moved from SaltProof::create to SaltProof::create_with_refresh"
 
 [[suppress]]
 kind = "line"
 category = "equivalent"
 file = "salt/src/proof/prover.rs"
-mutant = "replace > with >= in SaltProof::create"
+mutant = "replace > with >= in SaltProof::create_with_refresh"
 justification = "Only additionally sorts when adjacent keys are equal; re-sorting a sorted-with-duplicates sequence is a no-op."
-reviewer = "full-run triage 2026-07-08 (issue #144)"
+reviewer = "full-run triage 2026-07-08 (issue #144); moved from SaltProof::create to SaltProof::create_with_refresh"
 
 [[suppress]]
 kind = "line"
@@ -229,17 +229,17 @@ reviewer = "full-run triage 2026-07-08 (issue #144)"
 kind = "line"
 category = "timeout"
 file = "salt/src/proof/witness.rs"
-mutant = "replace match guard new_value.is_some() with true in Witness::create"
+mutant = "replace match guard new_value.is_some() with true in Witness::create_with_refresh"
 justification = "Observed non-terminating in the full run: misrouting deletions into the insertion arm makes the pre-state replay spin; the mutant hangs the suite and can never pass."
-reviewer = "full-run triage 2026-07-08 (issue #144)"
+reviewer = "full-run triage 2026-07-08 (issue #144); moved from Witness::create to Witness::create_with_refresh"
 
 [[suppress]]
 kind = "line"
 category = "timeout"
 file = "salt/src/proof/witness.rs"
-mutant = "replace match guard new_value.is_some() with false in Witness::create"
+mutant = "replace match guard new_value.is_some() with false in Witness::create_with_refresh"
 justification = "Observed non-terminating in the full run: misrouting insertions into the deletion arm makes the pre-state replay spin; the mutant hangs the suite and can never pass."
-reviewer = "full-run triage 2026-07-08 (issue #144)"
+reviewer = "full-run triage 2026-07-08 (issue #144); moved from Witness::create to Witness::create_with_refresh"
 
 [[suppress]]
 kind = "line"
