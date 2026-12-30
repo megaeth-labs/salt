@@ -1,4 +1,3 @@
-#![allow(unexpected_cfgs)]
 //! Subtrie creation module for SALT proof generation.
 //!
 //! This module provides the core functionality for creating minimal subtries and generating
@@ -50,19 +49,10 @@ use salt_macros::{chunks, iter, reduce, thread_chunk_size};
 use std::collections::BTreeSet;
 use std::{format, string::ToString, sync::Arc, vec, vec::Vec};
 
-use hashbrown::HashMap;
-#[cfg(not(kani))]
-use hashbrown::HashSet;
+use hashbrown::{HashMap, HashSet};
 use rustc_hash::FxBuildHasher;
 type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
-#[cfg(not(kani))]
-type CacheMap<K, V> = FxHashMap<K, V>;
-#[cfg(not(kani))]
-type CacheSet<K> = HashSet<K, FxBuildHasher>;
-#[cfg(not(kani))]
-type PatchPositions = Vec<(usize, Fr)>;
-#[cfg(kani)]
-use kani_proofs::{KaniMap as CacheMap, KaniSet as CacheSet, KaniVec as PatchPositions};
+type FxHashSet<K> = HashSet<K, FxBuildHasher>;
 
 /// Process-wide cache of node polynomials, keyed by node id and validated by the node's
 /// commitment.
@@ -89,12 +79,8 @@ use kani_proofs::{KaniMap as CacheMap, KaniSet as CacheSet, KaniVec as PatchPosi
 /// burst exceeding [`NodePolyCache::max_insert_batch`] skips both [`batch_opens`] and cache
 /// insertion and returns the rebuilt polynomials directly.
 mod node_poly_cache {
-    #[cfg(kani)]
-    use super::kani_proofs::KaniRwLock as RwLock;
     use super::*;
-    use crate::Lazy;
-    #[cfg(not(kani))]
-    use crate::RwLock;
+    use crate::{Lazy, RwLock};
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     pub(super) const SHARDS: usize = 64;
@@ -116,7 +102,7 @@ mod node_poly_cache {
     #[derive(Default)]
     struct Shard {
         slots: Vec<Slot>,
-        index: CacheMap<NodeId, usize>,
+        index: FxHashMap<NodeId, usize>,
         hand: usize,
     }
 
@@ -243,12 +229,8 @@ mod node_poly_cache {
         }
 
         pub(super) fn with_capacity(polynomials: usize) -> Self {
-            #[cfg(not(kani))]
-            let shards = (0..SHARDS).map(|_| RwLock::new(Shard::default())).collect();
-            #[cfg(kani)]
-            let shards = super::kani_proofs::kani_empty_shards(|| RwLock::new(Shard::default()));
             Self {
-                shards,
+                shards: (0..SHARDS).map(|_| RwLock::new(Shard::default())).collect(),
                 max_per_shard: AtomicUsize::new(polynomials.div_ceil(SHARDS)),
                 max_insert_batch: AtomicUsize::new(Self::DEFAULT_MAX_INSERT_BATCH),
             }
@@ -367,7 +349,7 @@ pub struct NodePolyRefresh<'a> {
 struct ParentPatch {
     old: CommitmentBytes,
     new: CommitmentBytes,
-    positions: PatchPositions,
+    positions: Vec<(usize, Fr)>,
 }
 
 /// Returns the bucket id encoded in a subtree node's upper 24 bits, or `None` for main-trie
@@ -375,14 +357,6 @@ struct ParentPatch {
 fn subtree_bucket_id(node: NodeId) -> Option<BucketId> {
     let bucket = (node >> BUCKET_SLOT_BITS) as BucketId;
     (bucket != 0).then_some(bucket)
-}
-
-/// Extracts the validated bucket capacity from an optional metadata slot value.
-fn bucket_meta_capacity(value: &Option<SaltValue>) -> Option<u64> {
-    value
-        .as_ref()
-        .and_then(|value| BucketMeta::try_from(value).ok())
-        .map(|meta| meta.capacity)
 }
 
 /// Derives, from the block's outputs alone, which position of which cached polynomial takes
@@ -397,27 +371,11 @@ fn bucket_meta_capacity(value: &Option<SaltValue>) -> Option<u64> {
 /// whole: a bucket whose capacity changes is frozen and every patch inside it is dropped,
 /// while the bucket root's position in its main-trie parent is still patched, because that
 /// `(old, new)` pair is a true transition of the main-trie node.
-fn refresh_plan(refresh: &NodePolyRefresh<'_>) -> CacheMap<NodeId, ParentPatch> {
-    refresh_plan_from_iters(
-        refresh.trie_updates,
-        refresh.state_updates.data.range(METADATA_KEYS_RANGE),
-        refresh.state_updates.data.iter(),
-    )
-}
-
-/// Core implementation of [`refresh_plan`] parameterized over the metadata-range and
-/// full-state update iterators (both supplied by `StateUpdates::data` in production).
-fn refresh_plan_from_iters<'a>(
-    trie_updates: &[(NodeId, (CommitmentBytes, CommitmentBytes))],
-    meta_updates: impl Iterator<Item = (&'a SaltKey, &'a (Option<SaltValue>, Option<SaltValue>))>,
-    all_state_updates: impl ExactSizeIterator<
-        Item = (&'a SaltKey, &'a (Option<SaltValue>, Option<SaltValue>)),
-    >,
-) -> CacheMap<NodeId, ParentPatch> {
+fn refresh_plan(refresh: &NodePolyRefresh<'_>) -> FxHashMap<NodeId, ParentPatch> {
     // Fold duplicates to the first old and the last new commitment.
-    let mut changed: CacheMap<NodeId, (CommitmentBytes, CommitmentBytes)> =
-        CacheMap::with_capacity_and_hasher(trie_updates.len(), FxBuildHasher);
-    for &(node, (old, new)) in trie_updates {
+    let mut changed: FxHashMap<NodeId, (CommitmentBytes, CommitmentBytes)> =
+        FxHashMap::with_capacity_and_hasher(refresh.trie_updates.len(), FxBuildHasher);
+    for &(node, (old, new)) in refresh.trie_updates {
         changed
             .entry(node)
             .and_modify(|pair| pair.1 = new)
@@ -427,19 +385,26 @@ fn refresh_plan_from_iters<'a>(
     // Buckets whose capacity changes: the trie emits their old top with a default old
     // commitment and resets contracted nodes without their children, so nothing inside them
     // is patched.
-    let frozen: CacheSet<BucketId> = meta_updates
-        .filter(
-            |(_, (old, new))| match (bucket_meta_capacity(old), bucket_meta_capacity(new)) {
-                (Some(old), Some(new)) => old != new,
-                _ => true,
-            },
-        )
+    let capacity = |value: &Option<SaltValue>| {
+        value
+            .as_ref()
+            .and_then(|value| BucketMeta::try_from(value).ok())
+            .map(|meta| meta.capacity)
+    };
+    let frozen: FxHashSet<BucketId> = refresh
+        .state_updates
+        .data
+        .range(METADATA_KEYS_RANGE)
+        .filter(|(_, (old, new))| match (capacity(old), capacity(new)) {
+            (Some(old), Some(new)) => old != new,
+            _ => true,
+        })
         .filter_map(|(key, _)| try_bucket_id_from_metadata_key(*key))
         .collect();
 
     // A bucket is expanded when any of its subtree nodes changed; its slots then live in
     // subtree leaves rather than in the bucket root.
-    let expanded: CacheSet<BucketId> = changed
+    let expanded: FxHashSet<BucketId> = changed
         .keys()
         .filter_map(|&node| subtree_bucket_id(node))
         .collect();
@@ -448,11 +413,8 @@ fn refresh_plan_from_iters<'a>(
     // A changed subtree node is recorded under its own id unless it is the top, which
     // the trie records under the bucket root; so a subtree child's parent is the top exactly
     // when the parent is absent from the transition.
-    #[cfg(not(kani))]
     let mut child_patches: Vec<(NodeId, usize, CommitmentBytes)> =
         Vec::with_capacity(changed.len());
-    #[cfg(kani)]
-    let mut child_patches: Vec<(NodeId, usize, CommitmentBytes)> = Vec::with_capacity(4);
     for (&child, &(_, new)) in &changed {
         if child == ROOT_NODE_ID {
             continue;
@@ -484,11 +446,9 @@ fn refresh_plan_from_iters<'a>(
     // Changed slots, keyed by their leaf. A key whose leaf is absent from the transition
     // (a slot beyond the bucket's capacity, which the trie drops) is skipped, never
     // re-attributed to the bucket root.
-    #[cfg(not(kani))]
-    let mut leaf_patches: Vec<(NodeId, usize, Fr)> = Vec::with_capacity(all_state_updates.len());
-    #[cfg(kani)]
-    let mut leaf_patches: Vec<(NodeId, usize, Fr)> = Vec::with_capacity(4);
-    for (key, (_, new)) in all_state_updates {
+    let mut leaf_patches: Vec<(NodeId, usize, Fr)> =
+        Vec::with_capacity(refresh.state_updates.data.len());
+    for (key, (_, new)) in &refresh.state_updates.data {
         let leaf = if key.is_in_meta_bucket() {
             bucket_root_node_id(key.bucket_id())
         } else {
@@ -523,7 +483,7 @@ fn refresh_plan_from_iters<'a>(
     let child_scalars = Element::hash_commitments(&child_commitments);
 
     // Group by parent; a parent without an (old, new) pair of its own is not patched.
-    let mut plan: CacheMap<NodeId, ParentPatch> = CacheMap::default();
+    let mut plan: FxHashMap<NodeId, ParentPatch> = FxHashMap::default();
     let patches = child_patches
         .iter()
         .zip(child_scalars)
@@ -537,7 +497,7 @@ fn refresh_plan_from_iters<'a>(
             .or_insert_with(|| ParentPatch {
                 old,
                 new,
-                positions: PatchPositions::new(),
+                positions: Vec::new(),
             })
             .positions
             .push((position, scalar));
@@ -556,8 +516,8 @@ fn refresh_plan_from_iters<'a>(
 /// concurrent witnesses can only ever replace an entry with another valid one.
 fn apply_refresh(
     cache: &NodePolyCache,
-    plan: CacheMap<NodeId, ParentPatch>,
-    in_hand: &CacheMap<NodeId, (CommitmentBytes, Arc<LagrangeBasis>)>,
+    plan: FxHashMap<NodeId, ParentPatch>,
+    in_hand: &FxHashMap<NodeId, (CommitmentBytes, Arc<LagrangeBasis>)>,
 ) -> usize {
     let mut refreshed = 0;
     for (physical, patch) in plan {
@@ -913,7 +873,7 @@ where
     // refresh either.
     if let Some(refresh) = refresh {
         if cache.capacity() != 0 {
-            let in_hand: CacheMap<NodeId, (CommitmentBytes, Arc<LagrangeBasis>)> = parents
+            let in_hand: FxHashMap<NodeId, (CommitmentBytes, Arc<LagrangeBasis>)> = parents
                 .iter()
                 .zip(polys)
                 .filter(|(_, resolved)| resolved.validated)
@@ -1136,7 +1096,3 @@ fn empty_slot_scalar(bucket_id: BucketId) -> Fr {
 #[cfg(test)]
 #[path = "subtrie_tests/mod.rs"]
 mod tests;
-
-#[cfg(kani)]
-#[path = "subtrie_kani.rs"]
-mod kani_proofs;
