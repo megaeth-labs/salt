@@ -10,9 +10,67 @@
 //! approach, ensuring reproducibility and verifiability of the setup.
 
 use crate::{default_crs, lagrange_basis::LagrangeBasis};
-use banderwagon::{salt_committer::Committer, try_reduce_to_element, Element, SerializationError};
+#[cfg(not(feature = "std"))]
+use banderwagon::multi_scalar_mul;
+use banderwagon::{
+    salt_committer::Committer, try_reduce_to_element, Element, Fr, SerializationError,
+};
 use std::{string::String, vec::Vec};
 use thiserror::Error;
+
+/// Process-wide cache for CRS BGMW tables (`G[0..n] ++ [Q]`) keeping [`CRS`]'s public struct
+/// layout completely unchanged while providing lock-free lookups on the primary CRS and bounded
+/// caching for additional CRSs (e.g. unit tests).
+#[cfg(feature = "std")]
+mod bgmw_cache {
+    use banderwagon::{BgmwTable, Element};
+    use std::sync::{Arc, OnceLock, RwLock};
+    use std::vec::Vec;
+
+    const MAX_EXTRA_TABLES: usize = 16;
+
+    static PRIMARY: OnceLock<Arc<BgmwTable>> = OnceLock::new();
+    static EXTRA: OnceLock<RwLock<Vec<Arc<BgmwTable>>>> = OnceLock::new();
+
+    fn build_table(g: &[Element], q: Element) -> Arc<BgmwTable> {
+        let bases: Vec<Element> = g.iter().copied().chain(core::iter::once(q)).collect();
+        Arc::new(BgmwTable::new(&bases))
+    }
+
+    pub(super) fn get_or_build(g: &[Element], q: Element) -> Arc<BgmwTable> {
+        // Lock-free fast path for the primary CRS (in production, `DEFAULT_CRS`).
+        if let Some(table) = PRIMARY.get() {
+            if table.matches_slice_and_last(g, q) {
+                return Arc::clone(table);
+            }
+        } else {
+            let table = PRIMARY.get_or_init(|| build_table(g, q));
+            if table.matches_slice_and_last(g, q) {
+                return Arc::clone(table);
+            }
+        }
+
+        // Secondary bounded cache for alternate CRSs (e.g. non-default test seeds or mutated CRS).
+        let lock = EXTRA.get_or_init(|| RwLock::new(Vec::new()));
+        {
+            let guard = lock.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(found) = guard.iter().find(|t| t.matches_slice_and_last(g, q)) {
+                return Arc::clone(found);
+            }
+        }
+
+        let built = build_table(g, q);
+        let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(found) = guard.iter().find(|t| t.matches_slice_and_last(g, q)) {
+            return Arc::clone(found);
+        }
+        if guard.len() >= MAX_EXTRA_TABLES {
+            guard.remove(0);
+        }
+        guard.push(Arc::clone(&built));
+        built
+    }
+}
 
 /// Error type for CRS operations.
 #[derive(Error, Debug)]
@@ -192,6 +250,35 @@ impl CRS {
             .chain(core::iter::once(self.Q))
             .collect();
         Committer::new(&bases, window_size)
+    }
+
+    /// Evaluates `Σ_{i=0}^{n-1} scalars[i] · G[i] + scalars[n] · Q` using the lazy L2-resident
+    /// `641 KiB` BGMW fixed-base table (`c = 10`, zero doublings).
+    ///
+    /// # Panics
+    /// Panics if `scalars.len() != self.n + 1`.
+    pub(crate) fn bgmw_msm_g_and_q(&self, scalars: &[Fr]) -> Element {
+        assert_eq!(
+            scalars.len(),
+            self.n + 1,
+            "expected {} scalars for G[0..n] ++ [Q], got {}",
+            self.n + 1,
+            scalars.len()
+        );
+        #[cfg(feature = "std")]
+        {
+            bgmw_cache::get_or_build(&self.G, self.Q).msm(scalars)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let bases: Vec<Element> = self
+                .G
+                .iter()
+                .copied()
+                .chain(core::iter::once(self.Q))
+                .collect();
+            multi_scalar_mul(&bases, scalars)
+        }
     }
 }
 

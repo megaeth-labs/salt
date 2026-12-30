@@ -23,9 +23,10 @@
 //! the tasks share their groups with idle threads ([`LANE_MSMS`]).
 //!
 //! Group additions are the unified twisted-Edwards formulas in extended coordinates (Hisil–Wong–Carter–
-//! Dawson 2008, `a = -5`): mixed addition 9 lane products, full addition 11.
+//! Dawson 2008, `a = -5`): mixed addition 8 lane products (`5A = A + (A << 2)`), full addition 10,
+//! with 2× interleaved `mont_mul_x2` saturating Zen 5's dual 512-bit IFMA ports.
 #![allow(clippy::needless_range_loop)]
-use crate::ifma::*;
+use super::*;
 use crate::lanes::LaneMsm;
 use crate::spread::spread_groups;
 use crate::windowed::{bucket_len, combine_windows, make_digits};
@@ -56,27 +57,26 @@ thread_local! {
 
 /// Projective extended point, eight lanes.
 #[derive(Clone, Copy)]
-struct PtL {
-    x: L5,
-    y: L5,
-    t: L5,
-    z: L5,
+pub(crate) struct PtL {
+    pub(crate) x: L5,
+    pub(crate) y: L5,
+    pub(crate) t: L5,
+    pub(crate) z: L5,
 }
 
 /// Affine point prepared for mixed addition, eight lanes: x, y, x + y, d·x·y.
 #[derive(Clone, Copy)]
-struct AffL {
-    x: L5,
-    y: L5,
-    xy: L5,
-    dt: L5,
+pub(crate) struct AffL {
+    pub(crate) x: L5,
+    pub(crate) y: L5,
+    pub(crate) xy: L5,
+    pub(crate) dt: L5,
 }
 
-struct Consts {
-    five: L5,
-    d: L5,
-    zero: L5,
-    id: PtL,
+pub(crate) struct Consts {
+    pub(crate) d: L5,
+    pub(crate) zero: L5,
+    pub(crate) id: PtL,
     /// 2^264 mod p on every lane: `mont_mul(x·2^256, k264) = x·2^260`, ark's Montgomery representation
     /// taken straight into the lane form without a scalar reduction.
     k264: L5,
@@ -86,7 +86,7 @@ struct Consts {
 ///
 /// # Panics
 /// On a host without AVX-512 IFMA, as [`context`] does.
-fn consts() -> &'static Consts {
+pub(crate) fn consts() -> &'static Consts {
     static K: OnceLock<Consts> = OnceLock::new();
     K.get_or_init(|| {
         let c = context();
@@ -97,7 +97,6 @@ fn consts() -> &'static Consts {
 
 #[target_feature(enable = "avx512f,avx512ifma")]
 fn build_consts(c: &Ctx) -> Consts {
-    let five = bcast(&bcast_limbs(&-BandersnatchConfig::COEFF_A));
     let d = bcast(&bcast_limbs(&BandersnatchConfig::COEFF_D));
     let zero = [_mm512_setzero_si512(); 5];
     let k264 = {
@@ -106,7 +105,6 @@ fn build_consts(c: &Ctx) -> Consts {
         bcast(&to_limbs52(&v.into_bigint()))
     };
     Consts {
-        five,
         d,
         zero,
         id: PtL {
@@ -143,8 +141,7 @@ fn prep_points(c: &Ctx, k: &Consts, bases: &[EdwardsAffine], out: &mut [u64]) {
             xv[j] = load_words(&xl[j]);
             yv[j] = load_words(&yl[j]);
         }
-        let xv = mont_mul(c, &xv, &k.k264);
-        let yv = mont_mul(c, &yv, &k.k264);
+        let (xv, yv) = mont_mul_x2(c, &xv, &k.k264, &yv, &k.k264);
         let xy = add(c, &xv, &yv);
         let dt = mont_mul(c, &mont_mul(c, &xv, &yv), &k.d);
         let ws = [to_words(&xv), to_words(&yv), to_words(&xy), to_words(&dt)];
@@ -166,7 +163,7 @@ fn prep_points(c: &Ctx, k: &Consts, bases: &[EdwardsAffine], out: &mut [u64]) {
 /// Lanes of `q` negated where the mask bit is set: (-x, y), x+y -> y-x, d·x·y -> -d·x·y.
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
-fn neg_aff(c: &Ctx, k: &Consts, q: &AffL, m: __mmask8) -> AffL {
+pub(crate) fn neg_aff(c: &Ctx, k: &Consts, q: &AffL, m: __mmask8) -> AffL {
     let nx = sub(c, &k.zero, &q.x);
     let nxy = sub(c, &q.y, &q.x);
     let ndt = sub(c, &k.zero, &q.dt);
@@ -178,50 +175,83 @@ fn neg_aff(c: &Ctx, k: &Consts, q: &AffL, m: __mmask8) -> AffL {
     }
 }
 
-/// Mixed addition p + q (Z2 = 1, a = -5), 9 lane products.
+/// Mixed addition p + q (Z2 = 1, a = -5), 8 lane products (4 interleaved `mont_mul_x2` pairs).
+///
+/// Uses shift-and-add `H = B + 5A = B + A + (A << 2)` instead of `mont_mul(A, 5)` (−11% field
+/// muls) and single-pass `E = DD + 3p − (A + B)` (`E < 4.46p`, `H < 6.72p`, `E·H < 30p² < 35.3p²`)
+/// so every output coordinate stays strictly `< 2p`.
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
-fn madd(c: &Ctx, k: &Consts, p: &PtL, q: &AffL) -> PtL {
-    let a = mont_mul(c, &p.x, &q.x);
-    let b = mont_mul(c, &p.y, &q.y);
-    let cc = mont_mul(c, &p.t, &q.dt);
-    let dd = mont_mul(c, &add(c, &p.x, &p.y), &q.xy);
-    let e = sub(c, &sub(c, &dd, &a), &b);
+pub(crate) fn madd(c: &Ctx, p: &PtL, q: &AffL) -> PtL {
+    let (a, b) = mont_mul_x2(c, &p.x, &q.x, &p.y, &q.y);
+    let p_xy = add(c, &p.x, &p.y);
+    let (cc, dd) = mont_mul_x2(c, &p.t, &q.dt, &p_xy, &q.xy);
+    let mut e = [_mm512_setzero_si512(); 5];
+    let mut h = e;
+    let (mut borrow, mut carry) = (e[0], e[0]);
+    for j in 0..5 {
+        let ve = _mm512_add_epi64(
+            _mm512_sub_epi64(
+                _mm512_add_epi64(dd[j], c.three_p[j]),
+                _mm512_add_epi64(a[j], b[j]),
+            ),
+            borrow,
+        );
+        e[j] = _mm512_and_si512(ve, c.mask);
+        borrow = _mm512_srai_epi64(ve, 52);
+        let vh = _mm512_add_epi64(
+            _mm512_add_epi64(_mm512_slli_epi64(a[j], 2), _mm512_add_epi64(a[j], b[j])),
+            carry,
+        );
+        h[j] = _mm512_and_si512(vh, c.mask);
+        carry = _mm512_srli_epi64(vh, 52);
+    }
     let f = sub(c, &p.z, &cc);
     let g = add(c, &p.z, &cc);
-    let h = add(c, &b, &mont_mul(c, &a, &k.five));
-    PtL {
-        x: mont_mul(c, &e, &f),
-        y: mont_mul(c, &g, &h),
-        t: mont_mul(c, &e, &h),
-        z: mont_mul(c, &f, &g),
-    }
+    let (x, y) = mont_mul_x2(c, &e, &f, &g, &h);
+    let (t, z) = mont_mul_x2(c, &e, &h, &f, &g);
+    PtL { x, y, t, z }
 }
 
-/// Full addition p + q, 11 lane products.
+/// Full addition p + q (a = -5), 10 lane products (5 interleaved `mont_mul_x2` pairs).
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
-fn padd(c: &Ctx, k: &Consts, p: &PtL, q: &PtL) -> PtL {
-    let a = mont_mul(c, &p.x, &q.x);
-    let b = mont_mul(c, &p.y, &q.y);
-    let cc = mont_mul(c, &mont_mul(c, &p.t, &q.t), &k.d);
-    let dd = mont_mul(c, &p.z, &q.z);
-    let ee = mont_mul(c, &add(c, &p.x, &p.y), &add(c, &q.x, &q.y));
-    let e = sub(c, &sub(c, &ee, &a), &b);
+pub(crate) fn padd(c: &Ctx, k: &Consts, p: &PtL, q: &PtL) -> PtL {
+    let (a, b) = mont_mul_x2(c, &p.x, &q.x, &p.y, &q.y);
+    let (tt, dd) = mont_mul_x2(c, &p.t, &q.t, &p.z, &q.z);
+    let p_xy = add(c, &p.x, &p.y);
+    let q_xy = add(c, &q.x, &q.y);
+    let (cc, ee) = mont_mul_x2(c, &tt, &k.d, &p_xy, &q_xy);
+    let mut e = [_mm512_setzero_si512(); 5];
+    let mut h = e;
+    let (mut borrow, mut carry) = (e[0], e[0]);
+    for j in 0..5 {
+        let ve = _mm512_add_epi64(
+            _mm512_sub_epi64(
+                _mm512_add_epi64(ee[j], c.three_p[j]),
+                _mm512_add_epi64(a[j], b[j]),
+            ),
+            borrow,
+        );
+        e[j] = _mm512_and_si512(ve, c.mask);
+        borrow = _mm512_srai_epi64(ve, 52);
+        let vh = _mm512_add_epi64(
+            _mm512_add_epi64(_mm512_slli_epi64(a[j], 2), _mm512_add_epi64(a[j], b[j])),
+            carry,
+        );
+        h[j] = _mm512_and_si512(vh, c.mask);
+        carry = _mm512_srli_epi64(vh, 52);
+    }
     let f = sub(c, &dd, &cc);
     let g = add(c, &dd, &cc);
-    let h = add(c, &b, &mont_mul(c, &a, &k.five));
-    PtL {
-        x: mont_mul(c, &e, &f),
-        y: mont_mul(c, &g, &h),
-        t: mont_mul(c, &e, &h),
-        z: mont_mul(c, &f, &g),
-    }
+    let (x, y) = mont_mul_x2(c, &e, &f, &g, &h);
+    let (t, z) = mont_mul_x2(c, &e, &h, &f, &g);
+    PtL { x, y, t, z }
 }
 
 /// The eight lanes of a lane point as ark projective points.
 #[target_feature(enable = "avx512f,avx512ifma")]
-fn unlane(c: &Ctx, p: &PtL) -> [EdwardsProjective; 8] {
+pub(crate) fn unlane(c: &Ctx, p: &PtL) -> [EdwardsProjective; 8] {
     let x = store(c, &p.x);
     let y = store(c, &p.y);
     let t = store(c, &p.t);
@@ -316,7 +346,7 @@ pub(crate) fn lane_msm() -> Option<LaneMsm> {
     available().then_some(checked as LaneMsm)
 }
 
-/// The MSM in even tasks, each summed by [`msm`] with `spread` as given.
+/// The MSM in even tasks, each summed by [`msm()`] with `spread` as given.
 ///
 /// # Panics
 /// If there are not as many scalars as bases.
@@ -369,39 +399,6 @@ fn lane_window(n: usize) -> usize {
         // the store is thread-local, and every thread that has run a group keeps it.
         _ => 9,
     }
-}
-
-/// 8 × 8 transpose of 64-bit words: `r[i]` holds point `i`'s eight words in; word `j` of every point out.
-#[inline]
-#[target_feature(enable = "avx512f")]
-pub(crate) fn transpose8(r: &[__m512i; 8]) -> [__m512i; 8] {
-    let t0 = _mm512_unpacklo_epi64(r[0], r[1]);
-    let t1 = _mm512_unpackhi_epi64(r[0], r[1]);
-    let t2 = _mm512_unpacklo_epi64(r[2], r[3]);
-    let t3 = _mm512_unpackhi_epi64(r[2], r[3]);
-    let t4 = _mm512_unpacklo_epi64(r[4], r[5]);
-    let t5 = _mm512_unpackhi_epi64(r[4], r[5]);
-    let t6 = _mm512_unpacklo_epi64(r[6], r[7]);
-    let t7 = _mm512_unpackhi_epi64(r[6], r[7]);
-    // 128-bit lanes: gather lanes (0,2) / (1,3) of each pair
-    let u0 = _mm512_shuffle_i64x2::<0x88>(t0, t2);
-    let u1 = _mm512_shuffle_i64x2::<0xdd>(t0, t2);
-    let u2 = _mm512_shuffle_i64x2::<0x88>(t1, t3);
-    let u3 = _mm512_shuffle_i64x2::<0xdd>(t1, t3);
-    let u4 = _mm512_shuffle_i64x2::<0x88>(t4, t6);
-    let u5 = _mm512_shuffle_i64x2::<0xdd>(t4, t6);
-    let u6 = _mm512_shuffle_i64x2::<0x88>(t5, t7);
-    let u7 = _mm512_shuffle_i64x2::<0xdd>(t5, t7);
-    [
-        _mm512_shuffle_i64x2::<0x88>(u0, u4),
-        _mm512_shuffle_i64x2::<0x88>(u2, u6),
-        _mm512_shuffle_i64x2::<0x88>(u1, u5),
-        _mm512_shuffle_i64x2::<0x88>(u3, u7),
-        _mm512_shuffle_i64x2::<0xdd>(u0, u4),
-        _mm512_shuffle_i64x2::<0xdd>(u2, u6),
-        _mm512_shuffle_i64x2::<0xdd>(u1, u5),
-        _mm512_shuffle_i64x2::<0xdd>(u3, u7),
-    ]
 }
 
 /// The eight lanes' points at step `s` of their runs, negated where the digit is negative: index
@@ -509,7 +506,7 @@ unsafe fn run_batch(
         let m: __mmask8 = _mm512_cmpgt_epi64_mask(len_v, _mm512_set1_epi64(s as i64)) & m_valid;
         // SAFETY: as for the first points above.
         let q = unsafe { next_points(c, k, pts, order, &sl, s, m) };
-        let r = madd(c, k, &p, &q);
+        let r = madd(c, &p, &q);
         p = PtL {
             x: sel(m, &p.x, &r.x),
             y: sel(m, &p.y, &r.y),

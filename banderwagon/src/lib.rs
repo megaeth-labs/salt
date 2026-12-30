@@ -5,19 +5,19 @@
 
 #[cfg(not(feature = "std"))]
 extern crate alloc as std;
+pub mod bgmw;
+pub mod fr_simd;
 pub mod msm;
 pub mod platform;
+
+pub use bgmw::BgmwTable;
 
 mod decoder_arithmetic;
 mod element;
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 mod ifma;
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
-mod ifma_committer;
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
-mod ifma_msm;
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
-mod ifma_normalize;
+#[cfg(test)]
+mod ifma_ref;
 mod lanes;
 mod windowed;
 pub use ark_ed_on_bls12_381_bandersnatch::Fq;

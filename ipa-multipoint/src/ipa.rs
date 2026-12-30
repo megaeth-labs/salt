@@ -6,6 +6,7 @@ use crate::transcript::{Transcript, TranscriptProtocol};
 use crate::{IOResult, SerdeError};
 use banderwagon::{multi_scalar_mul, salt_committer::Committer, trait_defs::*, Element, Fr};
 use core::iter;
+#[cfg(test)]
 use itertools::Itertools;
 
 use salt_macros::prelude::*;
@@ -345,9 +346,8 @@ impl IPAProof {
 
         let logn = self.L_vec.len();
         let n = crs.n;
-        // Check that the prover computed an inner proof
-        // over a vector of size n
-        if n != (1 << logn) {
+        // Check that the prover computed an inner proof over a vector of size n
+        if self.R_vec.len() != logn || n != (1 << logn) || b_vec.len() != n {
             return false;
         }
 
@@ -366,8 +366,71 @@ impl IPAProof {
         let mut challenges_inv = challenges.clone();
         serial_batch_inversion_and_mul(&mut challenges_inv, &Fr::one());
 
-        // Generate the coefficients for the `G` vector and the `b` vector
-        // {-g_i}{-b_i}
+        // Generate `b_i` via O(n) iterative doubling (identical to bit-by-bit product over
+        // `to_bits(index, logn)` zipped with `challenges_inv`, using `n - 1` Fr muls instead
+        // of `(n/2) * logn`), then scale by `self.a` to get `g_i`.
+        let mut b_i: Vec<Fr> = vec![Fr::zero(); n];
+        b_i[0] = -Fr::one();
+        let mut span = 1usize;
+        for round in 0..logn {
+            let x_inv = challenges_inv[logn - 1 - round];
+            for j in 0..span {
+                b_i[span + j] = b_i[j] * x_inv;
+            }
+            span <<= 1;
+        }
+
+        let mut fixed_scalars: Vec<Fr> = Vec::with_capacity(n + 1);
+        for &b in &b_i {
+            fixed_scalars.push(self.a * b);
+        }
+
+        let b_0 = inner_product(&b_vec, &b_i);
+        let q_i = w * (output_point + self.a * b_0);
+        fixed_scalars.push(q_i);
+
+        let mut dyn_points = Vec::with_capacity(2 * logn);
+        dyn_points.extend_from_slice(&self.L_vec);
+        dyn_points.extend_from_slice(&self.R_vec);
+
+        let mut dyn_scalars = Vec::with_capacity(2 * logn);
+        dyn_scalars.extend_from_slice(&challenges);
+        dyn_scalars.extend_from_slice(&challenges_inv);
+
+        let fixed = crs.bgmw_msm_g_and_q(&fixed_scalars);
+        let dynamic = multi_scalar_mul(&dyn_points, &dyn_scalars);
+        (fixed + dynamic + a_comm).is_zero()
+    }
+
+    /// Reference variable-base `verify_multiexp` (exact upstream implementation)
+    /// retained under `#[cfg(test)]` for differential parity testing against BGMW.
+    #[cfg(test)]
+    pub(crate) fn verify_multiexp_variable_base_ref(
+        &self,
+        transcript: &mut Transcript,
+        crs: &CRS,
+        b_vec: Vec<Fr>,
+        a_comm: Element,
+        input_point: Fr,
+        output_point: Fr,
+    ) -> bool {
+        transcript.domain_sep(b"ipa");
+
+        let logn = self.L_vec.len();
+        let n = crs.n;
+        if n != (1 << logn) {
+            return false;
+        }
+
+        transcript.append_point(b"C", &a_comm);
+        transcript.append_scalar(b"input point", &input_point);
+        transcript.append_scalar(b"output point", &output_point);
+
+        let w = transcript.challenge_scalar(b"w");
+        let challenges = generate_challenges(self, transcript);
+        let mut challenges_inv = challenges.clone();
+        serial_batch_inversion_and_mul(&mut challenges_inv, &Fr::one());
+
         let mut g_i: Vec<Fr> = Vec::with_capacity(1 << logn);
         let mut b_i: Vec<Fr> = Vec::with_capacity(1 << logn);
 
@@ -397,17 +460,13 @@ impl IPAProof {
                 .chain(self.R_vec.iter())
                 .chain(iter::once(&a_comm))
                 .chain(iter::once(&crs.Q))
-                // XXX: note that we can do a Halo style optimization here also
-                // but instead of being (m log(d)) it will be O(mn) which is still good
-                // because the verifier will be doing m*n field operations instead of m size n multi-exponentiations
-                // This is done by interpreting g_i as coefficients in monomial basis
-                // TODO: Optimise the majority of the time is spent on this vector, precompute
                 .chain(crs.G.iter()),
         )
         .is_zero()
     }
 }
 
+#[cfg(test)]
 fn to_bits(n: usize, bits_needed: usize) -> impl Iterator<Item = u8> {
     (0..bits_needed).map(move |i| ((n >> i) & 1) as u8).rev()
 }
@@ -521,5 +580,112 @@ mod tests {
             input_point,
             output_point
         ));
+    }
+
+    /// Differential test: BGMW `verify_multiexp` vs original upstream variable-base
+    /// `verify_multiexp_variable_base_ref` across valid & tampered proofs and boundary scalars
+    /// (`0`, `1`, `r - 1`, `2^127`, random) for both `n = 8` and SALT's `n = 256`.
+    #[test]
+    fn bgmw_verify_multiexp_matches_variable_base_ref_valid_and_tampered() {
+        let mut rng = ChaCha20Rng::from_seed([0x5Au8; 32]);
+        for n in [8usize, 256] {
+            let crs = CRS::new(n, b"bgmw_diff_seed");
+            let committer = crs.committer(6);
+
+            let mut a: Vec<Fr> = (0..n).map(|_| Fr::rand(&mut rng)).collect();
+            a[0] = Fr::zero();
+            a[1] = Fr::one();
+            a[2] = -Fr::one(); // r - 1
+            a[3] = Fr::from(1u128 << 127);
+            a[n - 1] = -Fr::one();
+
+            for &input_point in &[Fr::from(1u64), Fr::from(1u128 << 127), Fr::rand(&mut rng)] {
+                let b = powers_of(input_point, n);
+                let output_point = inner_product(&a, &b);
+                let a_comm = committer.msm_dense(&a);
+
+                let proof = create_with_precomp(
+                    &mut Transcript::new(b"diff"),
+                    &committer,
+                    a.clone(),
+                    a_comm,
+                    b.clone(),
+                    input_point,
+                );
+
+                // Valid proof: BOTH must accept and leave identical transcript state!
+                let mut t_bgmw = Transcript::new(b"diff");
+                let mut t_ref = Transcript::new(b"diff");
+                let ok_bgmw = proof.verify_multiexp(
+                    &mut t_bgmw,
+                    &crs,
+                    b.clone(),
+                    a_comm,
+                    input_point,
+                    output_point,
+                );
+                let ok_ref = proof.verify_multiexp_variable_base_ref(
+                    &mut t_ref,
+                    &crs,
+                    b.clone(),
+                    a_comm,
+                    input_point,
+                    output_point,
+                );
+                assert!(ok_bgmw && ok_ref, "valid proof must pass for n={n}");
+                assert_eq!(
+                    t_bgmw.challenge_scalar(b"end"),
+                    t_ref.challenge_scalar(b"end")
+                );
+
+                // Tampered cases: BOTH must reject identically!
+                let mut bad_a = proof.clone();
+                bad_a.a += Fr::one();
+                let mut bad_l = proof.clone();
+                bad_l.L_vec[0] += Element::prime_subgroup_generator();
+                let mut bad_r = proof.clone();
+                let last = bad_r.R_vec.len() - 1;
+                bad_r.R_vec[last] += Element::prime_subgroup_generator();
+
+                for (label, tampered_proof, bad_comm, bad_out) in [
+                    ("tampered a", bad_a, a_comm, output_point),
+                    ("tampered L[0]", bad_l, a_comm, output_point),
+                    ("tampered R[last]", bad_r, a_comm, output_point),
+                    (
+                        "tampered C",
+                        proof.clone(),
+                        a_comm + Element::prime_subgroup_generator(),
+                        output_point,
+                    ),
+                    (
+                        "tampered output",
+                        proof.clone(),
+                        a_comm,
+                        output_point + Fr::one(),
+                    ),
+                ] {
+                    let got_bgmw = tampered_proof.verify_multiexp(
+                        &mut Transcript::new(b"diff"),
+                        &crs,
+                        b.clone(),
+                        bad_comm,
+                        input_point,
+                        bad_out,
+                    );
+                    let got_ref = tampered_proof.verify_multiexp_variable_base_ref(
+                        &mut Transcript::new(b"diff"),
+                        &crs,
+                        b.clone(),
+                        bad_comm,
+                        input_point,
+                        bad_out,
+                    );
+                    assert!(
+                        !got_bgmw && !got_ref,
+                        "tampered case `{label}` must fail for n={n}"
+                    );
+                }
+            }
+        }
     }
 }

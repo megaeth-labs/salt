@@ -19,6 +19,7 @@
 //! - **[`node_utils`]**: Utilities for node navigation and dynamic subtree management
 //! - **Proof integration**: Works with [`crate::proof`] for cryptographic witnesses
 
+pub(crate) mod kv_hash_batch;
 pub mod node_utils;
 #[allow(clippy::module_inception)]
 pub mod trie;

@@ -1,9 +1,8 @@
-use banderwagon::{multi_scalar_mul, salt_committer::Committer, trait_defs::*, Element, Fr};
-
-use core::{
-    convert::TryFrom,
-    ops::{Add, Mul, Neg, Sub},
+use banderwagon::{
+    fr_simd, multi_scalar_mul, salt_committer::Committer, trait_defs::*, Element, Fr,
 };
+
+use core::ops::{Add, Mul, Neg, Sub};
 use std::{vec, vec::Vec};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,10 +38,7 @@ impl Add<&LagrangeBasis> for LagrangeBasis {
             rhs.values.len(),
             "LagrangeBasis addition requires same length"
         );
-        self.values
-            .iter_mut()
-            .zip(rhs.values.iter())
-            .for_each(|(lhs, rhs)| *lhs += rhs);
+        fr_simd::add_assign(&mut self.values, &rhs.values);
         self
     }
 }
@@ -68,7 +64,7 @@ impl Mul<Fr> for LagrangeBasis {
     type Output = LagrangeBasis;
 
     fn mul(mut self, rhs: Fr) -> Self::Output {
-        self.values.iter_mut().for_each(|value| *value *= rhs);
+        fr_simd::mul_assign_scalar(&mut self.values, rhs);
         self
     }
 }
@@ -77,7 +73,7 @@ impl Mul<&Fr> for LagrangeBasis {
     type Output = LagrangeBasis;
 
     fn mul(mut self, rhs: &Fr) -> Self::Output {
-        self.values.iter_mut().for_each(|value| *value *= rhs);
+        fr_simd::mul_assign_scalar(&mut self.values, *rhs);
         self
     }
 }
@@ -121,10 +117,7 @@ impl Sub<&LagrangeBasis> for LagrangeBasis {
             rhs.values.len(),
             "LagrangeBasis subtraction requires same length"
         );
-        self.values
-            .iter_mut()
-            .zip(rhs.values.iter())
-            .for_each(|(lhs, rhs)| *lhs -= rhs);
+        fr_simd::sub_assign(&mut self.values, &rhs.values);
         self
     }
 }
@@ -142,6 +135,9 @@ pub struct PrecomputedWeights {
     barycentric_weights: Vec<Fr>,
     // This stores 1/k for k \in [-255, 255]
     inverted_domain: Vec<Fr>,
+    // Contiguous layout of 1/(i - j) for (i - j) in [-(n-1), +(n-1)], with 0 at offset (n-1),
+    // enabling branch-free SIMD division on domain via `&inv_diff[(n - 1 - index)..(2*n - 1 - index)]`.
+    inv_diff: Vec<Fr>,
 }
 
 impl PrecomputedWeights {
@@ -165,10 +161,33 @@ impl PrecomputedWeights {
             inverted_domain[x_i - 1 + midpoint] = -k
         }
 
+        let mut inv_diff = vec![Fr::zero(); domain_size * 2 - 1];
+        for d in 1..domain_size {
+            let k = inverted_domain[d - 1];
+            inv_diff[midpoint + d] = k;
+            inv_diff[midpoint - d] = -k;
+        }
+
         PrecomputedWeights {
             barycentric_weights,
             inverted_domain,
+            inv_diff,
         }
+    }
+
+    /// Returns the contiguous slice `[1 / (0 - index), ..., 0, ..., 1 / ((n - 1) - index)]`.
+    #[inline]
+    pub(crate) fn inv_diff_slice(&self, index: usize) -> &[Fr] {
+        let n = self.barycentric_weights.len() / 2;
+        let start = (n - 1) - index;
+        &self.inv_diff[start..start + n]
+    }
+
+    /// Returns the contiguous slice `[1 / A'(0), ..., 1 / A'(n - 1)]`.
+    #[inline]
+    pub(crate) fn inverse_barycentric_weights(&self) -> &[Fr] {
+        let n = self.barycentric_weights.len() / 2;
+        &self.barycentric_weights[n..]
     }
 
     pub fn get_inverted_element(&self, domain_element: usize, is_negative: bool) -> Fr {
@@ -213,7 +232,7 @@ impl LagrangeBasis {
         LagrangeBasis { domain, values }
     }
 
-    // This is used so that we can use fold, it is never called outside of that context
+    #[cfg(test)]
     pub(crate) fn zero() -> LagrangeBasis {
         LagrangeBasis {
             domain: 0,
@@ -241,31 +260,33 @@ impl LagrangeBasis {
 
     // XXX: Maybe rename this to `divide on domain` or `divide on linear domain`
     // computes f(x) - f(x_i) / x - x_i where x_i is an element in the domain
+    #[cfg(test)]
     pub(crate) fn divide_by_linear_vanishing(
         &self,
         precomp: &PrecomputedWeights,
         index: usize,
     ) -> LagrangeBasis {
         let mut q = vec![Fr::zero(); self.domain];
-
-        let y = self.values[index];
-
-        for i in 0..self.domain {
-            if i != index {
-                let den = i32::try_from(i).unwrap() - i32::try_from(index).unwrap();
-                let is_negative = den < 0;
-                let den = den.abs();
-                let den_inv = precomp.get_inverted_element(den as usize, is_negative);
-
-                let q_i = (self.values[i] - y) * den_inv;
-                q[i] = q_i;
-
-                let weight_ratio = precomp.get_ratio_of_barycentric_weights(index, i);
-                q[index] -= weight_ratio * q_i
-            }
-        }
-
+        self.divide_by_linear_vanishing_into(precomp, index, &mut q);
         LagrangeBasis::new(q)
+    }
+
+    /// Writes `(f(X) - f(index)) / (X - index)` in Lagrange form directly into `out` without
+    /// allocating, using branch-free vectorized `Fr` arithmetic and factoring `A'(index)` outside
+    /// the inner sum (`q[index] = -A'(index) * Σ_{i != index} (1 / A'(i)) * q[i]`).
+    pub(crate) fn divide_by_linear_vanishing_into(
+        &self,
+        precomp: &PrecomputedWeights,
+        index: usize,
+        out: &mut [Fr],
+    ) {
+        assert_eq!(out.len(), self.domain);
+        let y = self.values[index];
+        let inv_diff = precomp.inv_diff_slice(index);
+        // `inv_diff[index] == 0` so `out[index]` is set to `0` without branching.
+        fr_simd::sub_scalar_mul_slice(out, &self.values, y, inv_diff);
+        let weighted_sum = fr_simd::inner_product(precomp.inverse_barycentric_weights(), out);
+        out[index] = -(precomp.get_barycentric_weight(index) * weighted_sum);
     }
 
     pub fn evaluate_in_domain(&self, index: usize) -> Fr {
@@ -304,9 +325,7 @@ impl LagrangeBasis {
             acc.len(),
             "LagrangeBasis accumulation requires matching length"
         );
-        for (dst, coeff) in acc.iter_mut().zip(&self.values) {
-            *dst += scalar * coeff;
-        }
+        fr_simd::add_scaled_into(acc, &self.values, scalar);
     }
 
     /// Writes each evaluation's little-endian canonical limb bytes into `out`.
@@ -317,10 +336,7 @@ impl LagrangeBasis {
             self.values.len() * SCALAR_BYTES,
             "output buffer length must equal 32 * polynomial length"
         );
-        let limbs = self.values.iter().flat_map(|value| value.into_bigint().0);
-        for (bytes, limb) in out.chunks_exact_mut(8).zip(limbs) {
-            bytes.copy_from_slice(&limb.to_le_bytes());
-        }
+        fr_simd::write_le_bytes(&self.values, out);
     }
 
     /// The polynomial's evaluations over the domain, in order.
@@ -500,6 +516,100 @@ mod tests {
             let mut expected = [0u8; 32];
             value.serialize_compressed(&mut expected[..]).unwrap();
             assert_eq!(bytes, expected);
+        }
+    }
+
+    #[test]
+    fn vectorized_lagrange_ops_and_division_match_scalar_reference() {
+        use ark_std::UniformRand;
+        use rand_chacha::rand_core::SeedableRng;
+        use rand_chacha::ChaCha20Rng;
+
+        let mut rng = ChaCha20Rng::seed_from_u64(0x1A62_0256);
+        let mut r_m1_big = Fr::MODULUS;
+        r_m1_big.0[0] -= 1;
+        let r_m1 = Fr::from_bigint(r_m1_big).unwrap();
+
+        for domain in [2usize, 4, 16, 17, 32, 256] {
+            let precomp = PrecomputedWeights::new(domain);
+            let mut vals_a: Vec<Fr> = (0..domain).map(|_| Fr::rand(&mut rng)).collect();
+            let mut vals_b: Vec<Fr> = (0..domain).map(|_| Fr::rand(&mut rng)).collect();
+            vals_a[0] = Fr::zero();
+            vals_a[1] = r_m1;
+            vals_b[0] = r_m1;
+            vals_b[1] = Fr::one();
+            if domain >= 16 {
+                vals_a[15] = -Fr::one();
+                vals_b[15] = Fr::from((1u64 << 52) - 1);
+            }
+
+            let poly_a = LagrangeBasis::new(vals_a.clone());
+            let poly_b = LagrangeBasis::new(vals_b.clone());
+
+            // 1. add / sub / mul / add_scaled_into / write_le_bytes
+            let sum_got = poly_a.clone() + &poly_b;
+            let sum_want: Vec<Fr> = vals_a.iter().zip(&vals_b).map(|(&x, &y)| x + y).collect();
+            assert_eq!(sum_got.values(), &sum_want[..]);
+
+            let sub_got = poly_a.clone() - &poly_b;
+            let sub_want: Vec<Fr> = vals_a.iter().zip(&vals_b).map(|(&x, &y)| x - y).collect();
+            assert_eq!(sub_got.values(), &sub_want[..]);
+
+            for factor in [
+                Fr::zero(),
+                Fr::one(),
+                -Fr::one(),
+                r_m1,
+                Fr::from(1u128 << 127),
+                Fr::rand(&mut rng),
+            ] {
+                let mul_got = poly_a.clone() * factor;
+                let mul_want: Vec<Fr> = vals_a.iter().map(|&x| x * factor).collect();
+                assert_eq!(mul_got.values(), &mul_want[..]);
+
+                let mut acc_got = vals_b.clone();
+                poly_a.add_scaled_into(factor, &mut acc_got);
+                let mut acc_want = vals_b.clone();
+                for (d, &v) in acc_want.iter_mut().zip(&vals_a) {
+                    *d += factor * v;
+                }
+                assert_eq!(acc_got, acc_want);
+            }
+
+            let mut out_bytes = vec![0u8; domain * 32];
+            poly_a.write_le_bytes(&mut out_bytes);
+            for (chunk, &v) in out_bytes.chunks_exact(32).zip(&vals_a) {
+                let mut want = [0u8; 32];
+                v.serialize_compressed(&mut want[..]).unwrap();
+                assert_eq!(chunk, want);
+            }
+
+            // 2. divide_by_linear_vanishing vs exact original scalar reference loop
+            let test_indices: Vec<usize> = if domain <= 32 {
+                (0..domain).collect()
+            } else {
+                vec![0, 1, 7, 15, 16, 17, 127, 128, 254, 255]
+            };
+            for index in test_indices {
+                let got = poly_a.divide_by_linear_vanishing(&precomp, index);
+                let mut want = vec![Fr::zero(); domain];
+                let y = vals_a[index];
+                for i in 0..domain {
+                    if i != index {
+                        let den = (i as isize) - (index as isize);
+                        let den_inv = precomp.get_inverted_element(den.unsigned_abs(), den < 0);
+                        let q_i = (vals_a[i] - y) * den_inv;
+                        want[i] = q_i;
+                        let weight_ratio = precomp.get_ratio_of_barycentric_weights(index, i);
+                        want[index] -= weight_ratio * q_i;
+                    }
+                }
+                assert_eq!(
+                    got.values(),
+                    &want[..],
+                    "divide_by_linear_vanishing mismatch domain={domain} index={index}"
+                );
+            }
         }
     }
 

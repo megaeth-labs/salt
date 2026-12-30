@@ -1,12 +1,11 @@
-use banderwagon::{trait_defs::*, Fr};
+use banderwagon::{fr_simd, trait_defs::*, Fr};
 use salt_macros::prelude::*;
 use salt_macros::{chunks_mut, thread_chunk_size};
 use std::{vec, vec::Vec};
 
 /// Computes the inner product between two scalar vectors
 pub fn inner_product(a: &[Fr], b: &[Fr]) -> Fr {
-    assert_eq!(a.len(), b.len());
-    a.iter().zip(b.iter()).map(|(a, b)| *a * *b).sum()
+    fr_simd::inner_product(a, b)
 }
 
 #[inline(always)]

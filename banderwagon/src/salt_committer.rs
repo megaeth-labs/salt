@@ -70,7 +70,12 @@ pub struct Committer {
     tables: Vec<Vec<EdwardsAffine>>,
     /// What the lane path keeps beside `tables`, on a host where it runs.
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    lane: Option<crate::ifma_committer::LaneTables>,
+    lane: Option<crate::ifma::committer::LaneTables>,
+    /// Compact L2-resident BGMW (`c = 10`, 0 doublings, ~641 KiB for 257 bases) fixed-base table
+    /// accelerating dense (`msm_dense`) and medium-size (`msm`, e.g. IPA `L`/`R`) commitments on
+    /// AVX-512 IFMA hosts.
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    bgmw: Option<crate::bgmw::BgmwTable>,
 }
 
 impl Committer {
@@ -99,9 +104,16 @@ impl Committer {
             })
             .collect();
 
+        #[cfg(all(target_arch = "x86_64", feature = "std"))]
+        let lane = crate::ifma::committer::LaneTables::new(&tables, window_size);
+        #[cfg(all(target_arch = "x86_64", feature = "std"))]
+        let bgmw = lane.as_ref().map(|_| crate::bgmw::BgmwTable::new(bases));
+
         Committer {
             #[cfg(all(target_arch = "x86_64", feature = "std"))]
-            lane: crate::ifma_committer::LaneTables::new(&tables, window_size),
+            lane,
+            #[cfg(all(target_arch = "x86_64", feature = "std"))]
+            bgmw,
             tables,
             window_size,
         }
@@ -237,7 +249,7 @@ impl Committer {
     /// `scalars[i] * G[indices[i]]` for every `i`, the elements [`Committer::mul_index`] returns one by one.
     ///
     /// On `x86_64` with `std` and a host with AVX-512 IFMA, eight multiplications run per vector register
-    /// (`ifma_committer`); everywhere else this maps `mul_index`.
+    /// (`ifma::committer`); everywhere else this maps `mul_index`.
     ///
     /// # Panics
     /// If the lengths differ or an index is not below [`Committer::num_bases`].
@@ -250,7 +262,7 @@ impl Committer {
         if let Some(lane) = &self.lane {
             // SAFETY: `lane` was built from `self.tables` at `self.window_size`.
             let products = unsafe {
-                crate::ifma_committer::mul_index_batch(
+                crate::ifma::committer::mul_index_batch(
                     &self.tables,
                     lane,
                     self.window_size,
@@ -327,9 +339,16 @@ impl Committer {
 
     /// Sums `scalar · G[index]` over `terms`, splitting them across threads.
     ///
-    /// Where [`Committer::mul_index_batch`] runs in lanes, each thread's terms go through it, so
-    /// these multiplications are batched like the trie update's.
+    /// On AVX-512 IFMA hosts, medium/large sums (`>= 96` terms, e.g. IPA `L`/`R` commitments)
+    /// execute through the L2-resident `641 KiB` BGMW (`c = 10`) table; smaller sparse sums
+    /// run through batched lane `mul_index_batch`.
     pub fn msm(&self, terms: &[(usize, Fr)]) -> Element {
+        #[cfg(all(target_arch = "x86_64", feature = "std"))]
+        if terms.len() >= 96 {
+            if let Some(ref bgmw) = self.bgmw {
+                return bgmw.msm_sparse(terms);
+            }
+        }
         chunks!(terms, self.msm_task_size(terms.len()))
             .map(|task| self.sum_terms(task.iter().copied()))
             .sum()
@@ -342,6 +361,12 @@ impl Committer {
     ///
     /// If there are more scalars than bases.
     pub fn msm_dense(&self, scalars: &[Fr]) -> Element {
+        #[cfg(all(target_arch = "x86_64", feature = "std"))]
+        if scalars.len() >= 96 {
+            if let Some(ref bgmw) = self.bgmw {
+                return bgmw.msm(scalars);
+            }
+        }
         let task_size = self.msm_task_size(scalars.len());
         chunks!(scalars, task_size)
             .enumerate()
@@ -575,6 +600,7 @@ mod tests {
         {
             let mut committer = committer;
             committer.lane = None;
+            committer.bgmw = None;
             check(&committer);
         }
     }

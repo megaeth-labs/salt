@@ -13,7 +13,6 @@
 use ark_ec::twisted_edwards::TECurveConfig;
 use ark_ed_on_bls12_381_bandersnatch::{BandersnatchConfig, EdwardsAffine, EdwardsProjective, Fq};
 use ark_ff::{BigInteger256, Field, One, PrimeField, Zero};
-use ark_serialize::CanonicalDeserialize;
 
 /// The Jacobi symbol by the binary algorithm on 256-bit integers.
 mod jacobi {
@@ -1147,14 +1146,45 @@ pub(crate) fn subgroup_check(x_sq: Fq) -> bool {
 /// or fails the [`subgroup_check`].
 #[inline]
 pub(crate) fn decode_uncompressed_unchecked(bytes: &[u8; 64]) -> EdwardsProjective {
-    let point = EdwardsProjective::deserialize_uncompressed_unchecked(&bytes[..])
+    let x_words = [
+        u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]),
+        u64::from_le_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]),
+        u64::from_le_bytes([
+            bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+        ]),
+        u64::from_le_bytes([
+            bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
+        ]),
+    ];
+    let y_words = [
+        u64::from_le_bytes([
+            bytes[32], bytes[33], bytes[34], bytes[35], bytes[36], bytes[37], bytes[38], bytes[39],
+        ]),
+        u64::from_le_bytes([
+            bytes[40], bytes[41], bytes[42], bytes[43], bytes[44], bytes[45], bytes[46], bytes[47],
+        ]),
+        u64::from_le_bytes([
+            bytes[48], bytes[49], bytes[50], bytes[51], bytes[52], bytes[53], bytes[54], bytes[55],
+        ]),
+        u64::from_le_bytes([
+            bytes[56], bytes[57], bytes[58], bytes[59], bytes[60], bytes[61], bytes[62], bytes[63],
+        ]),
+    ];
+    let x = Fq::from_bigint(BigInteger256::new(x_words))
         .expect("could not deserialize byte array into a point");
+    let y = Fq::from_bigint(BigInteger256::new(y_words))
+        .expect("could not deserialize byte array into a point");
+    let point = EdwardsProjective::new_unchecked(x, y, x * y, Fq::ONE);
 
     // Check element validity in debug builds
     debug_assert!(
         {
-            let affine = EdwardsAffine::from(point);
-            affine.is_on_curve() && subgroup_check(affine.x.square())
+            let affine = EdwardsAffine::new_unchecked(x, y);
+            affine.is_on_curve() && subgroup_check(x.square())
         },
         "Receive invalid Banderwagon element"
     );

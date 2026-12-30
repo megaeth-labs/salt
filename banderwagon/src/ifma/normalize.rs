@@ -14,12 +14,11 @@
 //! as the scalar path's does. The tests check every output byte and scalar against the scalar path on
 //! random points, the identity, points with a negative `y`, and batches of every length modulo eight.
 #![allow(clippy::needless_range_loop)]
-use crate::ifma::*;
-use crate::ifma_msm::transpose8;
+use super::fr::{canon_r, fr_ctx, mont_mul_r, mont_mul_r_x2};
+use super::*;
 use ark_ed_on_bls12_381_bandersnatch::{EdwardsAffine, EdwardsProjective, Fq, Fr};
 use ark_ff::{BigInt, Field, PrimeField};
 use core::arch::x86_64::*;
-use std::sync::OnceLock;
 
 /// Elements per exponentiation: 256 lane groups, four interleaved product chains of 64 steps.
 const BLOCK: usize = 2048;
@@ -128,98 +127,117 @@ unsafe fn store_xy_bytes(x: &L5, y: &L5, out: *mut [u8; 64]) {
     }
 }
 
-/// The scalar field `Fr` (253 bits) as a lane modulus: `mont_mul_r(a, b) = a·b·2^−260 mod r`. Used once per
-/// converted point to reinterpret the plain base-field integer `u` (< 2^255) into `Fr`'s Montgomery form
-/// (`R = 2^256`): `mont_mul_r(u, k) = u·2^256 mod r` with `k = 2^516 mod r`, which is `Fr::from_le_bytes_mod_order`
-/// of `u`'s bytes — the same element — without the byte round trip and its five scalar products.
-struct FrMod {
-    p: L5,
-    n0: __m512i,
-    /// `2^516 mod r`, plain (`u · k / 2^260 = u · 2^256`).
-    k: L5,
-}
-
-fn fr_mod() -> &'static FrMod {
-    static M: OnceLock<FrMod> = OnceLock::new();
-    // SAFETY: callers check `available()` first; this only broadcasts constants.
-    M.get_or_init(|| unsafe { build_fr_mod() })
-}
-
-#[target_feature(enable = "avx512f,avx512ifma")]
-fn build_fr_mod() -> FrMod {
-    let r = to_limbs52(&Fr::MODULUS);
-    let mut inv = r[0];
-    for _ in 0..7 {
-        inv = inv.wrapping_mul(2u64.wrapping_sub(r[0].wrapping_mul(inv)));
-    }
-    let n0 = (0u64.wrapping_sub(inv)) & ((1u64 << 52) - 1);
-    let k = Fr::from(2u64).pow([516u64]).into_bigint();
-    FrMod {
-        p: bcast(&r),
-        n0: _mm512_set1_epi64(n0 as i64),
-        k: bcast(&to_limbs52(&k)),
-    }
-}
-
-/// `mont_mul` with `Fr`'s modulus (the same schoolbook loop as [`crate::ifma::mont_mul`]); inputs with normalized
-/// limbs and `a·b < r·2^260`, output `< 2r`.
+/// Shifts a canonical `< p` 5-limb `Fq` value left by 4 bits (`16 * a < 16p < 2^259`),
+/// preserving normalized 52-bit limbs (`a[4] < 2^47`, so `(a[4] << 4) < 2^51 < 2^52`).
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
-fn mont_mul_r(c: &Ctx, m: &FrMod, a: &L5, b: &L5) -> L5 {
-    let zero = _mm512_setzero_si512();
-    let mut t = [zero; 6];
-    for i in 0..5 {
-        let bi = b[i];
-        for j in 0..5 {
-            t[j] = _mm512_madd52lo_epu64(t[j], a[j], bi);
-            t[j + 1] = _mm512_madd52hi_epu64(t[j + 1], a[j], bi);
-        }
-        let q = _mm512_madd52lo_epu64(zero, t[0], m.n0);
-        for j in 0..5 {
-            t[j] = _mm512_madd52lo_epu64(t[j], q, m.p[j]);
-            t[j + 1] = _mm512_madd52hi_epu64(t[j + 1], q, m.p[j]);
-        }
-        let carry = _mm512_srli_epi64(t[0], 52);
-        t[1] = _mm512_add_epi64(t[1], carry);
-        t[0] = t[1];
-        t[1] = t[2];
-        t[2] = t[3];
-        t[3] = t[4];
-        t[4] = t[5];
-        t[5] = zero;
-    }
-    let mut r = [zero; 5];
-    let mut carry = zero;
-    for j in 0..5 {
-        let v = _mm512_add_epi64(t[j], carry);
-        r[j] = _mm512_and_si512(v, c.mask);
-        carry = _mm512_srli_epi64(v, 52);
-    }
-    r
+fn shl4_fq(c: &Ctx, a: &L5) -> L5 {
+    [
+        _mm512_and_si512(_mm512_slli_epi64(a[0], 4), c.mask),
+        _mm512_and_si512(
+            _mm512_or_si512(_mm512_slli_epi64(a[1], 4), _mm512_srli_epi64(a[0], 48)),
+            c.mask,
+        ),
+        _mm512_and_si512(
+            _mm512_or_si512(_mm512_slli_epi64(a[2], 4), _mm512_srli_epi64(a[1], 48)),
+            c.mask,
+        ),
+        _mm512_and_si512(
+            _mm512_or_si512(_mm512_slli_epi64(a[3], 4), _mm512_srli_epi64(a[2], 48)),
+            c.mask,
+        ),
+        _mm512_or_si512(_mm512_slli_epi64(a[4], 4), _mm512_srli_epi64(a[3], 48)),
+    ]
 }
 
-/// Canonical representative (< r) of a value < 2r.
+/// Decodes `records.len()` (multiple of 8) canonical 64-byte uncompressed commitments directly
+/// into arkworks [`EdwardsProjective`]s in 8-lane AVX-512 IFMA, eliminating scalar `Fq::from_bigint`
+/// Montgomery conversions and scalar `t = x * y` multiplications.
+///
+/// # Panics
+/// If `records.len()` is not a multiple of 8, `out.len() != records.len()`, or any coordinate is
+/// not `< Fq::MODULUS`.
+#[target_feature(enable = "avx512f,avx512ifma")]
+pub(crate) fn batch_from_bytes_unchecked_uncompressed(
+    records: &[[u8; 64]],
+    out: &mut [EdwardsProjective],
+) {
+    assert!(records.len().is_multiple_of(8) && out.len() == records.len());
+    for bytes in records {
+        for coordinate in [&bytes[0..32], &bytes[32..64]] {
+            let words = [
+                u64::from_le_bytes(coordinate[0..8].try_into().unwrap()),
+                u64::from_le_bytes(coordinate[8..16].try_into().unwrap()),
+                u64::from_le_bytes(coordinate[16..24].try_into().unwrap()),
+                u64::from_le_bytes(coordinate[24..32].try_into().unwrap()),
+            ];
+            assert!(
+                BigInt::<4>(words) < Fq::MODULUS,
+                "could not deserialize byte array into a point"
+            );
+        }
+        #[cfg(debug_assertions)]
+        let _ = crate::decoder_arithmetic::decode_uncompressed_unchecked(bytes);
+    }
+
+    let c = context();
+    let groups = records.len() / 8;
+    let mut g = 0;
+    while g + 1 < groups {
+        // SAFETY: `g + 1 < records.len() / 8`, so 16 consecutive 64-byte records exist.
+        let (x0p, y0p) = unsafe { load_xy_bytes(c, records.as_ptr().add(8 * g)) };
+        // SAFETY: same as above.
+        let (x1p, y1p) = unsafe { load_xy_bytes(c, records.as_ptr().add(8 * (g + 1))) };
+        let (x0a, y0a) = mont_mul_x2(c, &x0p, &c.k516, &y0p, &c.k516);
+        let (x1a, y1a) = mont_mul_x2(c, &x1p, &c.k516, &y1p, &c.k516);
+        let x0c = canon(c, &x0a);
+        let y0c = canon(c, &y0a);
+        let x1c = canon(c, &x1a);
+        let y1c = canon(c, &y1a);
+        // `t_ark = (16 · x_ark) · y_ark · 2^-260 mod p = x · y · 2^256 mod p < 1.46p < 2p`.
+        let x0_16 = shl4_fq(c, &x0c);
+        let x1_16 = shl4_fq(c, &x1c);
+        let (t0a, t1a) = mont_mul_x2(c, &x0_16, &y0c, &x1_16, &y1c);
+        let t0c = canon(c, &t0a);
+        let t1c = canon(c, &t1a);
+        store_proj_group(&x0c, &y0c, &t0c, &mut out[8 * g..8 * g + 8]);
+        store_proj_group(&x1c, &y1c, &t1c, &mut out[8 * (g + 1)..8 * (g + 1) + 8]);
+        g += 2;
+    }
+    if g < groups {
+        // SAFETY: `g < records.len() / 8`, so 8 consecutive 64-byte records exist.
+        let (xp, yp) = unsafe { load_xy_bytes(c, records.as_ptr().add(8 * g)) };
+        let (xa, ya) = mont_mul_x2(c, &xp, &c.k516, &yp, &c.k516);
+        let xc = canon(c, &xa);
+        let yc = canon(c, &ya);
+        let x16 = shl4_fq(c, &xc);
+        let tc = canon(c, &mont_mul(c, &x16, &yc));
+        store_proj_group(&xc, &yc, &tc, &mut out[8 * g..8 * g + 8]);
+    }
+}
+
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
-fn canon_r(c: &Ctx, m: &FrMod, a: &L5) -> L5 {
-    let mut ge: __mmask8 = 0;
-    let mut decided: __mmask8 = 0;
-    for j in (0..5).rev() {
-        let gt = _mm512_cmpgt_epu64_mask(a[j], m.p[j]);
-        let lt = _mm512_cmplt_epu64_mask(a[j], m.p[j]);
-        ge |= gt & !decided;
-        decided |= gt | lt;
+fn store_proj_group(x: &L5, y: &L5, t: &L5, out: &mut [EdwardsProjective]) {
+    let xw = limbs_to_words(x);
+    let yw = limbs_to_words(y);
+    let tw = limbs_to_words(t);
+    let mut xs = [[0u64; 8]; 4];
+    let mut ys = [[0u64; 8]; 4];
+    let mut ts = [[0u64; 8]; 4];
+    for j in 0..4 {
+        store_words(&mut xs[j], xw[j]);
+        store_words(&mut ys[j], yw[j]);
+        store_words(&mut ts[j], tw[j]);
     }
-    ge |= !decided;
-    let mut r = *a;
-    let mut borrow = _mm512_setzero_si512();
-    for j in 0..5 {
-        let d = _mm512_sub_epi64(_mm512_sub_epi64(a[j], m.p[j]), borrow);
-        borrow = _mm512_srli_epi64(d, 63);
-        let fixed = _mm512_and_si512(d, c.mask);
-        r[j] = _mm512_mask_blend_epi64(ge, a[j], fixed);
+    for l in 0..8 {
+        out[l] = EdwardsProjective::new_unchecked(
+            Fq::new_unchecked(BigInt([xs[0][l], xs[1][l], xs[2][l], xs[3][l]])),
+            Fq::new_unchecked(BigInt([ys[0][l], ys[1][l], ys[2][l], ys[3][l]])),
+            Fq::new_unchecked(BigInt([ts[0][l], ts[1][l], ts[2][l], ts[3][l]])),
+            Fq::ONE,
+        );
     }
-    r
 }
 
 /// Per-call scratch: a block's denominators (zero lanes replaced by one), the prefix products, the
@@ -261,13 +279,26 @@ fn invert_block(c: &Ctx, d: &[L5], s: &mut Scratch) {
         s.zero[g] = is_zero(&cd);
         s.dd[g] = sel(s.zero[g], &cd, &c.one);
     }
-    // four interleaved prefix-product chains: chain k holds the groups g ≡ k (mod 4)
-    for g in 0..n {
-        s.prefix[g] = if g < CHAINS {
-            s.dd[g]
-        } else {
-            mont_mul(c, &s.prefix[g - CHAINS], &s.dd[g])
-        };
+    // four interleaved prefix-product chains: chain k holds the groups g ≡ k (mod 4),
+    // paired via 2× interleaved `mont_mul_x2` to saturate Zen 5's dual 512-bit IFMA ports.
+    for g in 0..CHAINS.min(n) {
+        s.prefix[g] = s.dd[g];
+    }
+    let mut g = CHAINS;
+    while g + 1 < n {
+        let (p0, p1) = mont_mul_x2(
+            c,
+            &s.prefix[g - CHAINS],
+            &s.dd[g],
+            &s.prefix[g + 1 - CHAINS],
+            &s.dd[g + 1],
+        );
+        s.prefix[g] = p0;
+        s.prefix[g + 1] = p1;
+        g += 2;
+    }
+    if g < n {
+        s.prefix[g] = mont_mul(c, &s.prefix[g - CHAINS], &s.dd[g]);
     }
     let mut ends = [c.one; CHAINS];
     for k in 0..CHAINS.min(n) {
@@ -282,8 +313,8 @@ fn invert_block(c: &Ctx, d: &[L5], s: &mut Scratch) {
         let o = if g < CHAINS {
             inv[k]
         } else {
-            let o = mont_mul(c, &inv[k], &s.prefix[g - CHAINS]);
-            inv[k] = mont_mul(c, &inv[k], &s.dd[g]);
+            let (o, next_inv) = mont_mul_x2(c, &inv[k], &s.prefix[g - CHAINS], &inv[k], &s.dd[g]);
+            inv[k] = next_inv;
             o
         };
         s.inv[g] = sel(s.zero[g], &to_plain(c, &o), &zero);
@@ -317,8 +348,9 @@ pub(crate) fn batch_to_commitments(elements: &[EdwardsProjective], out: &mut [[u
         invert_block(c, &zs[..n], &mut s);
         for g in 0..n {
             // (X/16)·(16/Z) = X/Z: the affine coordinates exactly, as plain canonical integers
-            let x = canon(c, &mont_mul(c, &xs[g], &s.inv[g]));
-            let y = canon(c, &mont_mul(c, &ys[g], &s.inv[g]));
+            let (x_raw, y_raw) = mont_mul_x2(c, &xs[g], &s.inv[g], &ys[g], &s.inv[g]);
+            let x = canon(c, &x_raw);
+            let y = canon(c, &y_raw);
             // the representative with positive y: negate both where y is not
             let flip = !is_positive(c, &y);
             let x = sel(flip, &x, &neg_canon(c, &x));
@@ -335,21 +367,38 @@ pub(crate) fn batch_to_commitments(elements: &[EdwardsProjective], out: &mut [[u
 /// Montgomery form), on the lanes.
 #[target_feature(enable = "avx512f,avx512ifma")]
 fn ratios_to_scalars(c: &Ctx, nums: &[L5], dens: &[L5], s: &mut Scratch, out: &mut [Fr]) {
-    let m = fr_mod();
+    let m = fr_ctx();
     let n = nums.len();
     invert_block(c, dens, s);
-    for g in 0..n {
+    let mut g = 0;
+    while g + 1 < n {
+        let (u0_raw, u1_raw) = mont_mul_x2(c, &nums[g], &s.inv[g], &nums[g + 1], &s.inv[g + 1]);
+        let u0 = canon(c, &u0_raw);
+        let u1 = canon(c, &u1_raw);
+        let (f0_raw, f1_raw) = mont_mul_r_x2(m, &u0, &m.k516, &u1, &m.k516);
+        let f0 = canon_r(m, &f0_raw);
+        let f1 = canon_r(m, &f1_raw);
+        store_fr_group(&f0, &mut out[8 * g..8 * g + 8]);
+        store_fr_group(&f1, &mut out[8 * (g + 1)..8 * (g + 1) + 8]);
+        g += 2;
+    }
+    if g < n {
         let u = canon(c, &mont_mul(c, &nums[g], &s.inv[g])); // plain, < p < 2^255
-        let f = canon_r(c, m, &mont_mul_r(c, m, &u, &m.k)); // u · 2^256 mod r: Fr's representation
-        let w = limbs_to_words(&f);
-        let mut words = [[0u64; 8]; 4];
-        for j in 0..4 {
-            store_words(&mut words[j], w[j]);
-        }
-        for l in 0..8 {
-            out[8 * g + l] =
-                Fr::new_unchecked(BigInt([words[0][l], words[1][l], words[2][l], words[3][l]]));
-        }
+        let f = canon_r(m, &mont_mul_r(m, &u, &m.k516)); // u · 2^256 mod r: Fr's representation
+        store_fr_group(&f, &mut out[8 * g..8 * g + 8]);
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+fn store_fr_group(f: &L5, out: &mut [Fr]) {
+    let w = limbs_to_words(f);
+    let mut words = [[0u64; 8]; 4];
+    for j in 0..4 {
+        store_words(&mut words[j], w[j]);
+    }
+    for l in 0..8 {
+        out[l] = Fr::new_unchecked(BigInt([words[0][l], words[1][l], words[2][l], words[3][l]]));
     }
 }
 
@@ -618,6 +667,28 @@ mod tests {
             let g_scalar = Element::prime_subgroup_generator().map_to_scalar_field();
             for (i, v) in got.iter().enumerate() {
                 assert_eq!(*v, if i == 5 { Fr::zero() } else { g_scalar }, "lane {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn lane_batch_from_bytes_unchecked_uncompressed_matches_scalar() {
+        if !lanes_under_test() {
+            return;
+        }
+        for n in [8usize, 16, 24, 64] {
+            let mut pts = points(n, 300 + n as u64);
+            pts[2] = pts[3];
+            let raw = Element::batch_to_commitments(&pts);
+            let want = Element::batch_from_bytes_unchecked_uncompressed_scalar(&raw);
+            let mut got = vec![EdwardsProjective::zero(); n];
+            // SAFETY: `lanes_under_test()` returned true, so the host has the extension.
+            unsafe { batch_from_bytes_unchecked_uncompressed(&raw, &mut got) };
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(g.x, w.0.x, "n={n} i={i} x");
+                assert_eq!(g.y, w.0.y, "n={n} i={i} y");
+                assert_eq!(g.t, w.0.t, "n={n} i={i} t");
+                assert_eq!(g.z, w.0.z, "n={n} i={i} z");
             }
         }
     }

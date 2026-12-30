@@ -253,7 +253,7 @@ reviewer = "full-run triage 2026-07-08 (issue #144)"
 kind = "line"
 category = "timeout"
 file = "salt/src/trie/trie.rs"
-line = 922
+line = 954
 mutant = "replace < with <= in StateRoot<'a, Store>::create_node_aligned_chunks"
 justification = "The outer-loop variant re-enters with next_boundary == len and never advances (observed hang). Pinned to the outer-loop site; the boundary-check twin terminates and is killed by the exact-chunks test."
 reviewer = "full-run triage 2026-07-08 (issue #144)"
@@ -270,7 +270,7 @@ reviewer = "full-run triage 2026-07-08 (issue #144)"
 kind = "line"
 category = "timeout"
 file = "salt/src/trie/trie.rs"
-line = 931
+line = 963
 mutant = "replace < with == in StateRoot<'a, Store>::create_node_aligned_chunks"
 justification = "Observed non-terminating: the boundary check never fires, so next_boundary stops advancing inside the outer loop. Pinned to the boundary-check site."
 reviewer = "full-run triage 2026-07-08 (issue #144)"
@@ -279,7 +279,7 @@ reviewer = "full-run triage 2026-07-08 (issue #144)"
 kind = "line"
 category = "timeout"
 file = "salt/src/trie/trie.rs"
-line = 928
+line = 960
 mutant = "replace += with *= in StateRoot<'a, Store>::create_node_aligned_chunks"
 justification = "The inner-scan variant multiplies by one and never advances past an equal-node run (observed hang). Pinned to the inner-scan site; the stride twin terminates and is killed by the exact-chunks test."
 reviewer = "full-run triage 2026-07-08 (issue #144)"
@@ -288,7 +288,7 @@ reviewer = "full-run triage 2026-07-08 (issue #144)"
 kind = "line"
 category = "timeout"
 file = "salt/src/trie/trie.rs"
-line = 933
+line = 965
 mutant = "replace += with -= in StateRoot<'a, Store>::create_node_aligned_chunks"
 justification = "Observed non-terminating: the boundary marches backwards and the loop never completes. Pinned to the stride site."
 reviewer = "full-run triage 2026-07-08 (issue #144)"
@@ -332,3 +332,19 @@ file = "salt/src/types.rs"
 mutant = "replace + with - in <impl From<(BucketId, SlotId)> for SaltKey>::from"
 justification = "Observed non-terminating in the full run: every constructed key is corrupted, sending SHI probes and range scans into layouts they can never resolve; the suite hangs rather than passes."
 reviewer = "full-run triage 2026-07-08 (issue #144)"
+
+[[suppress]]
+kind = "function"
+category = "dead"
+file = "salt/src/trie/kv_hash_batch.rs"
+pattern = "(?:in |replace )avx512::"
+justification = "The avx512::* 16-way BLAKE3 functions are runtime-gated behind is_x86_feature_detected!(\"avx512f\") and never execute on the non-AVX-512F ubuntu-24.04 mutation runner. They are verified by Test Suite (AVX-512 IFMA) with BANDERWAGON_REQUIRE_IFMA=1 and independently verified for bit-identical equivalence."
+reviewer = "PR #176 mutation triage"
+
+[[suppress]]
+kind = "line"
+category = "equivalent"
+file = "salt/src/trie/kv_hash_batch.rs"
+mutant = "replace >= with < in kv_hash_values_into"
+justification = "Dead on non-AVX-512F hosts (short-circuited by is_x86_feature_detected!(\"avx512f\")) and behaviorally equivalent on AVX-512F hosts because kv_hash_values_avx512 is verified bit-identical to the scalar loop for all batch lengths."
+reviewer = "PR #176 mutation triage"
