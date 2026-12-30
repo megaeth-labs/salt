@@ -55,7 +55,7 @@ const MSG_SCHEDULE: [[usize; 16]; 7] = [
 
 /// Returns the contiguous `key || value` payload slice inside `salt_value`.
 #[inline(always)]
-pub(super) fn payload(salt_value: &SaltValue) -> &[u8] {
+fn payload(salt_value: &SaltValue) -> &[u8] {
     let data_len = salt_value.data_len();
     &salt_value.data[2..data_len]
 }

@@ -11,30 +11,21 @@
 //!    step without overflow and match `EdwardsProjective` addition identically across random and
 //!    boundary points (`0`, identity, `-P`, `P + P`, negative `y`, long accumulation chains).
 
-#[cfg(test)]
 use crate::{Element, Fq};
-#[cfg(test)]
 use ark_ec::twisted_edwards::TECurveConfig;
-#[cfg(test)]
 use ark_ec::CurveGroup;
-#[cfg(test)]
 use ark_ed_on_bls12_381_bandersnatch::{BandersnatchConfig, EdwardsAffine, EdwardsProjective};
-use ark_ff::BigInt;
-#[cfg(test)]
-use ark_ff::{BigInteger, Field, One, PrimeField, UniformRand, Zero};
-#[cfg(test)]
+use ark_ff::{BigInt, BigInteger, Field, One, PrimeField, UniformRand, Zero};
 use rand_chacha::rand_core::SeedableRng;
-#[cfg(test)]
 use rand_chacha::ChaCha20Rng;
-#[cfg(test)]
 use std::{vec, vec::Vec};
 
-pub(crate) const MASK52: u64 = (1u64 << 52) - 1;
-pub(crate) type L5S = [u64; 5];
+const MASK52: u64 = (1u64 << 52) - 1;
+type L5S = [u64; 5];
 
 /// Exact emulation of `_mm512_madd52lo_epu64(acc, a, b)`.
 #[inline]
-pub(crate) fn madd52lo(acc: u64, a: u64, b: u64) -> u64 {
+fn madd52lo(acc: u64, a: u64, b: u64) -> u64 {
     let prod = u128::from(a & MASK52) * u128::from(b & MASK52);
     acc.checked_add((prod as u64) & MASK52)
         .expect("u64 overflow in madd52lo")
@@ -42,13 +33,13 @@ pub(crate) fn madd52lo(acc: u64, a: u64, b: u64) -> u64 {
 
 /// Exact emulation of `_mm512_madd52hi_epu64(acc, a, b)`.
 #[inline]
-pub(crate) fn madd52hi(acc: u64, a: u64, b: u64) -> u64 {
+fn madd52hi(acc: u64, a: u64, b: u64) -> u64 {
     let prod = u128::from(a & MASK52) * u128::from(b & MASK52);
     acc.checked_add(((prod >> 52) as u64) & MASK52)
         .expect("u64 overflow in madd52hi")
 }
 
-pub(crate) fn to_limbs52(b: &BigInt<4>) -> L5S {
+fn to_limbs52(b: &BigInt<4>) -> L5S {
     let w = b.0;
     let mut out = [0u64; 5];
     for (i, dst) in out.iter_mut().enumerate() {
@@ -64,7 +55,7 @@ pub(crate) fn to_limbs52(b: &BigInt<4>) -> L5S {
     out
 }
 
-pub(crate) fn from_limbs52(l: &L5S) -> BigInt<4> {
+fn from_limbs52(l: &L5S) -> BigInt<4> {
     let mut w = [0u64; 4];
     for (i, &limb) in l.iter().enumerate() {
         assert!(limb <= MASK52, "unnormalized limb {i}: {limb:#x}");
@@ -88,7 +79,7 @@ fn limbs_to_u320(l: &L5S) -> [u128; 3] {
     [lo, mid, hi]
 }
 
-pub(crate) fn lt_limbs(a: &L5S, b: &L5S) -> bool {
+fn lt_limbs(a: &L5S, b: &L5S) -> bool {
     let aa = limbs_to_u320(a);
     let bb = limbs_to_u320(b);
     for k in (0..3).rev() {
@@ -100,7 +91,7 @@ pub(crate) fn lt_limbs(a: &L5S, b: &L5S) -> bool {
 }
 
 /// Conditional subtraction `if a >= modulus { a - modulus } else { a }` on normalized 52-bit limbs.
-pub(crate) fn canon_limbs(a: &L5S, modulus: &L5S) -> L5S {
+fn canon_limbs(a: &L5S, modulus: &L5S) -> L5S {
     if lt_limbs(a, modulus) {
         return *a;
     }
@@ -115,7 +106,7 @@ pub(crate) fn canon_limbs(a: &L5S, modulus: &L5S) -> L5S {
 }
 
 /// Exact 5-limb radix-2^52 addition with zero carry out of bit 260.
-pub(crate) fn add_limbs(a: &L5S, b: &L5S) -> L5S {
+fn add_limbs(a: &L5S, b: &L5S) -> L5S {
     let mut r = [0u64; 5];
     let mut carry = 0u64;
     for j in 0..5 {
@@ -128,7 +119,7 @@ pub(crate) fn add_limbs(a: &L5S, b: &L5S) -> L5S {
 }
 
 /// Exact 5-limb signed subtraction `a + offset - b` with signed arithmetic borrow propagation.
-pub(crate) fn sub_with_offset(a: &L5S, b: &L5S, offset: &L5S) -> L5S {
+fn sub_with_offset(a: &L5S, b: &L5S, offset: &L5S) -> L5S {
     let mut r = [0u64; 5];
     let mut carry = 0i64;
     for j in 0..5 {
@@ -141,7 +132,7 @@ pub(crate) fn sub_with_offset(a: &L5S, b: &L5S, offset: &L5S) -> L5S {
 }
 
 /// Exact 4-bit left shift `16 * a` on normalized 52-bit limbs.
-pub(crate) fn shl4_limbs(a: &L5S) -> L5S {
+fn shl4_limbs(a: &L5S) -> L5S {
     let out = [
         (a[0] << 4) & MASK52,
         ((a[1] << 4) | (a[0] >> 48)) & MASK52,
@@ -154,7 +145,7 @@ pub(crate) fn shl4_limbs(a: &L5S) -> L5S {
 }
 
 /// Exact single-pass `E = dd + 3p - (a + b)` and `H = (a << 2) + a + b` from `ifma/msm.rs`.
-pub(crate) fn madd_eh_limbs(a: &L5S, b: &L5S, dd: &L5S, three_p: &L5S) -> (L5S, L5S) {
+fn madd_eh_limbs(a: &L5S, b: &L5S, dd: &L5S, three_p: &L5S) -> (L5S, L5S) {
     let mut e = [0u64; 5];
     let mut h = [0u64; 5];
     let mut borrow = 0i64;
@@ -172,7 +163,6 @@ pub(crate) fn madd_eh_limbs(a: &L5S, b: &L5S, dd: &L5S, three_p: &L5S) -> (L5S, 
     (e, h)
 }
 
-#[cfg(test)]
 struct RefCtx {
     p: L5S,
     two_p: L5S,
@@ -183,7 +173,6 @@ struct RefCtx {
     d: L5S,
 }
 
-#[cfg(test)]
 impl RefCtx {
     fn new() -> Self {
         let p = to_limbs52(&Fq::MODULUS);
@@ -544,7 +533,6 @@ fn ifma_5a_shift_madd_and_padd_match_banderwagon_and_preserve_2p_bound() {
 }
 
 /// Exact portable 5-limb radix-2^52 scalar mirror of `fr_simd::avx512` (Bandersnatch 253-bit `Fr`).
-#[cfg(test)]
 struct FrRefCtx {
     r: L5S,
     two_r: L5S,
@@ -553,7 +541,6 @@ struct FrRefCtx {
     k516: L5S,
 }
 
-#[cfg(test)]
 impl FrRefCtx {
     fn new() -> Self {
         use crate::Fr;

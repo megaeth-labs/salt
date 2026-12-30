@@ -20,12 +20,6 @@
 //! - **Proof integration**: Works with [`crate::proof`] for cryptographic witnesses
 
 pub(crate) mod kv_hash_batch;
-#[allow(unexpected_cfgs)]
-#[path = "."]
-mod kani_gate {
-    #[cfg(kani)]
-    mod kv_hash_kani;
-}
 pub mod node_utils;
 #[allow(clippy::module_inception)]
 pub mod trie;

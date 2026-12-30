@@ -18,7 +18,6 @@ exclude_globs = [
     "salt/src/fuzz.rs",
     "salt/benches/**",
     "**/test_utils.rs",
-    "**/*_kani.rs",
 ]
 
 # SALT proof and trie tests do real cryptographic work; give each mutant enough
